@@ -1,0 +1,236 @@
+use crate::atlas::Atlas;
+use crate::raster::{self, Edge};
+use crate::{Face, Text, decode, glyphs, path, ttf};
+use std::vec::Vec;
+
+#[test]
+fn utf8_is_read()
+    panics_only_if { ⊤ }
+{
+    let s = "a\u{e9}\u{4f8d}";
+    let d = s.as_bytes();
+    let (a, i) = decode(d, 0);
+    let (b, j) = decode(d, i);
+    let (c, k) = decode(d, j);
+    assert!(a == 0x61 && b == 0xe9 && c == 0x4f8d);
+    assert_eq!(k, d.len());
+    let bad = [0xffu8, 0x41];
+    let (x, n) = decode(bad.as_slice(), 0);
+    assert!(x == 0xfffd && n == 1);
+}
+
+#[test]
+fn every_printable_glyph_has_strokes()
+    panics_only_if { ⊤ }
+{
+    let mut code: u32 = 33;
+    while code < 127 {
+        match glyphs::glyph(code) {
+            Some(data) => {
+                let (advance, segments) = path::parse(data);
+                assert!(advance > 0.0 && segments.len() > 0);
+            }
+            None => assert!(false),
+        }
+        code = code.saturating_add(1);
+    }
+}
+
+#[test]
+fn a_bar_is_covered_where_it_is()
+    panics_only_if { ⊤ }
+{
+    let (_, segments) = path::parse("40 M 20 0 L 20 70");
+    let b = raster::strokes(segments.as_slice(), raster::Pen { width: 10.0, level: 1.0, brush: false }, 100.0);
+    // The pixel at (20, 35) units up is solid, and 9 pixels to its right is clear.
+    let x = 20i32.saturating_sub(b.left);
+    let y = (-35i32).saturating_sub(b.top);
+    assert!(x > 0 && y > 0);
+    let at = (y.unsigned_abs() as usize).saturating_mul(b.width as usize).saturating_add(x.unsigned_abs() as usize);
+    assert!(matches!(b.pixels.get(at), Some(&255)));
+    assert!(matches!(b.pixels.get(at.saturating_add(9)), Some(&0)));
+}
+
+#[test]
+fn a_square_fills_exactly()
+    panics_only_if { ⊤ }
+{
+    let edges = [
+        Edge { ax: 1.0, ay: 1.0, bx: 3.0, by: 1.0 },
+        Edge { ax: 3.0, ay: 1.0, bx: 3.0, by: 3.0 },
+        Edge { ax: 3.0, ay: 3.0, bx: 1.0, by: 3.0 },
+        Edge { ax: 1.0, ay: 3.0, bx: 1.0, by: 1.0 },
+    ];
+    let b = raster::fill(edges.as_slice(), 0, 0, 4, 4);
+    assert!(matches!(b.pixels.get(0), Some(&0)));
+    assert!(matches!(b.pixels.get(5), Some(&255)));
+    assert!(matches!(b.pixels.get(10), Some(&255)));
+    assert!(matches!(b.pixels.get(15), Some(&0)));
+}
+
+#[test]
+fn glyphs_are_cached_and_measured()
+    panics_only_if { ⊤ }
+{
+    let mut text = Text::new(256, 256);
+    let a = text.glyph(Face::Regular, 0x41, 32.0);
+    let version = text.atlas.version;
+    let again = text.glyph(Face::Regular, 0x41, 32.0);
+    assert!(a.x == again.x && a.y == again.y && version == text.atlas.version);
+    assert!(a.width > 10 && a.height > 18);
+    let one = text.width(Face::Regular, 32.0, 0, "A");
+    let two = text.width(Face::Regular, 32.0, 0, "AA");
+    assert!(two > one && two <= one.saturating_mul(2));
+}
+
+#[test]
+fn a_full_atlas_starts_again()
+    panics_only_if { ⊤ }
+{
+    let mut atlas = Atlas::new(16, 16);
+    let block = raster::Bitmap { width: 8, height: 8, left: 0, top: 0, pixels: vec![7; 64] };
+    let first = atlas.add(&block);
+    let second = atlas.add(&block);
+    assert!(first.is_some());
+    assert!(second.is_none());
+}
+
+#[test]
+fn broken_fonts_are_refused()
+    panics_only_if { ⊤ }
+{
+    assert!(ttf::Font::parse(Vec::new()).is_none());
+    assert!(ttf::Font::parse(vec![0xff; 100]).is_none());
+}
+
+#[test]
+fn a_tiny_truetype_font_is_read()
+    panics_only_if { ⊤ }
+{
+    let font = match ttf::Font::parse(tiny_font()) {
+        Some(f) => f,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    assert_eq!(font.glyph_of(0x41), 1);
+    assert_eq!(font.glyph_of(0x42), 0);
+    assert_eq!(font.advance(1), 600);
+    let b = font.render(1, 100.0);
+    // A square of 500 units at 1000 units to the em is 50 pixels at size 100.
+    assert!(b.width == 50 && b.height == 50 && b.left == 0 && b.top == -50);
+    assert!(matches!(b.pixels.get(1275), Some(&255)));
+}
+
+fn put16(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, v: u32) {
+    put16(out, v >> 16);
+    put16(out, v & 0xffff);
+}
+
+fn zeros(out: &mut Vec<u8>, n: u32) {
+    let mut i: u32 = 0;
+    while i < n {
+        out.push(0);
+        i = i.saturating_add(1);
+    }
+}
+
+/// A font with an empty glyph 0 and a square glyph 1 for "A".
+fn tiny_font() -> Vec<u8> {
+    let mut head = Vec::new();
+    zeros(&mut head, 18);
+    put16(&mut head, 1000);
+    zeros(&mut head, 30);
+    put16(&mut head, 0);
+    let mut maxp = Vec::new();
+    put32(&mut maxp, 0x5000);
+    put16(&mut maxp, 2);
+    let mut hhea = Vec::new();
+    put32(&mut hhea, 0x10000);
+    put16(&mut hhea, 800);
+    put16(&mut hhea, 0xff38);
+    zeros(&mut hhea, 26);
+    put16(&mut hhea, 2);
+    let mut hmtx = Vec::new();
+    put16(&mut hmtx, 500);
+    put16(&mut hmtx, 0);
+    put16(&mut hmtx, 600);
+    put16(&mut hmtx, 0);
+    let mut glyf = Vec::new();
+    put16(&mut glyf, 1);
+    zeros(&mut glyf, 8);
+    put16(&mut glyf, 3);
+    put16(&mut glyf, 0);
+    let mut i: u32 = 0;
+    while i < 4 {
+        glyf.push(1);
+        i = i.saturating_add(1);
+    }
+    put16(&mut glyf, 0);
+    put16(&mut glyf, 500);
+    put16(&mut glyf, 0);
+    put16(&mut glyf, 0xfe0c);
+    put16(&mut glyf, 0);
+    put16(&mut glyf, 0);
+    put16(&mut glyf, 500);
+    put16(&mut glyf, 0);
+    // Short loca: halves of the offsets.
+    let mut loca = Vec::new();
+    put16(&mut loca, 0);
+    put16(&mut loca, 0);
+    put16(&mut loca, ((glyf.len() / 2) & 0xffff) as u32);
+    let mut cmap = Vec::new();
+    put16(&mut cmap, 0);
+    put16(&mut cmap, 1);
+    put16(&mut cmap, 3);
+    put16(&mut cmap, 1);
+    put32(&mut cmap, 12);
+    put16(&mut cmap, 4);
+    put16(&mut cmap, 32);
+    put16(&mut cmap, 0);
+    put16(&mut cmap, 4);
+    zeros(&mut cmap, 6);
+    put16(&mut cmap, 0x41);
+    put16(&mut cmap, 0xffff);
+    put16(&mut cmap, 0);
+    put16(&mut cmap, 0x41);
+    put16(&mut cmap, 0xffff);
+    put16(&mut cmap, 0xffc0);
+    put16(&mut cmap, 1);
+    put16(&mut cmap, 0);
+    put16(&mut cmap, 0);
+
+    let mut out = Vec::new();
+    put32(&mut out, 0x10000);
+    put16(&mut out, 7);
+    zeros(&mut out, 6);
+    let tables = [&head, &maxp, &hhea, &hmtx, &loca, &glyf, &cmap];
+    let names: [&[u8; 4]; 7] = [b"head", b"maxp", b"hhea", b"hmtx", b"loca", b"glyf", b"cmap"];
+    let mut offset: u32 = 12 + 7 * 16;
+    let mut i: usize = 0;
+    while i < 7 {
+        for &b in names[i] {
+            out.push(b);
+        }
+        put32(&mut out, 0);
+        put32(&mut out, offset);
+        let size = (tables[i].len() & 0xffff) as u32;
+        put32(&mut out, size);
+        offset = offset.saturating_add(size);
+        i = i + 1;
+    }
+    let mut i: usize = 0;
+    while i < 7 {
+        for &b in tables[i].as_slice() {
+            out.push(b);
+        }
+        i = i + 1;
+    }
+    out
+}

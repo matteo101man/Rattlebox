@@ -1,0 +1,341 @@
+//! Sprites, atlases, nine-slicing, and the list of what to draw.
+
+use std::vec::Vec;
+
+use rb_render::{Order, UiList, UiQuad};
+
+use crate::camera::Camera2d;
+use crate::num::{add, div, mul, neg, of_u32, round, sub};
+
+#[derive(Clone, Copy)]
+pub struct Sprite {
+    /// Where the anchor is in the world.
+    pub position: [f32; 2],
+    pub size: [f32; 2],
+    /// The point of the sprite that sits at `position`, in shares of its size from the bottom left:
+    /// (0.5, 0.5) is the middle, (0, 0) the bottom left corner. It may lie outside 0 to 1.
+    pub anchor: [f32; 2],
+    /// Radians, counterclockwise, about the anchor.
+    pub rotation: f32,
+    /// u0, v0 (top left) and u1, v1 (bottom right) in the texture.
+    pub uv: [f32; 4],
+    /// A UI texture handle, 1 to 7; 0 for a plain colour.
+    pub texture: u32,
+    /// Multiplies the texture.
+    pub color: [u8; 4],
+    pub flip_x: bool,
+    pub flip_y: bool,
+    /// Higher is in front; -32768 to 32767. Equal z keeps the order of pushing.
+    pub z: i32,
+    /// Corner radius and border width in world units.
+    pub radius: f32,
+    pub border: f32,
+    pub border_color: [u8; 4],
+}
+
+impl Sprite {
+    /// A plain rectangle of one colour with its middle at `position`.
+    pub fn new(position: [f32; 2], size: [f32; 2], color: [u8; 4]) -> Sprite {
+        Sprite {
+            position,
+            size,
+            anchor: [0.5, 0.5],
+            rotation: 0.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            texture: 0,
+            color,
+            flip_x: false,
+            flip_y: false,
+            z: 0,
+            radius: 0.0,
+            border: 0.0,
+            border_color: [0, 0, 0, 0],
+        }
+    }
+
+    /// The middle of the sprite in the world.
+    pub fn middle(&self) -> [f32; 2] {
+        let x = mul(sub(0.5, self.anchor[0]), self.size[0]);
+        let y = mul(sub(0.5, self.anchor[1]), self.size[1]);
+        if self.rotation == 0.0 {
+            return [add(self.position[0], x), add(self.position[1], y)];
+        }
+        let (s, c) = rb_math::sin_cos(self.rotation);
+        [
+            add(self.position[0], sub(mul(c, x), mul(s, y))),
+            add(self.position[1], add(mul(s, x), mul(c, y))),
+        ]
+    }
+
+    /// The quad that shows this sprite through `camera`.
+    pub fn quad(&self, camera: &Camera2d) -> UiQuad {
+        let z = camera.scale();
+        let at = camera.world_to_screen(self.middle());
+        let mut w = mul(self.size[0], z);
+        let mut h = mul(self.size[1], z);
+        let mut left = sub(at[0], mul(w, 0.5));
+        let mut top = sub(at[1], mul(h, 0.5));
+        if camera.pixel_perfect {
+            left = round(left);
+            top = round(top);
+            w = round(w);
+            h = round(h);
+        }
+        // A literal, since `UiQuad::new` does not promise that it cannot panic.
+        let [u0, v0, u1, v1] = self.uv;
+        let uv = [
+            if self.flip_x { u1 } else { u0 },
+            if self.flip_y { v1 } else { v0 },
+            if self.flip_x { u0 } else { u1 },
+            if self.flip_y { v0 } else { v1 },
+        ];
+        UiQuad {
+            rect: [left, top, w, h],
+            uv,
+            color: self.color,
+            color_bottom: self.color,
+            border_color: self.border_color,
+            radius: mul(self.radius, z),
+            border: mul(self.border, z),
+            // The screen's y points down, so the quad turns the other way.
+            rotation: neg(self.rotation),
+            texture: self.texture,
+        }
+    }
+}
+
+/// `value` if it is below `count`, else 0.
+pub(crate) fn below(value: u32, count: u32) -> u32
+    ensures inside { 0 < count → result < count }
+{
+    if value < count { value } else { 0 }
+}
+
+/// The column and row of cell `index` of a grid, numbered along the rows from the top left. Numbers past the
+/// end start again.
+pub fn cell(index: u32, columns: u32, rows: u32) -> (u32, u32)
+    ensures column { 0 < columns → result.0 < columns }
+    ensures row { 0 < rows → result.1 < rows }
+{
+    let column = match index.checked_rem(columns) {
+        Some(c) => c,
+        None => 0,
+    };
+    let row = match index.checked_div(columns) {
+        Some(r) => match r.checked_rem(rows) {
+            Some(r) => r,
+            None => 0,
+        },
+        None => 0,
+    };
+    (below(column, columns), below(row, rows))
+}
+
+/// A texture cut into equal cells.
+#[derive(Clone, Copy)]
+pub struct Atlas {
+    pub texture: u32,
+    /// The texture's size in texels.
+    pub width: u32,
+    pub height: u32,
+    pub columns: u32,
+    pub rows: u32,
+}
+
+impl Atlas {
+    /// The uv rectangle of a cell, half a texel inside it, so that a neighbour's colour does not bleed in.
+    pub fn uv(&self, index: u32) -> [f32; 4] {
+        let (c, r) = cell(index, self.columns, self.rows);
+        let across = div(1.0, of_u32(self.columns.max(1)));
+        let down = div(1.0, of_u32(self.rows.max(1)));
+        let inset_u = div(0.5, of_u32(self.width.max(1)));
+        let inset_v = div(0.5, of_u32(self.height.max(1)));
+        [
+            add(mul(of_u32(c), across), inset_u),
+            add(mul(of_u32(r), down), inset_v),
+            sub(mul(of_u32(c.saturating_add(1)), across), inset_u),
+            sub(mul(of_u32(r.saturating_add(1)), down), inset_v),
+        ]
+    }
+
+    /// A sprite that shows cell `index`.
+    pub fn sprite(&self, index: u32, position: [f32; 2], size: [f32; 2]) -> Sprite {
+        let mut s = Sprite::new(position, size, [255, 255, 255, 255]);
+        s.texture = self.texture;
+        s.uv = self.uv(index);
+        s
+    }
+}
+
+/// Nine-slicing: the corners of a picture keep their size, the edges and the middle stretch.
+#[derive(Clone, Copy)]
+pub struct Slicing {
+    /// Left, top, right and bottom margins, in texels.
+    pub margins: [f32; 4],
+    /// The size in texels of the part that `Sprite::uv` names.
+    pub region: [f32; 2],
+    /// World units for each texel of a margin.
+    pub scale: f32,
+}
+
+/// Puts items in order: by z, and by the order of pushing for one z.
+#[derive(Drop)]
+pub struct Canvas {
+    items: Vec<Sprite>,
+}
+
+impl Canvas {
+    pub fn new() -> Canvas {
+        Canvas { items: Vec::new() }
+    }
+
+    /// Forgets the items. Call it at the start of a frame.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn items(&self) -> &[Sprite] {
+        self.items.as_slice()
+    }
+
+    pub fn push(&mut self, sprite: Sprite)
+        ensures one { length self.new.items ≡ length self.old.items + 1 }
+    {
+        self.items.push(sprite);
+    }
+
+    /// The nine pieces of a sprite, as `slicing` cuts it; empty pieces are left out. The pieces turn about
+    /// the sprite's anchor like the whole. Flips are not applied to sliced sprites.
+    pub fn sliced(&mut self, sprite: Sprite, slicing: Slicing) {
+        let [ml, mt, mr, mb] = slicing.margins;
+        let (w, h) = (sprite.size[0], sprite.size[1]);
+        // A sprite smaller than its margins shrinks them.
+        let mut k = slicing.scale;
+        let wide = mul(add(ml, mr), k);
+        if wide > w && wide > 0.0 {
+            k = mul(k, div(w, wide));
+        }
+        let tall = mul(add(mt, mb), k);
+        if tall > h && tall > 0.0 {
+            k = mul(k, div(h, tall));
+        }
+        let xs = [0.0, mul(ml, k), sub(w, mul(mr, k)), w];
+        // From the top down.
+        let ys = [0.0, mul(mt, k), sub(h, mul(mb, k)), h];
+        let [u0, v0, u1, v1] = sprite.uv;
+        let du = div(sub(u1, u0), slicing.region[0]);
+        let dv = div(sub(v1, v0), slicing.region[1]);
+        let us = [u0, add(u0, mul(ml, du)), sub(u1, mul(mr, du)), u1];
+        let vs = [v0, add(v0, mul(mt, dv)), sub(v1, mul(mb, dv)), v1];
+        let left = neg(mul(sprite.anchor[0], w));
+        let top = mul(sub(1.0, sprite.anchor[1]), h);
+        for row in 0..3usize {
+            for column in 0..3usize {
+                let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) =
+                    (xs.get(column), xs.get(column.wrapping_add(1)), ys.get(row), ys.get(row.wrapping_add(1)))
+                else {
+                    continue
+                };
+                let (Some(&a), Some(&b), Some(&c), Some(&d)) =
+                    (us.get(column), us.get(column.wrapping_add(1)), vs.get(row), vs.get(row.wrapping_add(1)))
+                else {
+                    continue
+                };
+                let size = [sub(x1, x0), sub(y1, y0)];
+                if !(size[0] > 0.0 && size[1] > 0.0) {
+                    continue;
+                }
+                let mut piece = sprite;
+                piece.size = size;
+                piece.anchor = [
+                    div(neg(add(left, x0)), size[0]),
+                    div(neg(sub(top, y1)), size[1]),
+                ];
+                piece.uv = [a, c, b, d];
+                piece.flip_x = false;
+                piece.flip_y = false;
+                self.push(piece);
+            }
+        }
+    }
+
+    /// Appends to `out` the quads of the items that `camera` can see, back to front. Gives their number. The
+    /// renderer draws all of them in one batch (`rb_post` draws at most 8192 quads of a list).
+    ///
+    /// The one function here that may panic: `rb_render`'s list does not promise otherwise.
+    pub fn draw(&self, camera: &Camera2d, out: &mut UiList) -> usize
+        panics_only_if { ⊤ }
+    {
+        let mut order = Order::new();
+        for (i, s) in self.items.as_slice().iter().enumerate() {
+            let z = if s.z < -32768 { 0u32 } else if s.z > 32767 { 65535 } else { (s.z.wrapping_add(32768) & 0xffff) as u32 };
+            order.push(z, (i & 0xffff_ffff) as u32);
+        }
+        order.sort();
+        let width = of_u32(camera.viewport[0]);
+        let height = of_u32(camera.viewport[1]);
+        let mut drawn = 0usize;
+        for at in 0..order.len() {
+            let Some((_, item)) = order.get(at) else { continue };
+            let Some(sprite) = self.items.as_slice().get(item as usize) else { continue };
+            let quad = sprite.quad(camera);
+            let [x, y, w, h] = quad.rect;
+            // A turned quad reaches as far as half its width and height together.
+            let reach = if quad.rotation == 0.0 { 0.0 } else { mul(add(w, h), 0.5) };
+            if add(add(x, w), reach) < 0.0 || add(add(y, h), reach) < 0.0 || sub(x, reach) > width
+                || sub(y, reach) > height
+            {
+                continue;
+            }
+            out.push(quad);
+            drawn = drawn.saturating_add(1);
+        }
+        drawn
+    }
+}
+
+/// An RGBA8 picture made `factor` times as large by repeating texels. The UI pass filters linearly; pixel art
+/// stays sharp when it is uploaded this much larger than it is drawn small. `None` if the sizes do not fit.
+pub fn upscale(width: usize, height: usize, rgba: &[u8], factor: usize) -> Option<Vec<u8>>
+    ensures sized {
+        (out : _) → result ≡ Some out → length out ≡ width * factor * (height * factor) * 4
+    }
+{
+    if Some(rgba.len()) != width.checked_mul(height).and_then(|a| a.checked_mul(4)) {
+        return None;
+    }
+    let wide = width.checked_mul(factor)?;
+    let tall = height.checked_mul(factor)?;
+    let size = wide.checked_mul(tall).and_then(|a| a.checked_mul(4))?;
+    if size > 1 << 28 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(size);
+    for y in 0..tall {
+        let row = match y.checked_div(factor) {
+            Some(r) => r.saturating_mul(width),
+            None => 0,
+        };
+        for x in 0..wide {
+            let column = match x.checked_div(factor) {
+                Some(c) => c,
+                None => 0,
+            };
+            let from = row.saturating_add(column).saturating_mul(4);
+            for k in 0..4usize {
+                out.push(match rgba.get(from.saturating_add(k)) {
+                    Some(&v) => v,
+                    None => 0,
+                });
+            }
+        }
+    }
+    if out.len() != size {
+        return None;
+    }
+    Some(out)
+}

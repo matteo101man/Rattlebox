@@ -1,0 +1,19 @@
+use crate::{Dump, FrameGraph, bar};
+
+#[test]
+fn the_graph_keeps_the_latest_frames() panics_only_if { ⊤ } {
+    let mut g = FrameGraph::new(3);
+    assert!(g.fps_tenths() == 0);
+    g.push(99_000_000);
+    g.push(10_000_000);
+    g.push(20_000_000);
+    g.push(10_000_000);
+    assert!(g.len() == 3 && g.worst_ns() == 20_000_000 && g.fps_tenths() == 750);
+    let bars = g.bars(20_000_000, 40);
+    assert!(bars.len() == 3 && bars[0] == 20 && bars[1] == 40 && bars[2] == 20);
+    assert!(bar(5, 0, 8) == 8 && bar(1000, 10, 8) == 8);
+    let mut d = Dump::new();
+    d.line("frames", 3);
+    d.line("hash", 18446744073709551615);
+    assert!(d.text() == "frames 3\nhash 18446744073709551615\n");
+}

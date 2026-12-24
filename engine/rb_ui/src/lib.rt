@@ -1,0 +1,297 @@
+//! A retained tree of widgets with flexbox-style layout in whole pixels, mouse and keyboard focus, sliders,
+//! bars, a little animation, and output as `rb_render::UiList` quads (`docs/guide/ui-draw.md`). No IO.
+//!
+//! A game builds its screens once, keeps the ids, and each frame calls `update`, `layout` and `draw`.
+//! `soft` draws the quads without a GPU, for tools and pictures.
+
+//!
+//! The layout arithmetic (`clamp_into`, `share`, `inner`) is `never_panics`; the crate as a whole is not,
+//! because the methods of `rb_render::UiList` that drawing calls don't promise it.
+
+#![targets("x86_64-linux")]
+
+pub mod anim;
+pub mod rich;
+pub mod draw;
+pub mod interact;
+pub mod layout;
+pub mod soft;
+pub mod style;
+
+pub use draw::{ATLAS_TEXTURE, atlas_rgba, atlas_rows};
+pub use anim::{Ease, Tween, ease};
+pub use interact::{Cursor, UiEvent};
+pub use layout::Rect;
+pub use style::{Align, Justify, Size, Style};
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BarKind {
+    /// Fills from the left; lost health stays for a moment as a pale stretch.
+    Health,
+    /// The same, filled from the right: the rival's.
+    HealthRight,
+    /// Grows from the middle to both sides and turns red as it fills.
+    Posture,
+    /// A plain filling line, for loading.
+    Progress,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Box,
+    Label,
+    Button,
+    /// A line of a main menu: text only, with a brush stroke behind it in focus.
+    MenuItem,
+    Slider,
+    Toggle,
+    Bar(BarKind),
+    /// A UI texture: handle and texture coordinates.
+    Image(u32, [f32; 4]),
+    /// A long brush stroke, stretched over the node.
+    Stroke,
+    /// The open ink circle.
+    Circle,
+    /// One of so many: a label, and in `detail` the name of the chosen one. `value` is its number.
+    Choice(u32),
+    /// A label and in `detail` the key that is bound to it; choosing it asks for another.
+    Key,
+    /// The first character of the text in the brush face, centred by its ink, on the node's background.
+    Seal,
+    /// The background colour at the left edge, fading to the bottom colour at the right.
+    Shade,
+    /// Text with colour tags, broken into lines at the node's width (see `rich`).
+    Paragraph,
+    /// A column whose children are cut to its box and moved up by `scroll` pixels.
+    Scroll,
+    /// One line of typed text; `value` is the cursor's place in characters.
+    Field,
+}
+
+#[derive(Drop)]
+pub struct Node {
+    pub kind: Kind,
+    pub style: Style,
+    pub text: String,
+    /// The second text of a choice or a key row.
+    pub detail: String,
+    /// Sliders and bars: from 0 to 1000. Toggles: 0 or 1000.
+    pub value: u32,
+    pub visible: bool,
+    pub parent: u32,
+    pub children: Vec<u32>,
+    pub rect: Rect,
+    pub(crate) wanted: (u32, u32),
+    /// Focus highlight, from 0 to 1000.
+    pub(crate) glow: u32,
+    /// The pale stretch of a health bar, and how long it still waits.
+    pub(crate) trail: u32,
+    pub(crate) hold: u32,
+    /// Seen through `visible` and every parent's.
+    pub(crate) shown: bool,
+    pub(crate) alpha: u32,
+    /// The caller's own fade of this node and its children, from 0 to 1000.
+    pub opacity: u32,
+    /// How far a scroll box is scrolled, in pixels, and the height of its content.
+    pub scroll: u32,
+    pub(crate) content: u32,
+    /// How far this node is drawn above its place, and what it is cut to, from the scroll boxes about it.
+    pub(crate) lift: u32,
+    pub(crate) cut: Option<Rect>,
+}
+
+#[derive(Drop)]
+pub struct Ui {
+    pub nodes: Vec<Node>,
+    pub focus: Option<u32>,
+    pub(crate) dragging: Option<u32>,
+    pub(crate) last_mouse: (i32, i32),
+    /// Milliseconds since the screen appeared, for entrances.
+    pub age: u32,
+}
+
+/// The id that stands for no parent.
+pub const NONE: u32 = 0xffff_ffff;
+
+impl Ui {
+    /// A tree with its root, node 0, which fills the window.
+    pub fn new() -> Ui {
+        let mut ui = Ui { nodes: Vec::new(), focus: None, dragging: None, last_mouse: (-1, -1), age: 0 };
+        let _root = ui.push(NONE, Kind::Box, Style::column(), "");
+        ui
+    }
+
+    fn push(&mut self, parent: u32, kind: Kind, style: Style, text: &str) -> u32 {
+        let id = (self.nodes.len() & 0xffff) as u32;
+        self.nodes.push(Node {
+            kind,
+            style,
+            text: String::from(text),
+            detail: String::new(),
+            value: 0,
+            visible: true,
+            parent,
+            children: Vec::new(),
+            rect: Rect { x: 0, y: 0, w: 0, h: 0 },
+            wanted: (0, 0),
+            glow: 0,
+            trail: 0,
+            hold: 0,
+            shown: true,
+            alpha: 1000,
+            opacity: 1000,
+            scroll: 0,
+            content: 0,
+            lift: 0,
+            cut: None,
+        });
+        id
+    }
+
+    /// Adds a node below `parent`, which must be an id that this tree gave; else below the root. A child's
+    /// id is above its parent's, so one pass forward or back visits parents and children in order.
+    pub fn add(&mut self, parent: u32, kind: Kind, style: Style, text: &str) -> u32 {
+        if self.nodes.len() >= 4096 {
+            return 0;
+        }
+        let parent = if (parent as usize) < self.nodes.len() { parent } else { 0 };
+        let id = self.push(parent, kind, style, text);
+        if let Some(p) = self.nodes.get_mut(parent as usize) {
+            p.children.push(id);
+        }
+        id
+    }
+
+    pub fn paragraph(&mut self, parent: u32, style: Style, markup: &str) -> u32 {
+        self.add(parent, Kind::Paragraph, style, markup)
+    }
+
+    pub fn scroll_box(&mut self, parent: u32, style: Style) -> u32 {
+        self.add(parent, Kind::Scroll, style, "")
+    }
+
+    pub fn field(&mut self, parent: u32, style: Style, text: &str) -> u32 {
+        let id = self.add(parent, Kind::Field, style, text);
+        let n = text.chars().count();
+        if let Some(node) = self.nodes.get_mut(id as usize) {
+            node.value = (n & 0xffff) as u32;
+        }
+        id
+    }
+
+    pub fn panel(&mut self, parent: u32, style: Style) -> u32 {
+        self.add(parent, Kind::Box, style, "")
+    }
+
+    pub fn label(&mut self, parent: u32, style: Style, text: &str) -> u32 {
+        self.add(parent, Kind::Label, style, text)
+    }
+
+    pub fn button(&mut self, parent: u32, style: Style, text: &str) -> u32 {
+        self.add(parent, Kind::Button, style, text)
+    }
+
+    pub fn menu_item(&mut self, parent: u32, style: Style, text: &str) -> u32 {
+        self.add(parent, Kind::MenuItem, style, text)
+    }
+
+    pub fn slider(&mut self, parent: u32, style: Style, text: &str, value: u32) -> u32 {
+        let id = self.add(parent, Kind::Slider, style, text);
+        self.set_value(id, value);
+        id
+    }
+
+    pub fn toggle(&mut self, parent: u32, style: Style, text: &str, on: bool) -> u32 {
+        let id = self.add(parent, Kind::Toggle, style, text);
+        self.set_value(id, if on { 1000 } else { 0 });
+        id
+    }
+
+    pub fn bar(&mut self, parent: u32, kind: BarKind, style: Style, value: u32) -> u32 {
+        let id = self.add(parent, Kind::Bar(kind), style, "");
+        self.set_value(id, value);
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.trail = n.value;
+        }
+        id
+    }
+
+    pub fn choice(&mut self, parent: u32, style: Style, text: &str, count: u32, chosen: u32, name: &str) -> u32 {
+        let id = self.add(parent, Kind::Choice(count.min(1000)), style, text);
+        self.set_value(id, chosen);
+        self.set_detail(id, name);
+        id
+    }
+
+    pub fn key_row(&mut self, parent: u32, style: Style, text: &str, key: &str) -> u32 {
+        let id = self.add(parent, Kind::Key, style, text);
+        self.set_detail(id, key);
+        id
+    }
+
+    pub fn seal(&mut self, parent: u32, style: Style, glyph: &str) -> u32 {
+        self.add(parent, Kind::Seal, style, glyph)
+    }
+
+    pub fn set_detail(&mut self, id: u32, detail: &str) {
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.detail = String::from(detail);
+        }
+    }
+
+    /// Sets a slider, toggle or bar; above 1000 counts as 1000.
+    pub fn set_value(&mut self, id: u32, value: u32) {
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            let v = value.min(1000);
+            if v < n.value {
+                n.hold = 500;
+            }
+            n.value = v;
+        }
+    }
+
+    pub fn value(&self, id: u32) -> u32 {
+        match self.nodes.get(id as usize) {
+            Some(n) => n.value,
+            None => 0,
+        }
+    }
+
+    pub fn set_text(&mut self, id: u32, text: &str) {
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.text = String::from(text);
+        }
+    }
+
+    pub fn set_opacity(&mut self, id: u32, opacity: u32) {
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.opacity = opacity.min(1000);
+        }
+    }
+
+    pub fn set_visible(&mut self, id: u32, visible: bool) {
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.visible = visible;
+        }
+    }
+
+    pub fn rect(&self, id: u32) -> Rect {
+        match self.nodes.get(id as usize) {
+            Some(n) => n.rect,
+            None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+    }
+
+    /// Starts the entrances again and drops the focus: call it when this screen is shown.
+    pub fn enter(&mut self) {
+        self.age = 0;
+        self.focus = None;
+        self.dragging = None;
+    }
+}
+
+#[cfg(test)]
+mod tests;

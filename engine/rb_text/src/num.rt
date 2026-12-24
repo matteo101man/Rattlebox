@@ -1,0 +1,29 @@
+//! Floats whose operators owe no proof, and conversions that are known not to panic.
+
+use core::num::MaybeNan;
+
+pub type Real = MaybeNan<f32>;
+
+#[inline(always)]
+#[never_panics]
+pub fn real(x: f32) -> Real {
+    MaybeNan::<f32>::new(x)
+}
+
+#[inline(always)]
+#[never_panics]
+pub fn plain(x: Real) -> f32 {
+    f32::from_bits(x.to_bits())
+}
+
+/// A whole number of up to 24 bits as a float, exactly.
+#[inline(always)]
+pub fn small(n: i32) -> f32 {
+    if n > 0xff_ffff {
+        16777215.0
+    } else if n < -0xff_ffff {
+        -16777215.0
+    } else {
+        n as f32
+    }
+}

@@ -1,0 +1,47 @@
+//! The seam to `rb_duel_ui`: the screens, their input, and the list the renderer draws.
+
+use rb_duel_ui::{Command, Front, Model, Screen};
+use rb_input::InputState;
+use rb_render::UiList;
+use rb_text::Text;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Menu {
+    pub front: Front,
+    pub model: Model,
+    pub text: Text,
+    pub list: UiList,
+    /// The glyph atlas version the renderer has.
+    pub atlas: u64,
+    pub uploaded: bool,
+}
+
+impl Menu {
+    #[partial]
+    #[unconfined]
+    pub fn new() -> Menu {
+        let mut model = Model::new();
+        model.screen = Screen::Loading;
+        Menu { front: Front::new(), model, text: Text::new(2048, 2048), list: UiList::new(), atlas: 0, uploaded: false }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn frame(&mut self, input: &mut InputState, millis: u32) -> Vec<Command> {
+        self.front.frame(&mut self.model, input, millis)
+    }
+
+    /// A command that no click made: for the scripted runs.
+    #[partial]
+    #[unconfined]
+    pub fn command(&mut self, command: Command) {
+        self.model.apply(command);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn draw(&mut self, width: u32, height: u32) {
+        self.front.draw(&self.model, &mut self.text, &mut self.list, width, height, None);
+    }
+}

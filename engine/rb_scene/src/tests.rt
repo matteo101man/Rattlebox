@@ -1,0 +1,57 @@
+use crate as rb_scene;
+use rb_reflect::reflect_struct;
+use rb_scene::{Component, Document, Problem, Scene};
+
+#[derive(Drop)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
+}
+
+reflect_struct!(Position { x, y });
+
+const TEXT: &str = "prefab \"lantern\"\n  light warmth=0.8 range=5.0\nprefab \"red lantern\" from=\"lantern\"\n  light warmth=1.0\n  position x=0.0 y=2.0\nentity \"gate\"\n  position x=1.5 y=0.0\nentity \"left\" parent=0 from=\"red lantern\"\n  position x=-1.0\nentity \"dark\" from=\"red lantern\"\n  -light\n";
+
+#[test]
+fn prefabs_and_patches_are_applied() panics_only_if { ⊤ } {
+    let Ok(doc) = Document::load(TEXT) else { panic!("load") };
+    let scene = doc.resolve();
+    assert!(scene.nodes.len() == 3);
+    let Some(left) = scene.nodes.get(1) else { panic!("left") };
+    assert!(left.parent == Some(0));
+    let Some(position) = left.get("position") else { panic!("position") };
+    let Some(at) = position.read::<Position>() else { panic!("read") };
+    assert!(at.x == -1.0 && at.y == 2.0);
+    let Some(light) = left.get("light") else { panic!("light") };
+    let Some(rb_reflect::Scalar::Float(warmth)) = light.fields.get("warmth") else { panic!("warmth") };
+    assert!(*warmth == 1.0 && light.fields.get("range").is_some());
+    let Some(dark) = scene.nodes.get(2) else { panic!("dark") };
+    assert!(dark.get("light").is_none() && dark.get("position").is_some());
+}
+
+#[test]
+fn a_document_round_trips_through_text() panics_only_if { ⊤ } {
+    let Ok(doc) = Document::load(TEXT) else { panic!("load") };
+    assert!(doc.save().as_str() == TEXT);
+}
+
+#[test]
+fn a_scene_round_trips_through_text() panics_only_if { ⊤ } {
+    let mut scene = Scene::new();
+    let Some(post) = scene.add("post \"a\"", None) else { panic!("add") };
+    assert!(scene.put(post, Component::of("position", &Position { x: 1.0, y: -2.5 })));
+    assert!(scene.add("lantern", Some(post)).is_some() && scene.add("bad", Some(9)).is_none());
+    let text = scene.save();
+    let Ok(loaded) = Scene::load(text.as_str()) else { panic!("load") };
+    assert!(loaded.save().as_str() == text.as_str() && loaded.nodes.len() == 2);
+}
+
+#[test]
+fn junk_is_refused_with_its_line() panics_only_if { ⊤ } {
+    assert!(matches!(Scene::load("light x=1.0"), Err(Problem::Stray(1))));
+    assert!(matches!(Scene::load("entity name"), Err(Problem::BadLine(1))));
+    assert!(matches!(Scene::load("entity \"a\"\nentity \"b\" parent=1"), Err(Problem::BadParent(2))));
+    assert!(matches!(Scene::load("entity \"a\" from=\"none\""), Err(Problem::BadPrefab(1))));
+    assert!(matches!(Scene::load("prefab \"a\"\nprefab \"a\""), Err(Problem::BadPrefab(2))));
+    assert!(matches!(Scene::load("entity \"a\"\n  p x=\""), Err(Problem::BadLine(2))));
+}

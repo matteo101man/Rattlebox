@@ -1,0 +1,21 @@
+//! Vectors, quaternions and matrices on SIMD lanes. Scalar work goes through `Real` or lanes,
+//! since operators on a bare `f32` would owe a proof that no NaN comes out.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod affine;
+mod mat;
+mod quat;
+pub mod scalar;
+mod trig;
+mod vec;
+
+#[cfg(test)]
+mod tests;
+
+pub use affine::Affine;
+pub use mat::Mat4;
+pub use quat::Quat;
+pub use trig::{sin_cos, sin_cos_x4, sin_cos_x8, yaw_of};
+pub use vec::{Vec2, Vec3, Vec4};

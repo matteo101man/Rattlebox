@@ -1,0 +1,99 @@
+//! Known answers.
+
+use super::*;
+use rb_lanes::real;
+
+const HALF_PI: f32 = 1.5707964;
+
+fn near(a: f32, b: f32) -> bool {
+    (real(a) - real(b)).abs() < real(0.0001)
+}
+
+fn near3(a: Vec3, x: f32, y: f32, z: f32) -> bool {
+    near(a.x(), x) && near(a.y(), y) && near(a.z(), z)
+}
+
+#[test]
+fn dot_and_cross()
+    panics_only_if { ⊤ }
+{
+    assert!(near(Vec3::new(1.0, 2.0, 3.0).dot(Vec3::new(4.0, -5.0, 6.0)), 12.0));
+    assert!(near3(Vec3::new(1.0, 0.0, 0.0).cross(Vec3::new(0.0, 1.0, 0.0)), 0.0, 0.0, 1.0));
+    assert!(near3(Vec3::new(2.0, 3.0, 4.0).cross(Vec3::new(5.0, 6.0, 7.0)), -3.0, 6.0, -3.0));
+}
+
+#[test]
+fn normalizes()
+    panics_only_if { ⊤ }
+{
+    assert!(near3(Vec3::new(3.0, 0.0, 4.0).normalize(), 0.6, 0.0, 0.8));
+    assert!(near3(Vec3::zero().normalize(), 0.0, 0.0, 0.0));
+}
+
+#[test]
+fn sines_and_cosines()
+    panics_only_if { ⊤ }
+{
+    let (s, c) = sin_cos(0.5);
+    assert!(near(s, 0.47942555) && near(c, 0.87758255));
+    let (s, c) = sin_cos(-2.5);
+    assert!(near(s, -0.5984721) && near(c, -0.8011436));
+    let (s, c) = sin_cos(100.0);
+    assert!(near(s, -0.50636566) && near(c, 0.8623189));
+}
+
+#[test]
+fn quarter_turn()
+    panics_only_if { ⊤ }
+{
+    let q = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), HALF_PI);
+    assert!(near3(q.rotate(Vec3::new(1.0, 0.0, 0.0)), 0.0, 1.0, 0.0));
+    let half_turn = q * q;
+    assert!(near3(half_turn.rotate(Vec3::new(1.0, 0.0, 0.0)), -1.0, 0.0, 0.0));
+}
+
+#[test]
+fn slerp_halfway()
+    panics_only_if { ⊤ }
+{
+    let end = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), HALF_PI);
+    let middle = Quat::identity().slerp(end, 0.5);
+    assert!(near3(middle.rotate(Vec3::new(1.0, 0.0, 0.0)), 0.70710677, 0.70710677, 0.0));
+}
+
+#[test]
+fn matrices()
+    panics_only_if { ⊤ }
+{
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::zero(), Vec3::new(0.0, 1.0, 0.0));
+    let origin = view.mul_vec4(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    assert!(near3(origin.truncate(), 0.0, 0.0, -5.0));
+    let projection = Mat4::perspective_rh(HALF_PI, 1.0, 1.0, 10.0);
+    let at_near = projection.mul_vec4(Vec4::new(0.0, 0.0, -1.0, 1.0));
+    assert!(near(at_near.z(), 0.0) && near(at_near.w(), 1.0));
+    let at_far = projection.mul_vec4(Vec4::new(0.0, 0.0, -10.0, 1.0));
+    assert!(near(at_far.z(), 10.0) && near(at_far.w(), 10.0));
+}
+
+#[test]
+fn affine_composes()
+    panics_only_if { ⊤ }
+{
+    let turn = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), HALF_PI);
+    let a = Affine::from_scale_rotation_translation(Vec3::splat(2.0), turn, Vec3::new(1.0, 0.0, 0.0));
+    assert!(near3(a.transform_point(Vec3::new(1.0, 0.0, 0.0)), 1.0, 2.0, 0.0));
+    assert!(near3((a * a).transform_point(Vec3::zero()), 1.0, 2.0, 0.0));
+}
+
+#[test]
+fn angles()
+    panics_only_if { ⊤ }
+{
+    let (s, c) = sin_cos(2.0);
+    assert!(near(s, 0.9092974) && near(c, -0.4161468));
+    assert!(near(yaw_of(1.0, 0.0), 1.5707964) && near(yaw_of(0.0, -1.0), 3.1415927));
+    assert!(near(yaw_of(-1.0, 1.0), -0.7853982));
+    let q = Quat::between(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    let v = q.rotate(Vec3::new(2.0, 0.0, 0.0));
+    assert!(near(v.x(), 0.0) && near(v.y(), 2.0));
+}

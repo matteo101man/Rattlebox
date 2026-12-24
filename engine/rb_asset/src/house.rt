@@ -1,0 +1,230 @@
+//! `assets/house/house.json`.
+
+use std::vec::Vec;
+
+use rb_codec::json::{self, Value};
+use rb_data::Bounds;
+
+use crate::Error;
+use crate::fields::{array, flag, float, float_or, floats, list, member, text, texts};
+
+#[derive(Clone, Copy)]
+pub struct Spawn {
+    pub position: [f32; 3],
+    pub yaw_deg: f32,
+    pub forward: [f32; 3],
+}
+
+/// A box turned about +Y.
+#[derive(Clone, Copy)]
+pub struct Oriented {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub yaw_deg: f32,
+}
+
+#[derive(Drop)]
+pub struct Collider {
+    pub name: Vec<u8>,
+    pub shape: Oriented,
+}
+
+/// A door or a prop: one intact node and the pieces it breaks into.
+#[derive(Drop)]
+pub struct Breakable {
+    pub name: Vec<u8>,
+    /// "shoji", "andon" and so on.
+    pub kind: Vec<u8>,
+    pub node: Vec<u8>,
+    pub position: [f32; 3],
+    pub yaw_deg: f32,
+    pub rotation: [f32; 4],
+    pub size: [f32; 3],
+    pub fracture_nodes: Vec<Vec<u8>>,
+    pub lightmap: Vec<u8>,
+    pub collision: Oriented,
+    pub initially_slid_open: bool,
+    pub blocks_movement: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LightKind {
+    Point,
+    Directional,
+}
+
+#[derive(Drop)]
+pub struct Light {
+    pub name: Vec<u8>,
+    pub kind: LightKind,
+    pub casts_shadow: bool,
+    pub color_linear: [f32; 3],
+    /// Of a point light.
+    pub position: [f32; 3],
+    /// Of a directional light: the way the light travels.
+    pub direction: [f32; 3],
+    pub intensity_w_per_sr: f32,
+    pub irradiance_w_per_m2: f32,
+    pub range_m: f32,
+    pub source_radius_m: f32,
+    /// The prop whose breaking puts the light out; empty for none.
+    pub attached_prop: Vec<u8>,
+}
+
+/// The lightmap of one node of the static file.
+#[derive(Drop)]
+pub struct NodeLightmap {
+    pub node: Vec<u8>,
+    pub file: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct House {
+    pub static_file: Vec<u8>,
+    pub doors_file: Vec<u8>,
+    pub props_file: Vec<u8>,
+    pub lightmap_files: Vec<Vec<u8>>,
+    pub static_lightmaps: Vec<NodeLightmap>,
+    /// Linear light is `pow(texel, gamma) * range`.
+    pub lightmap_range: f32,
+    pub lightmap_gamma: f32,
+    pub emissive_materials: Vec<Vec<u8>>,
+    pub unlit_materials: Vec<Vec<u8>>,
+    pub double_sided_materials: Vec<Vec<u8>>,
+    pub no_shadow_materials: Vec<Vec<u8>>,
+    pub player_spawn: Spawn,
+    pub enemy_spawn: Spawn,
+    pub extra_spawns: Vec<Spawn>,
+    pub camera_main: Bounds,
+    pub camera_extra: Vec<Bounds>,
+    pub arena_floor_y: f32,
+    pub garden_floor_y: f32,
+    pub doors: Vec<Breakable>,
+    pub props: Vec<Breakable>,
+    pub collision: Vec<Collider>,
+    pub lights: Vec<Light>,
+}
+
+fn spawn(v: &Value) -> Result<Spawn, Error> {
+    Ok(Spawn {
+        position: floats::<3>(v, "position")?,
+        yaw_deg: float(v, "yaw_deg")?,
+        forward: floats::<3>(v, "forward")?,
+    })
+}
+
+fn oriented(v: &Value) -> Result<Oriented, Error> {
+    Ok(Oriented {
+        center: floats::<3>(v, "center")?,
+        half_extents: floats::<3>(v, "half_extents")?,
+        yaw_deg: float_or(v, "yaw_deg", 0.0),
+    })
+}
+
+fn bounds(v: &Value) -> Result<Bounds, Error> {
+    Ok(Bounds { low: floats::<3>(v, "min")?, high: floats::<3>(v, "max")? })
+}
+
+fn breakables(root: &Value, key: &str) -> Result<Vec<Breakable>, Error> {
+    let mut out: Vec<Breakable> = Vec::new();
+    for v in list(root, key) {
+        out.push(Breakable {
+            name: text(v, "name"),
+            kind: text(v, "type"),
+            node: text(v, "node"),
+            position: floats::<3>(v, "position")?,
+            yaw_deg: float_or(v, "yaw_deg", 0.0),
+            rotation: floats::<4>(v, "rotation_quat_xyzw")?,
+            size: floats::<3>(v, "size")?,
+            fracture_nodes: texts(v, "fracture_nodes"),
+            lightmap: text(v, "lightmap"),
+            collision: oriented(member(v, "collision")?)?,
+            initially_slid_open: flag(v, "initially_slid_open"),
+            blocks_movement: flag(v, "blocks_movement"),
+        });
+    }
+    Ok(out)
+}
+
+fn light(v: &Value) -> Result<Light, Error> {
+    let kind = text(v, "type");
+    let kind = if kind.as_slice() == b"point" {
+        LightKind::Point
+    } else if kind.as_slice() == b"directional" {
+        LightKind::Directional
+    } else {
+        return Err(Error::Unsupported("a kind of light"));
+    };
+    let (position, direction) = match kind {
+        LightKind::Point => (floats::<3>(v, "position")?, [0.0; 3]),
+        LightKind::Directional => ([0.0; 3], floats::<3>(v, "direction")?),
+    };
+    Ok(Light {
+        name: text(v, "name"),
+        kind,
+        casts_shadow: flag(v, "casts_shadow"),
+        color_linear: floats::<3>(v, "color_linear")?,
+        position,
+        direction,
+        intensity_w_per_sr: float_or(v, "intensity_w_per_sr", 0.0),
+        irradiance_w_per_m2: float_or(v, "irradiance_w_per_m2", 0.0),
+        range_m: float_or(v, "range_m", 0.0),
+        source_radius_m: float_or(v, "source_radius_m", 0.0),
+        attached_prop: text(v, "attached_prop"),
+    })
+}
+
+pub fn parse(bytes: &[u8]) -> Result<House, Error> {
+    let root = json::parse(bytes)?;
+    let files = member(&root, "files")?;
+    let lightmaps = member(&root, "lightmaps")?;
+    let materials = member(&root, "materials")?;
+    let spawns = member(&root, "spawns")?;
+    let cameras = member(&root, "camera_bounds")?;
+    let mut static_lightmaps: Vec<NodeLightmap> = Vec::new();
+    for m in member(lightmaps, "static_nodes")?.members() {
+        if let Some(file) = m.value.as_bytes() {
+            static_lightmaps.push(NodeLightmap { node: crate::fields::copy(&m.key), file: crate::fields::copy(file) });
+        }
+    }
+    let mut extra_spawns: Vec<Spawn> = Vec::new();
+    for s in list(spawns, "extra") {
+        extra_spawns.push(spawn(s)?);
+    }
+    let mut camera_extra: Vec<Bounds> = Vec::new();
+    for b in list(cameras, "extra") {
+        camera_extra.push(bounds(b)?);
+    }
+    let mut collision: Vec<Collider> = Vec::new();
+    for c in list(&root, "collision") {
+        collision.push(Collider { name: text(c, "name"), shape: oriented(c)? });
+    }
+    let mut lights: Vec<Light> = Vec::new();
+    for l in list(&root, "lights") {
+        lights.push(light(l)?);
+    }
+    Ok(House {
+        static_file: text(files, "static"),
+        doors_file: text(files, "doors"),
+        props_file: text(files, "props"),
+        lightmap_files: texts(lightmaps, "files"),
+        static_lightmaps,
+        lightmap_range: float(lightmaps, "range")?,
+        lightmap_gamma: float(lightmaps, "gamma")?,
+        emissive_materials: texts(materials, "emissive"),
+        unlit_materials: texts(materials, "unlit_recommended"),
+        double_sided_materials: texts(materials, "double_sided"),
+        no_shadow_materials: texts(materials, "no_shadow_casting"),
+        player_spawn: spawn(member(spawns, "player")?)?,
+        enemy_spawn: spawn(member(spawns, "enemy")?)?,
+        extra_spawns,
+        camera_main: bounds(member(cameras, "main")?)?,
+        camera_extra,
+        arena_floor_y: float(&root, "arena_floor_y")?,
+        garden_floor_y: float(&root, "garden_floor_y")?,
+        doors: breakables(&root, "doors")?,
+        props: breakables(&root, "props")?,
+        collision,
+        lights,
+    })
+}

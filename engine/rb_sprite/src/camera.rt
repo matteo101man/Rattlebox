@@ -1,0 +1,72 @@
+use crate::num::{add, div, max, mul, of_u32, round, sub};
+
+/// A view of the plane: what is at `center` shows in the middle of the window.
+#[derive(Clone, Copy)]
+pub struct Camera2d {
+    pub center: [f32; 2],
+    /// Screen pixels in a world unit.
+    pub zoom: f32,
+    /// Window width and height in pixels.
+    pub viewport: [u32; 2],
+    /// Whole-number zoom, and everything on whole screen pixels, for pixel art.
+    pub pixel_perfect: bool,
+}
+
+impl Camera2d {
+    /// Looks at (0, 0) with a world unit for each pixel.
+    pub fn new(width: u32, height: u32) -> Camera2d {
+        Camera2d { center: [0.0, 0.0], zoom: 1.0, viewport: [width, height], pixel_perfect: false }
+    }
+
+    /// Shows at least a world rectangle of this size about `center`, as large as the window allows.
+    pub fn fit(width: u32, height: u32, world: [f32; 2], center: [f32; 2]) -> Camera2d {
+        let x = div(of_u32(width), world[0]);
+        let y = div(of_u32(height), world[1]);
+        let zoom = if x < y { x } else { y };
+        Camera2d { center, zoom, viewport: [width, height], pixel_perfect: false }
+    }
+
+    /// The zoom that is used: a whole number of at least 1 when pixel perfect.
+    pub fn scale(&self) -> f32 {
+        if self.pixel_perfect {
+            max(round(self.zoom), 1.0)
+        } else if self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        }
+    }
+
+    /// The centre that is used: on a whole screen pixel when pixel perfect.
+    pub fn eye(&self) -> [f32; 2] {
+        if self.pixel_perfect {
+            let z = self.scale();
+            [div(round(mul(self.center[0], z)), z), div(round(mul(self.center[1], z)), z)]
+        } else {
+            self.center
+        }
+    }
+
+    fn middle(&self) -> [f32; 2] {
+        [mul(of_u32(self.viewport[0]), 0.5), mul(of_u32(self.viewport[1]), 0.5)]
+    }
+
+    /// Window pixels (from the top left, y down) of a world point.
+    pub fn world_to_screen(&self, p: [f32; 2]) -> [f32; 2] {
+        let (z, eye, mid) = (self.scale(), self.eye(), self.middle());
+        [add(mid[0], mul(sub(p[0], eye[0]), z)), sub(mid[1], mul(sub(p[1], eye[1]), z))]
+    }
+
+    /// The world point under a window pixel, for the mouse.
+    pub fn screen_to_world(&self, p: [f32; 2]) -> [f32; 2] {
+        let (z, eye, mid) = (self.scale(), self.eye(), self.middle());
+        [add(eye[0], div(sub(p[0], mid[0]), z)), sub(eye[1], div(sub(p[1], mid[1]), z))]
+    }
+
+    /// The least and greatest x and y of the world that shows: left, bottom, right, top.
+    pub fn view(&self) -> [f32; 4] {
+        let low = self.screen_to_world([0.0, of_u32(self.viewport[1])]);
+        let high = self.screen_to_world([of_u32(self.viewport[0]), 0.0]);
+        [low[0], low[1], high[0], high[1]]
+    }
+}

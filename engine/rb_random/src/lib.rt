@@ -1,0 +1,125 @@
+//! A seedable generator (SplitMix64) and sampling. The same seed gives the same sequence on every run.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rb_math::{Vec2, Vec3, sin_cos, scalar};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    /// A number in `0..n`, or 0 when `n` is 0. The bias is below `n / 2^64`.
+    pub fn below(&mut self, n: u32) -> u32
+        ensures inside { 0 < n → result < n }
+    {
+        if n == 0 {
+            return 0;
+        }
+        (self.next_u64() % (n as u64)) as u32
+    }
+
+    /// A number in `low..high`, or `low` when the range is empty.
+    pub fn between(&mut self, low: u32, high: u32) -> u32
+        ensures from_low { low ≤ result }
+        ensures under { low < high → result < high }
+    {
+        if low >= high {
+            return low;
+        }
+        let span = high - low;
+        low + self.below(span)
+    }
+
+    /// In `0.0..1.0`, in steps of 2^-24.
+    pub fn unit(&mut self) -> f32 {
+        let top = self.next_u32() >> 8;
+        scalar::mul(scalar::of_u32(top), 1.0 / 16777216.0)
+    }
+
+    pub fn range_f32(&mut self, low: f32, high: f32) -> f32 {
+        scalar::lerp(low, high, self.unit())
+    }
+
+    /// `true` with probability `percent / 100`.
+    pub fn percent(&mut self, percent: u32) -> bool {
+        self.below(100) < percent
+    }
+
+    /// An index chosen by weight, `None` if every weight is 0.
+    pub fn weighted(&mut self, weights: &[u32]) -> Option<usize> {
+        let mut total: u64 = 0;
+        for &w in weights {
+            total = total.saturating_add(w as u64);
+        }
+        if total == 0 {
+            return None;
+        }
+        let mut left = self.next_u64() % total;
+        let mut i: usize = 0;
+        'walk: while i < weights.len() {
+            let w = weights[i] as u64;
+            if left < w {
+                return Some(i);
+            }
+            left -= w;
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// Fisher-Yates.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        let mut i = items.len();
+        'swaps: while i > 1 {
+            i -= 1;
+            let j = (self.next_u64() % (i as u64).saturating_add(1).max(1)) as usize;
+            if j < items.len() && i < items.len() {
+                items.swap(i, j);
+            }
+        }
+    }
+
+    /// A direction on the unit circle.
+    pub fn on_circle(&mut self) -> Vec2 {
+        let (s, c) = sin_cos(self.range_f32(0.0, 6.2831855));
+        Vec2::new(c, s)
+    }
+
+    /// A direction on the unit sphere, evenly spread.
+    pub fn on_sphere(&mut self) -> Vec3 {
+        let y = self.range_f32(-1.0, 1.0);
+        let around = self.on_circle();
+        let ring = scalar::clamp(scalar::sub(1.0, scalar::mul(y, y)), 0.0, 1.0).sqrt();
+        Vec3::new(scalar::mul(ring, around.x()), y, scalar::mul(ring, around.y()))
+    }
+
+    /// A point of the box.
+    pub fn in_box(&mut self, low: Vec3, high: Vec3) -> Vec3 {
+        let x = self.range_f32(low.x(), high.x());
+        let y = self.range_f32(low.y(), high.y());
+        let z = self.range_f32(low.z(), high.z());
+        Vec3::new(x, y, z)
+    }
+}
+
+#[cfg(test)]
+mod tests;

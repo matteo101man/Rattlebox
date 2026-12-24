@@ -1,0 +1,98 @@
+//! 4x4 matrices by columns, as OpenGL takes them. Right-handed, with depth from 0 to 1.
+
+use crate::quat::Quat;
+use crate::trig::sin_cos;
+use crate::vec::{Vec3, Vec4};
+use core::ops::Mul;
+use core::simd::prelude::*;
+use rb_lanes::{plain, real};
+
+#[derive(Clone, Copy)]
+pub struct Mat4 {
+    pub x: f32x4,
+    pub y: f32x4,
+    pub z: f32x4,
+    pub w: f32x4,
+}
+
+impl Mat4 {
+    pub fn identity() -> Mat4 {
+        Mat4 {
+            x: f32x4::from_array([1.0, 0.0, 0.0, 0.0]),
+            y: f32x4::from_array([0.0, 1.0, 0.0, 0.0]),
+            z: f32x4::from_array([0.0, 0.0, 1.0, 0.0]),
+            w: f32x4::from_array([0.0, 0.0, 0.0, 1.0]),
+        }
+    }
+
+    pub fn from_translation(t: Vec3) -> Mat4 {
+        let mut m = Mat4::identity();
+        m.w = t.extend(1.0).0;
+        m
+    }
+
+    pub fn from_quat(q: Quat) -> Mat4 {
+        Mat4 {
+            x: q.rotate(Vec3::new(1.0, 0.0, 0.0)).0,
+            y: q.rotate(Vec3::new(0.0, 1.0, 0.0)).0,
+            z: q.rotate(Vec3::new(0.0, 0.0, 1.0)).0,
+            w: f32x4::from_array([0.0, 0.0, 0.0, 1.0]),
+        }
+    }
+
+    #[inline]
+    fn apply(self, v: f32x4) -> f32x4 {
+        let a = v.to_array();
+        self.x * f32x4::splat(a[0])
+            + self.y * f32x4::splat(a[1])
+            + self.z * f32x4::splat(a[2])
+            + self.w * f32x4::splat(a[3])
+    }
+
+    #[inline]
+    pub fn mul_vec4(self, v: Vec4) -> Vec4 {
+        Vec4(self.apply(v.0))
+    }
+
+    /// `fov_y` is in radians.
+    pub fn perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+        let (s, c) = sin_cos(plain(real(fov_y) * real(0.5)));
+        let h = real(c) / real(s);
+        let w = h / real(aspect);
+        let r = real(far) / (real(near) - real(far));
+        Mat4 {
+            x: f32x4::from_array([plain(w), 0.0, 0.0, 0.0]),
+            y: f32x4::from_array([0.0, plain(h), 0.0, 0.0]),
+            z: f32x4::from_array([0.0, 0.0, plain(r), -1.0]),
+            w: f32x4::from_array([0.0, 0.0, plain(r * real(near)), 0.0]),
+        }
+    }
+
+    /// The view from `eye` towards `target`.
+    pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+        let f = (target - eye).normalize();
+        let s = f.cross(up).normalize();
+        let u = s.cross(f);
+        let back = -f;
+        Mat4 {
+            x: f32x4::from_array([s.x(), u.x(), back.x(), 0.0]),
+            y: f32x4::from_array([s.y(), u.y(), back.y(), 0.0]),
+            z: f32x4::from_array([s.z(), u.z(), back.z(), 0.0]),
+            w: Vec3::new(eye.dot(-s), eye.dot(-u), eye.dot(f)).extend(1.0).0,
+        }
+    }
+}
+
+impl Mul for Mat4 {
+    type Output = Mat4;
+
+    #[inline]
+    fn mul(self, other: Mat4) -> Mat4 {
+        Mat4 {
+            x: self.apply(other.x),
+            y: self.apply(other.y),
+            z: self.apply(other.z),
+            w: self.apply(other.w),
+        }
+    }
+}

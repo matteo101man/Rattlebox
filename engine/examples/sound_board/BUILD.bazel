@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "sound_board",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_audio",
+        "//rb_audio_device",
+        "//rb_codec",
+        "//rb_duel_audio",
+        "//rb_math",
+        "//rb_input",
+        "//rb_render",
+        "//rb_text",
+        "//rb_ui",
+        "//rb_platform",
+        "@rattle//library/std",
+    ],
+)

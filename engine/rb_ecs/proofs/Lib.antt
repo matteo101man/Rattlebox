@@ -1,0 +1,154 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.rb_ecs.crate.needs use index_map-impl-IndexMap-position-returns-clause-missed-goal, index_map-impl-IndexMap-push-grow-preserved-goal,
+    index_map-impl-IndexMap-push-invariant_of-self-goal,
+    index_map-impl-IndexMap-swap_remove-invariant_of-self-goal
+from Rattle.rb_ecs.crate.proofs.Maps use exact_grow, exact_push, exact_remove, snoc_last
+from Rattle.rb_ecs.specs use Exact
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use get_elem?, set, lengths, get_elem?-eq-none
+from Rattle.rb_ecs.crate.needs use index_map-impl-IndexMap-position-returns-clause-inside-goal,
+    entity-impl-Entities-alloc-returns-clause-monotone-goal, entity-impl-Entities-free-returns-clause-monotone-goal,
+    entity-impl-Entities-free-returns-clause-gone-goal, messages-impl-Messages-M-at_offset-returns-clause-got-goal
+from Rattle.rb_ecs.crate.proofs.Handles use stale_append, stale_raise
+from Rattle.rb_ecs.specs use Stale
+from std.Option use some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, at_front, at_back
+from RattleGenerated.Prelude use ◌+◌, ◌≢◌, length, ◌≡◌, ◌<◌, inl, inr, refl, ◌++◌, ◌∷◌, [], ℕ, take, ◌-◌
+
+pub mod Maps
+pub mod Handles
+
+pub ruleset default_tactic = (auto, get_elem?-eq-none)
+
+pub index_map-impl-IndexMap-position-returns-clause-missed {𝓁} : index_map-impl-IndexMap-position-returns-clause-missed-goal {𝓁}
+index_map-impl-IndexMap-position-returns-clause-missed known none d at =
+    let exact = known.ranges.self-invariant.exact in
+    let placed = exact.0 d known.args.key at in
+    let small = at_bound known.args.self.now.keys d at in
+    let inside = at_bound known.args.self.now.sparse known.args.key placed in
+    elim known.if-k-len.branch
+      [ inl way ↦ elim way.if-d-eq4294967295.branch
+          [ inl empty ↦ grind (placed, small, exact.2, way.element-sparse.is, empty.if-d-eq4294967295.is, known.as_slice-sparse.ensures.value, known.k.is)
+          | inr full ↦ grind (none, way.value-is, full.value-is) ]
+      | inr way ↦ grind (inside, way.if-k-len.is, known.len.ensures.value, known.as_slice-sparse.ensures.value, known.k.is) ]
+
+pub index_map-impl-IndexMap-push-grow-preserved {𝓁} : index_map-impl-IndexMap-push-grow-preserved-goal {𝓁}
+index_map-impl-IndexMap-push-grow-preserved known =
+    let keys = known.args.self.old.keys in
+    let before = known.grow.invariant in
+    ( subst (λ s. Exact s keys) (sym known.push.ensures.value) (exact_grow known.grow.self-sparse keys before.0)
+    , before.1 )
+
+pub index_map-impl-IndexMap-push-invariant_of-self {𝓁} : index_map-impl-IndexMap-push-invariant_of-self-goal {𝓁}
+index_map-impl-IndexMap-push-invariant_of-self known =
+    let keys = known.args.self.old.keys in
+    let sparse = known.grow.self-sparse in
+    let key = known.args.key in
+    let inside : key < length sparse = grind (known.grow-test.is, known.len.ensures.value, known.k.is) in
+    let room : length keys < 4294967295 = grind (known.if-d.is, known.len-d.ensures.value) in
+    let grown = exact_push sparse keys key known.grow.invariant.0 inside room (known.position.ensures.missed known.in-None.is) in
+    let new-sparse : known.borrow-deref_mut.new ≡ set sparse key (length keys) =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.len-d.ensures.value, known.k.is) in
+    let new-keys : known.borrow-push-2.new ≡ keys ++ [ key ] = known.push-2.ensures.value in
+    record {
+      exact = subst (λ s. Exact s known.borrow-push-2.new) (sym new-sparse)
+                (subst (λ k. Exact (set sparse key (length keys)) k) (sym new-keys) grown);
+    }
+
+pub index_map-impl-IndexMap-swap_remove-invariant_of-self {𝓁} : index_map-impl-IndexMap-swap_remove-invariant_of-self-goal {𝓁}
+index_map-impl-IndexMap-swap_remove-invariant_of-self known =
+    let keys = known.args.self.old.keys in
+    let sparse = known.args.self.old.sparse in
+    let key = known.args.key in
+    let d = known.in-Some.field-0 in
+    let moved = known.element-value.value in
+    let n = length keys in
+    let at_d : get_elem? keys d ≡ some key = known.position.ensures.found d known.in-Some.is in
+    let at_last : get_elem? keys (n - 1) ≡ some moved =
+        grind (known.element-value.is, known.deref-moved.ensures.value, known.len-n.ensures.value) in
+    let gone = exact_remove sparse keys key moved d n known.ranges.self-invariant.exact at_d refl at_last in
+    let middle : known.borrow-deref_mut.new ≡ set keys d moved =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let new-keys : known.borrow-pop.new ≡ take (n - 1) (set keys d moved) =
+        grind (known.pop.ensures.rest, middle, lengths) in
+    let first : known.borrow-deref_mut-2.new ≡ set sparse moved d =
+        grind (known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after, known.end-value-2, known.m.is) in
+    let new-sparse : known.borrow-deref_mut-3.new ≡ set (set sparse moved d) key 4294967295 =
+        grind (first, known.deref_mut-3.ensures.before, known.deref_mut-3.ensures.after, known.end-value-3, known.k.is) in
+    record {
+      exact = subst (λ s. Exact s known.borrow-pop.new) (sym new-sparse)
+                (subst (λ k. Exact (set (set sparse moved d) key 4294967295) k) (sym new-keys) gone);
+    }
+
+pub index_map-impl-IndexMap-position-returns-clause-inside {𝓁} : index_map-impl-IndexMap-position-returns-clause-inside-goal {𝓁}
+index_map-impl-IndexMap-position-returns-clause-inside known d is =
+    let exact = known.ranges.self-invariant.exact in
+    let keys = known.args.self.now.keys in
+    elim known.if-k-len.branch
+      [ inl way ↦ elim way.if-d-eq4294967295.branch
+          [ inl empty ↦ grind (is, way.value-is, empty.value-is)
+          | inr full ↦
+              let same : d ≡ way.element-sparse.value = grind (is, way.value-is, full.value-is) in
+              let slot : get_elem? known.args.self.now.sparse known.args.key ≡ some way.element-sparse.value =
+                  grind (way.element-sparse.is, known.as_slice-sparse.ensures.value, known.k.is) in
+              let live : way.element-sparse.value ≢ 4294967295 = full.if-d-eq4294967295.is in
+              let found = exact.1 known.args.key way.element-sparse.value slot live in
+              subst (λ n. n < length keys) (sym same) (at_bound keys way.element-sparse.value found) ]
+      | inr way ↦ grind (is, way.value-is) ]
+
+pub entity-impl-Entities-alloc-returns-clause-monotone {𝓁} : entity-impl-Entities-alloc-returns-clause-monotone-goal {𝓁}
+entity-impl-Entities-alloc-returns-clause-monotone known i g stale =
+    let gens = known.args.self.old.generations in
+    subst (λ s. Stale s.generations i g) (sym known.end-self)
+      (subst (λ l. Stale l i g) (sym known.push.ensures.value) (stale_append gens 0 i g stale))
+
+pub entity-impl-Entities-free-returns-clause-monotone {𝓁} : entity-impl-Entities-free-returns-clause-monotone-goal {𝓁}
+entity-impl-Entities-free-returns-clause-monotone known i g stale =
+    let gens = known.args.self.old.generations in
+    let at = known.at.result in
+    let found : get_elem? gens at ≡ some known.args.entity.generation =
+        grind (known.element-value.is, known.deref.ensures.value, known.if-deref-generation.is) in
+    let raised : known.args.entity.generation < known.next.result = grind (known.next.is) in
+    let written : known.borrow-deref_mut.new ≡ set gens at known.next.result =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    subst (λ s. Stale s.generations i g) (sym known.end-self)
+      (subst (λ l. Stale l i g) (sym written)
+        (stale_raise gens at known.args.entity.generation known.next.result i g found raised stale))
+
+pub entity-impl-Entities-free-returns-clause-gone {𝓁} : entity-impl-Entities-free-returns-clause-gone-goal {𝓁}
+entity-impl-Entities-free-returns-clause-gone known is =
+    let gens = known.args.self.old.generations in
+    let at = known.at.result in
+    let found : get_elem? gens at ≡ some known.args.entity.generation =
+        grind (known.element-value.is, known.deref.ensures.value, known.if-deref-generation.is) in
+    let raised : known.args.entity.generation < known.next.result = grind (known.next.is) in
+    let written : known.borrow-deref_mut.new ≡ set gens at known.next.result =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let slot : get_elem? (set gens at known.next.result) known.args.entity.index ≡ some known.next.result =
+        grind (at_set_same gens at known.next.result (at_bound gens at found), known.at.is) in
+    let goal : Stale (set gens at known.next.result) known.args.entity.index known.args.entity.generation =
+        (known.next.result, slot, raised) in
+    subst (λ s. Stale s.generations known.args.entity.index known.args.entity.generation) (sym known.end-self)
+      (subst (λ l. Stale l known.args.entity.index known.args.entity.generation) (sym written) goal)
+
+pub messages-impl-Messages-M-at_offset-returns-clause-got {𝓁} : messages-impl-Messages-M-at_offset-returns-clause-got-goal {𝓁}
+messages-impl-Messages-M-at_offset-returns-clause-got _ known m is =
+    let older = known.args.self.now.older in
+    let newer = known.args.self.now.newer in
+    let offset = known.args.offset in
+    elim known.if-offset-len.branch
+      [ inl way ↦
+          let found : get_elem? older offset ≡ some m.now =
+              grind (is, way.value-is, way.element-older.is, known.as_slice-older.ensures.value) in
+          at_front older newer offset (at_bound older offset found) ∙ found
+      | inr way ↦ elim way.if-rest-len.branch
+          [ inl here ↦
+              let found : get_elem? newer way.rest.result ≡ some m.now =
+                  grind (is, way.value-is, here.value-is, here.element-newer.is, way.as_slice-newer.ensures.value) in
+              let split : offset ≡ length older + way.rest.result =
+                  grind (way.if-offset-len.is, way.rest.is, way.len-else-offset-len.ensures.value, known.as_slice-older.ensures.value) in
+              at_back older newer offset way.rest.result split ∙ found
+          | inr gone ↦ grind (is, way.value-is, gone.value-is) ] ]

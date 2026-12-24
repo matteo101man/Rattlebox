@@ -1,0 +1,50 @@
+//! A captured frame as a binary PPM file.
+
+use std::vec::Vec;
+
+fn put_number(out: &mut Vec<u8>, value: u32) {
+    let mut divisor: u32 = 10000;
+    let mut started = false;
+    while divisor > 0 {
+        let digit = (value / divisor) % 10;
+        if digit != 0 || started || divisor == 1 {
+            out.push(b'0' + (digit as u8));
+            started = true;
+        }
+        divisor = divisor / 10;
+    }
+}
+
+/// `rgba` has the bottom row first, as OpenGL reads it. PPM starts with the top row.
+pub fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in b"P6\n" {
+        out.push(b);
+    }
+    put_number(&mut out, width);
+    out.push(b' ');
+    put_number(&mut out, height);
+    for &b in b"\n255\n" {
+        out.push(b);
+    }
+    let row = (width as usize).wrapping_mul(4);
+    let mut y = height;
+    while y > 0 {
+        y = y - 1;
+        let start = (y as usize).wrapping_mul(row);
+        if let Some(line) = rgba.get(start..start.saturating_add(row)) {
+            let mut x: usize = 0;
+            while x < line.len() {
+                if let (Some(&r), Some(&g), Some(&b)) =
+                    (line.get(x), line.get(x.saturating_add(1)), line.get(x.saturating_add(2)))
+                {
+                    out.push(r);
+                    out.push(g);
+                    out.push(b);
+                }
+                x = x.saturating_add(4);
+            }
+        }
+    }
+    out
+}

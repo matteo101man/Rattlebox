@@ -1,0 +1,117 @@
+//! The inverse MDCT of one block size, through a complex FFT of the same size, and the window slopes.
+//! `y[n] = sum k < N/2 of X[k] cos(2 pi/N (n + 1/2 + N/4) (k + 1/2))`.
+
+use std::vec::Vec;
+
+use super::codebook::{R, r};
+
+const TAU: f32 = 6.2831855;
+
+#[derive(Drop)]
+pub struct Plan {
+    pub size: usize,
+    /// `e^(2 pi i n0 k / N)` for `k < N/2`, `n0 = 1/2 + N/4`.
+    before: Vec<[R; 2]>,
+    /// `e^(i pi (n + n0) / N)` for `n < N`.
+    after: Vec<[R; 2]>,
+    /// `e^(2 pi i k / m)` for `k < m/2`, for `m = 2, 4 .. N`, one run after another.
+    twiddles: Vec<[R; 2]>,
+    /// `i` with its bits reversed.
+    reversed: Vec<usize>,
+    /// The rising half of the window of this size: `N/2` values.
+    pub slope: Vec<R>,
+}
+
+fn plain(x: R) -> f32 {
+    f32::from_bits(x.to_bits())
+}
+
+fn turn(angle: R) -> [R; 2] {
+    let (s, c) = plain(angle).sin_cos();
+    [r(c), r(s)]
+}
+
+fn count(i: usize) -> R {
+    let low = (i & 0xffff) as u16;
+    r(f32::from(low))
+}
+
+impl Plan {
+    /// `size` is a power of two from 64 to 8192.
+    pub fn new(size: usize) -> Plan {
+        let size = size.min(8192).max(64);
+        let n = count(size);
+        let n0 = r(0.5) + n * r(0.25);
+        let mut before: Vec<[R; 2]> = Vec::new();
+        for k in 0..size / 2 {
+            // Reduced to one turn: n0 * k is in quarters of an integer.
+            let turns = n0 * count(k) / n;
+            before.push(turn((turns - r(plain(turns).floor())) * r(TAU)));
+        }
+        let mut after: Vec<[R; 2]> = Vec::new();
+        for i in 0..size {
+            after.push(turn((count(i) + n0) / n * r(TAU) * r(0.5)));
+        }
+        let mut twiddles: Vec<[R; 2]> = Vec::new();
+        let mut m = 2usize;
+        while m <= size {
+            for k in 0..m / 2 {
+                twiddles.push(turn(count(k) / count(m) * r(TAU)));
+            }
+            m = m.saturating_mul(2);
+        }
+        let bits = size.trailing_zeros();
+        let mut reversed: Vec<usize> = Vec::new();
+        for i in 0..size {
+            let back = ((i & 0xffff) as u32).reverse_bits() >> (32u32.wrapping_sub(bits) & 31);
+            reversed.push(back as usize);
+        }
+        let mut slope: Vec<R> = Vec::new();
+        let half = count(size / 2);
+        for i in 0..size / 2 {
+            let s = plain((count(i) + r(0.5)) / half * r(TAU) * r(0.25)).sin();
+            slope.push(r(plain(r(s) * r(s) * r(TAU) * r(0.25)).sin()));
+        }
+        Plan { size, before, after, twiddles, reversed, slope }
+    }
+
+    /// `spectrum` has `size/2` values; the result has `size`.
+    pub fn inverse(&self, spectrum: &[R]) -> Vec<R> {
+        let zero = [r(0.0); 2];
+        let mut a: Vec<[R; 2]> = Vec::with_capacity(self.size.min(8192));
+        for &i in &self.reversed {
+            let v = match (spectrum.get(i), self.before.get(i)) {
+                (Some(&x), Some(&t)) => [x * t[0], x * t[1]],
+                _ => zero,
+            };
+            a.push(v);
+        }
+        let mut m = 2usize;
+        let mut used = 0usize;
+        while m <= self.size && m >= 2 {
+            let half = m / 2;
+            let w = match self.twiddles.get(used..used.saturating_add(half)) {
+                Some(w) => w,
+                None => &[],
+            };
+            for block in a.chunks_exact_mut(m) {
+                if let Some((first, second)) = block.split_at_mut_checked(half) {
+                    for ((p, q), &t) in first.iter_mut().zip(second.iter_mut()).zip(w) {
+                        let re = q[0] * t[0] - q[1] * t[1];
+                        let im = q[0] * t[1] + q[1] * t[0];
+                        let (u, v) = (p[0], p[1]);
+                        *p = [u + re, v + im];
+                        *q = [u - re, v - im];
+                    }
+                }
+            }
+            used = used.saturating_add(half);
+            m = m.saturating_mul(2);
+        }
+        let mut out: Vec<R> = Vec::with_capacity(self.size.min(8192));
+        for (v, t) in a.iter().zip(self.after.as_slice()) {
+            out.push(v[0] * t[0] - v[1] * t[1]);
+        }
+        out
+    }
+}

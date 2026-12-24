@@ -1,0 +1,518 @@
+//! Handles, reference-counted stores with events, and a server that loads each asset on its own thread,
+//! from disk or from memory, and loads it again when its file changes.
+//!
+//! References are counted by hand: `add` and the server's `load_*` give one, `retain` another, `release`
+//! gives one back, and the last removes the asset. A handle of a removed asset stays `Unknown`, also after its
+//! place is used again.
+
+use std::marker::PhantomData;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::UNIX_EPOCH;
+use std::vec::Vec;
+
+use rb_data::{Image, Model, Sound};
+
+use crate::{Error, files, model};
+
+/// A name for an asset in one `Assets` store.
+pub struct Handle<T> {
+    pub index: u32,
+    /// Which of the assets that have had this index.
+    pub generation: u32,
+    kind: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Handle<T> {
+        Handle { index: self.index, generation: self.generation, kind: PhantomData }
+    }
+}
+
+impl<T> Copy for Handle<T> {}
+
+#[derive(Clone, Copy)]
+pub enum LoadState {
+    Loading,
+    Loaded,
+    Failed(Error),
+    /// The handle is not from this store, or its asset was removed.
+    Unknown,
+}
+
+/// The state of a set of assets that something needs all of: failed or unknown if one is, else loading if
+/// one is, else loaded.
+pub fn all_of(states: &[LoadState]) -> LoadState {
+    let mut out = LoadState::Loaded;
+    for &s in states {
+        match s {
+            LoadState::Failed(_) | LoadState::Unknown => return s,
+            LoadState::Loading => out = LoadState::Loading,
+            LoadState::Loaded => {}
+        }
+    }
+    out
+}
+
+/// What happened to an asset, in the order in which `update` saw it.
+#[derive(Drop)]
+pub enum Change<T> {
+    /// It can be read for the first time.
+    Added(Handle<T>),
+    /// It was loaded again and has a new value.
+    Modified(Handle<T>),
+    /// The last reference was given back.
+    Removed(Handle<T>),
+    /// A load or a reload failed; after a failed reload the old value stays.
+    Failed(Handle<T>, Error),
+}
+
+type Cell<T> = Arc<OnceLock<Result<T, Error>>>;
+
+/// Where an asset came from, to load it again.
+#[derive(Drop)]
+struct Origin {
+    path: String,
+    /// What the kind of asset needs besides the bytes: for an image, whether it is sRGB.
+    flag: bool,
+    /// The file's time in nanoseconds and its size, when it was read; (0, 0) for one from memory.
+    stamp: (u64, u64),
+}
+
+#[derive(Drop)]
+struct Slot<T: Drop> {
+    generation: u32,
+    /// References; 0 for a free slot.
+    count: u32,
+    cell: Cell<T>,
+    /// A reload under way.
+    next: Option<Cell<T>>,
+    origin: Option<Origin>,
+    /// Whether `Added` or `Failed` has been sent for `cell`.
+    reported: bool,
+}
+
+/// A store of assets of one kind.
+#[derive(Drop)]
+pub struct Assets<T: Drop> {
+    slots: Vec<Slot<T>>,
+    free: Vec<u32>,
+    changes: Vec<Change<T>>,
+}
+
+impl<T: Drop + Send + Sync + 'static> Assets<T> {
+    pub fn new() -> Assets<T> {
+        Assets { slots: Vec::new(), free: Vec::new(), changes: Vec::new() }
+    }
+
+    /// The number of assets, loaded or not.
+    pub fn len(&self) -> usize {
+        self.slots.len().saturating_sub(self.free.len())
+    }
+
+    fn slot(&self, handle: Handle<T>) -> Option<&Slot<T>> {
+        match self.slots.get(handle.index as usize) {
+            Some(slot) if slot.generation == handle.generation && slot.count > 0 => Some(slot),
+            _ => None,
+        }
+    }
+
+    fn slot_mut(&mut self, handle: Handle<T>) -> Option<&mut Slot<T>> {
+        match self.slots.get_mut(handle.index as usize) {
+            Some(slot) if slot.generation == handle.generation && slot.count > 0 => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Adds an empty cell with one reference and gives its handle and the other end of it.
+    fn reserve(&mut self, origin: Option<Origin>) -> (Handle<T>, Cell<T>) {
+        let cell: Cell<T> = Arc::new(OnceLock::new());
+        let other = cell.clone();
+        if let Some(index) = self.free.pop() {
+            if let Some(slot) = self.slots.get_mut(index as usize) {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.count = 1;
+                slot.cell = cell;
+                slot.next = None;
+                slot.origin = origin;
+                slot.reported = false;
+                return (Handle { index, generation: slot.generation, kind: PhantomData }, other);
+            }
+        }
+        let index = (self.slots.len() & 0xffff_ffff) as u32;
+        self.slots.push(Slot { generation: 0, count: 1, cell, next: None, origin, reported: false });
+        (Handle { index, generation: 0, kind: PhantomData }, other)
+    }
+
+    /// Adds an asset that the program made itself.
+    pub fn add(&mut self, value: T) -> Handle<T> {
+        let (handle, cell) = self.reserve(None);
+        drop(cell.set(Ok(value)));
+        handle
+    }
+
+    /// Replaces the value of an asset that is there, and reports it as modified.
+    pub fn set(&mut self, handle: Handle<T>, value: T) -> bool {
+        let cell: Cell<T> = Arc::new(OnceLock::new());
+        drop(cell.set(Ok(value)));
+        match self.slot_mut(handle) {
+            Some(slot) => {
+                slot.cell = cell;
+                slot.next = None;
+                slot.reported = true;
+            }
+            None => return false,
+        }
+        self.changes.push(Change::Modified(handle));
+        true
+    }
+
+    pub fn get(&self, handle: Handle<T>) -> Option<&T> {
+        match self.slot(handle)?.cell.get() {
+            Some(Ok(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn state(&self, handle: Handle<T>) -> LoadState {
+        match self.slot(handle) {
+            Some(slot) => match slot.cell.get() {
+                Some(Ok(_)) => LoadState::Loaded,
+                Some(Err(e)) => LoadState::Failed(*e),
+                None => LoadState::Loading,
+            },
+            None => LoadState::Unknown,
+        }
+    }
+
+    /// The references to an asset; 0 if it is not there.
+    pub fn references(&self, handle: Handle<T>) -> u32 {
+        match self.slot(handle) {
+            Some(slot) => slot.count,
+            None => 0,
+        }
+    }
+
+    /// One more reference.
+    pub fn retain(&mut self, handle: Handle<T>) {
+        if let Some(slot) = self.slot_mut(handle) {
+            slot.count = slot.count.saturating_add(1);
+        }
+    }
+
+    /// Gives a reference back. True if that was the last one and the asset is gone.
+    pub fn release(&mut self, handle: Handle<T>) -> bool {
+        let Some(slot) = self.slot_mut(handle) else { return false };
+        slot.count = slot.count.saturating_sub(1);
+        if slot.count > 0 {
+            return false;
+        }
+        // An empty cell in its place frees the value now.
+        slot.cell = Arc::new(OnceLock::new());
+        slot.next = None;
+        slot.origin = None;
+        self.free.push(handle.index);
+        self.changes.push(Change::Removed(handle));
+        true
+    }
+
+    /// Takes over finished loads and reports them.
+    pub fn update(&mut self) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.count == 0 {
+                continue;
+            }
+            let handle = Handle { index: (i & 0xffff_ffff) as u32, generation: slot.generation, kind: PhantomData };
+            if !slot.reported {
+                match slot.cell.get() {
+                    Some(Ok(_)) => {
+                        slot.reported = true;
+                        self.changes.push(Change::Added(handle));
+                    }
+                    Some(Err(e)) => {
+                        slot.reported = true;
+                        self.changes.push(Change::Failed(handle, *e));
+                    }
+                    None => {}
+                }
+            }
+            let (ready, failed) = match &slot.next {
+                Some(next) => match next.get() {
+                    Some(Ok(_)) => (true, None),
+                    Some(Err(e)) => (false, Some(*e)),
+                    None => (false, None),
+                },
+                None => (false, None),
+            };
+            if ready {
+                if let Some(next) = slot.next.take() {
+                    slot.cell = next;
+                    slot.reported = true;
+                    self.changes.push(Change::Modified(handle));
+                }
+            } else if let Some(e) = failed {
+                slot.next = None;
+                self.changes.push(Change::Failed(handle, e));
+            }
+        }
+    }
+
+    /// Moves the changes seen so far to the end of `out`.
+    pub fn drain(&mut self, out: &mut Vec<Change<T>>) {
+        let mut taken: Vec<Change<T>> = Vec::new();
+        std::mem::swap(&mut taken, &mut self.changes);
+        for c in taken {
+            out.push(c);
+        }
+    }
+
+    /// The live asset that was loaded from `path` with `flag`.
+    fn loaded_from(&self, path: &str, flag: bool) -> Option<Handle<T>> {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.count == 0 {
+                continue;
+            }
+            if let Some(origin) = &slot.origin {
+                if origin.flag == flag && origin.path.as_bytes() == path.as_bytes() {
+                    let index = (i & 0xffff_ffff) as u32;
+                    return Some(Handle { index, generation: slot.generation, kind: PhantomData });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// An asset that can be made from a file's bytes.
+pub trait Load: Drop + Send + Sync + 'static {
+    fn load(bytes: &[u8], flag: bool) -> Result<Self, Error>;
+}
+
+impl Load for Model {
+    fn load(bytes: &[u8], _flag: bool) -> Result<Model, Error> {
+        model::load_glb(bytes)
+    }
+}
+
+/// The flag says whether the image is sRGB.
+impl Load for Image {
+    fn load(bytes: &[u8], srgb: bool) -> Result<Image, Error> {
+        let p = model::picture(bytes)?;
+        Ok(Image { width: p.width, height: p.height, srgb, pixels: p.pixels })
+    }
+}
+
+impl Load for Sound {
+    fn load(bytes: &[u8], _flag: bool) -> Result<Sound, Error> {
+        files::sound(bytes)
+    }
+}
+
+/// A file that lives in memory: embedded in the program, or made by it.
+#[derive(Drop)]
+struct Memory {
+    path: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Drop)]
+pub struct AssetServer {
+    pub models: Assets<Model>,
+    pub images: Assets<Image>,
+    pub sounds: Assets<Sound>,
+    memory: Vec<Memory>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+/// The time and size of a file, or (0, 0) if it cannot be asked.
+#[unconfined]
+#[partial]
+fn stamp(path: &str) -> (u64, u64) {
+    let Ok(data) = std::fs::metadata(path) else { return (0, 0) };
+    let size = data.len();
+    let Ok(time) = data.modified() else { return (0, size) };
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => {
+            let seconds = since.as_secs();
+            (seconds.wrapping_mul(1_000_000_000).wrapping_add(since.subsec_nanos() as u64), size)
+        }
+        Err(_) => (0, size),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn job<T: Load>(path: &str, bytes: Option<Arc<Vec<u8>>>, flag: bool, cell: &OnceLock<Result<T, Error>>) {
+    let result = match bytes {
+        Some(bytes) => T::load(bytes.as_slice(), flag),
+        None => match files::read(path) {
+            Ok(bytes) => T::load(&bytes, flag),
+            Err(e) => Err(e),
+        },
+    };
+    drop(cell.set(result));
+}
+
+fn memory_of(memory: &[Memory], path: &str) -> Option<Arc<Vec<u8>>> {
+    for m in memory {
+        if m.path.as_bytes() == path.as_bytes() {
+            return Some(m.bytes.clone());
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn start<T: Load>(memory: &[Memory], workers: &mut Vec<JoinHandle<()>>, path: &str, flag: bool, cell: Cell<T>) {
+    let bytes = memory_of(memory, path);
+    let path = path.to_string();
+    workers.push(thread::spawn(move || job::<T>(&path, bytes, flag, &cell)));
+}
+
+/// The handle for `path`: one that is there already, with one more reference, or a new load.
+#[unconfined]
+#[partial]
+fn request<T: Load>(
+    store: &mut Assets<T>,
+    memory: &[Memory],
+    workers: &mut Vec<JoinHandle<()>>,
+    path: &str,
+    flag: bool,
+) -> Handle<T> {
+    if let Some(handle) = store.loaded_from(path, flag) {
+        store.retain(handle);
+        return handle;
+    }
+    let time = if memory_of(memory, path).is_some() { (0, 0) } else { stamp(path) };
+    let (handle, cell) = store.reserve(Some(Origin { path: path.to_string(), flag, stamp: time }));
+    start(memory, workers, path, flag, cell);
+    handle
+}
+
+/// Loads again every asset of `path`, or, with no `path`, every asset whose file has changed.
+#[unconfined]
+#[partial]
+fn refresh<T: Load>(
+    store: &mut Assets<T>,
+    memory: &[Memory],
+    workers: &mut Vec<JoinHandle<()>>,
+    path: Option<&str>,
+) -> usize {
+    let mut started = 0usize;
+    for slot in store.slots.iter_mut() {
+        if slot.count == 0 || slot.next.is_some() {
+            continue;
+        }
+        let Some(origin) = &mut slot.origin else { continue };
+        match path {
+            Some(wanted) => {
+                if origin.path.as_bytes() != wanted.as_bytes() {
+                    continue;
+                }
+            }
+            None => {
+                if origin.stamp.0 == 0 && origin.stamp.1 == 0 {
+                    continue;
+                }
+                let now = stamp(origin.path.as_str());
+                // A file that is gone for a moment, while an editor replaces it, is left alone.
+                if (now.0 == 0 && now.1 == 0) || (now.0 == origin.stamp.0 && now.1 == origin.stamp.1) {
+                    continue;
+                }
+                origin.stamp = now;
+            }
+        }
+        let cell: Cell<T> = Arc::new(OnceLock::new());
+        slot.next = Some(cell.clone());
+        start(memory, workers, origin.path.as_str(), origin.flag, cell);
+        started = started.saturating_add(1);
+    }
+    started
+}
+
+impl AssetServer {
+    pub fn new() -> AssetServer {
+        AssetServer {
+            models: Assets::new(),
+            images: Assets::new(),
+            sounds: Assets::new(),
+            memory: Vec::new(),
+            workers: Vec::new(),
+        }
+    }
+
+    /// Makes `path` name these bytes instead of a file (`include_bytes!` gives an embedded asset). Assets
+    /// already loaded keep their values until `reload`.
+    pub fn insert_memory(&mut self, path: &str, bytes: &[u8]) {
+        let mut copy: Vec<u8> = Vec::new();
+        copy.extend_from_slice(bytes);
+        let bytes = Arc::new(copy);
+        for m in self.memory.iter_mut() {
+            if m.path.as_bytes() == path.as_bytes() {
+                m.bytes = bytes;
+                return;
+            }
+        }
+        self.memory.push(Memory { path: path.to_string(), bytes });
+    }
+
+    /// Starts loading a GLB file; `models.state` tells when it is there.
+    #[unconfined]
+    #[partial]
+    pub fn load_model(&mut self, path: &str) -> Handle<Model> {
+        request(&mut self.models, &self.memory, &mut self.workers, path, false)
+    }
+
+    /// Starts loading a PNG or JPEG file.
+    #[unconfined]
+    #[partial]
+    pub fn load_image(&mut self, path: &str, srgb: bool) -> Handle<Image> {
+        request(&mut self.images, &self.memory, &mut self.workers, path, srgb)
+    }
+
+    /// Starts loading a WAV or Ogg Vorbis file.
+    #[unconfined]
+    #[partial]
+    pub fn load_sound(&mut self, path: &str) -> Handle<Sound> {
+        request(&mut self.sounds, &self.memory, &mut self.workers, path, false)
+    }
+
+    /// Loads again what came from `path`; how many loads were started.
+    #[unconfined]
+    #[partial]
+    pub fn reload(&mut self, path: &str) -> usize {
+        let a = refresh(&mut self.models, &self.memory, &mut self.workers, Some(path));
+        let b = refresh(&mut self.images, &self.memory, &mut self.workers, Some(path));
+        let c = refresh(&mut self.sounds, &self.memory, &mut self.workers, Some(path));
+        a.saturating_add(b).saturating_add(c)
+    }
+
+    /// Loads again every asset whose file has another time or size than when it was read. Call it now and
+    /// then, say once a second, for hot reload.
+    #[unconfined]
+    #[partial]
+    pub fn reload_changed(&mut self) -> usize {
+        let a = refresh(&mut self.models, &self.memory, &mut self.workers, None);
+        let b = refresh(&mut self.images, &self.memory, &mut self.workers, None);
+        let c = refresh(&mut self.sounds, &self.memory, &mut self.workers, None);
+        a.saturating_add(b).saturating_add(c)
+    }
+
+    /// Takes over finished loads; call it once a frame, then `drain` the stores' changes.
+    pub fn update(&mut self) {
+        self.models.update();
+        self.images.update();
+        self.sounds.update();
+    }
+
+    /// Waits for every load that was started, and takes them over.
+    #[unconfined]
+    #[partial]
+    pub fn wait(&mut self) {
+        while let Some(worker) = self.workers.pop() {
+            worker.join();
+        }
+        self.update();
+    }
+}

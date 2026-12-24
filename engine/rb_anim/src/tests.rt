@@ -1,0 +1,197 @@
+use crate::animator::{Animator, Motion, shares};
+use crate::ik::two_bone;
+use crate::manifest::Manifest;
+use crate::pose::{Model, Skeleton, Transform, blend, blend_additive, model_space, palette};
+use crate::sample::{ClipEvent, root_motion, sample};
+use crate::spring::Spring;
+use rb_data::{Channel, Clip, Skin, Track};
+use rb_math::scalar::sub;
+use rb_math::{Quat, Vec3};
+
+fn near(a: f32, b: f32) -> bool {
+    sub(a, b).abs() < 0.005
+}
+
+fn at(x: f32, y: f32, z: f32) -> Transform {
+    Transform { translation: Vec3::new(x, y, z), ..Transform::identity() }
+}
+
+/// A root, and an arm of two bones of length 1 hanging along -Y.
+fn arm() -> Skeleton {
+    let mut s = Skeleton::new();
+    let root = s.add("root", None, Transform::identity());
+    let upper = s.add("upper", Some(root), at(0.0, 2.0, 0.0));
+    let middle = s.add("middle", Some(upper), at(0.0, -1.0, 0.0));
+    let _ = s.add("end", Some(middle), at(0.0, -1.0, 0.0));
+    s
+}
+
+/// The root walks 2 m along +Z in a second.
+fn walk() -> Clip {
+    let mut times: Vec<f32> = Vec::new();
+    times.push(0.0);
+    times.push(1.0);
+    let mut values: Vec<f32> = Vec::new();
+    for &v in [0.0, 0.0, 0.0, 0.0, 0.0, 2.0].iter() {
+        values.push(v);
+    }
+    let mut tracks: Vec<Track> = Vec::new();
+    tracks.push(Track { node: 0, channel: Channel::Translation, times, values });
+    let mut name: Vec<u8> = Vec::new();
+    for &b in "walk_f".as_bytes() {
+        name.push(b);
+    }
+    Clip { name, duration: 1.0, tracks }
+}
+
+fn z(pose: &[Transform]) -> f32 {
+    match pose.first() {
+        Some(t) => t.translation.z(),
+        None => -99.0,
+    }
+}
+
+#[test]
+fn sampling_blending_and_root_motion()
+    panics_only_if { ⊤ }
+{
+    let s = arm();
+    let clip = walk();
+    let mut pose: Vec<Transform> = Vec::new();
+    s.rest_pose(&mut pose);
+    sample(&clip, 0.25, false, pose.as_mut_slice());
+    assert!(near(z(pose.as_slice()), 0.5));
+    sample(&clip, 1.25, true, pose.as_mut_slice());
+    assert!(near(z(pose.as_slice()), 0.5));
+    let mut rest: Vec<Transform> = Vec::new();
+    s.rest_pose(&mut rest);
+    blend(rest.as_mut_slice(), pose.as_slice(), 0.5, &[]);
+    assert!(near(z(rest.as_slice()), 0.25));
+    assert!(near(root_motion(&clip, 0, true, 0.75, 1.25).z(), 1.0));
+}
+
+#[test]
+fn a_fade_an_event_and_the_manifest()
+    panics_only_if { ⊤ }
+{
+    let s = arm();
+    let mut clips: Vec<Clip> = Vec::new();
+    clips.push(walk());
+    let manifest = Manifest::new(clips.as_slice(), &[]);
+    assert!(manifest.clip("walk_f") == Some(0));
+    assert!(manifest.clip("run_f") == Some(0));
+    assert!(manifest.clip("death_back") == None);
+    let mut a = Animator::new();
+    let still = a.add_state(Motion::Single(9), true, 1.0);
+    let go = a.add_state(Motion::Single(0), true, 1.0);
+    a.events.push(ClipEvent { clip: 0, time: 0.5, id: 7 });
+    a.play(go, 0.0);
+    a.play(still, 0.0);
+    a.play(go, 1.0);
+    let mut fired: Vec<u32> = Vec::new();
+    for _ in 0..35u32 {
+        a.advance(0.05, clips.as_slice(), &mut fired);
+    }
+    // Loops at 0.5 and 1.5.
+    assert!(fired.len() == 2);
+    a.play(still, 1.5);
+    a.advance(0.75, clips.as_slice(), &mut fired);
+    let mut pose: Vec<Transform> = Vec::new();
+    a.evaluate(&s, clips.as_slice(), &mut pose);
+    // Half way between the walk, then at 2.5 s (z = 1), and the rest pose.
+    assert!(near(z(pose.as_slice()), 0.5));
+}
+
+fn end_of(models: &[Model], index: usize) -> Vec3 {
+    match models.get(index) {
+        Some(m) => m.position,
+        None => Vec3::splat(-9.0),
+    }
+}
+
+#[test]
+fn ik_reaches_and_the_palette_moves_a_vertex()
+    panics_only_if { ⊤ }
+{
+    let s = arm();
+    let mut pose: Vec<Transform> = Vec::new();
+    s.rest_pose(&mut pose);
+    let mut models: Vec<Model> = Vec::new();
+    model_space(&s, pose.as_slice(), &mut models);
+    let target = Vec3::new(1.0, 1.0, 0.0);
+    two_bone(&s, models.as_slice(), pose.as_mut_slice(), 1, 2, 3, target, Vec3::new(0.0, 0.0, 1.0), 1.0);
+    model_space(&s, pose.as_slice(), &mut models);
+    assert!((end_of(models.as_slice(), 3) - target).length() < 0.01);
+    assert!(end_of(models.as_slice(), 2).z() > 0.3);
+    let mut joints: Vec<u32> = Vec::new();
+    joints.push(3);
+    let mut inverse_bind: Vec<[f32; 16]> = Vec::new();
+    inverse_bind.push([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    let skin = Skin { joints, inverse_bind };
+    let mut out: Vec<[f32; 16]> = Vec::new();
+    palette(models.as_slice(), &skin, &mut out);
+    assert!(match out.first() {
+        Some(m) => near(m[12], 1.0) && near(m[13], 1.0),
+        None => false,
+    });
+}
+
+#[test]
+fn a_spring_swings_behind_and_settles()
+    panics_only_if { ⊤ }
+{
+    let s = arm();
+    let mut spring = Spring::new(8.0, 0.2, 0.0);
+    spring.bone(1, Vec3::new(0.0, -1.0, 0.0));
+    let mut pose: Vec<Transform> = Vec::new();
+    let mut models: Vec<Model> = Vec::new();
+    let step = |spring: &mut Spring, pose: &mut Vec<Transform>, models: &mut Vec<Model>, x: f32| {
+        s.rest_pose(pose);
+        model_space(&s, pose.as_slice(), models);
+        spring.update(&s, models.as_mut_slice(), pose.as_mut_slice(), Vec3::new(x, 0.0, 0.0), Quat::identity(), &[], 1.0 / 60.0);
+    };
+    step(&mut spring, &mut pose, &mut models, 0.0);
+    step(&mut spring, &mut pose, &mut models, 0.5);
+    // The body jumped to +X: the end of the bone is still behind it.
+    assert!(spring.tip(0).x() < 0.3);
+    for _ in 0..600u32 {
+        step(&mut spring, &mut pose, &mut models, 0.5);
+    }
+    assert!(near(spring.tip(0).x(), 0.5) && near(spring.tip(0).y(), 1.0));
+}
+
+#[test]
+fn masks_additive_and_blend_spaces()
+    panics_only_if { ⊤ }
+{
+    let s = arm();
+    let mask = s.mask("middle");
+    let mut rest: Vec<Transform> = Vec::new();
+    s.rest_pose(&mut rest);
+    let mut other: Vec<Transform> = Vec::new();
+    for &t in rest.as_slice() {
+        other.push(Transform { translation: t.translation + Vec3::new(0.0, 0.0, 1.0), ..t });
+    }
+    let mut out: Vec<Transform> = Vec::new();
+    s.rest_pose(&mut out);
+    blend(out.as_mut_slice(), other.as_slice(), 1.0, mask.as_slice());
+    assert!(match (out.get(1), out.get(2), out.get(3)) {
+        (Some(a), Some(b), Some(c)) => near(a.translation.z(), 0.0) && near(b.translation.z(), 1.0) && near(c.translation.z(), 1.0),
+        _ => false,
+    });
+    blend_additive(out.as_mut_slice(), other.as_slice(), rest.as_slice(), 0.5, &[]);
+    assert!(match (out.get(1), out.get(2)) {
+        (Some(a), Some(b)) => near(a.translation.z(), 0.5) && near(b.translation.z(), 1.5),
+        _ => false,
+    });
+    let mut points: Vec<(f32, u32)> = Vec::new();
+    points.push((0.0, 0));
+    points.push((1.3, 1));
+    points.push((4.0, 2));
+    let mut list: Vec<(u32, f32)> = Vec::new();
+    shares(&Motion::Line(points), 2.65, 0.0, &mut list);
+    assert!(match (list.first(), list.get(1)) {
+        (Some(&(1, a)), Some(&(2, b))) => near(a, 0.5) && near(b, 0.5),
+        _ => false,
+    });
+}

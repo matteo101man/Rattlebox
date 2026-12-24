@@ -1,0 +1,105 @@
+//! The pictures, made in code: a 4 by 4 atlas of 16 texel cells, uploaded four times as large so that linear
+//! filtering leaves the texels sharp.
+
+use std::vec::Vec;
+
+use rb_sprite::{Atlas, upscale};
+
+const CELL: u32 = 16;
+/// The atlas's width and height as uploaded.
+pub const ATLAS_SIZE: u32 = 256;
+
+/// Cells 0 to 2 are bricks of 1 to 3 hits.
+pub(crate) const STEEL_CELL: u32 = 3;
+pub(crate) const BALL_CELL: u32 = 4;
+/// Four frames of the capsule.
+pub(crate) const CAPSULE_CELL: u32 = 5;
+pub(crate) const PANEL_CELL: u32 = 9;
+/// Two floor tiles.
+pub(crate) const FLOOR_CELL: u32 = 10;
+pub(crate) const PADDLE_CELL: u32 = 12;
+
+pub(crate) fn atlas(texture: u32) -> Atlas {
+    Atlas { texture, width: ATLAS_SIZE, height: ATLAS_SIZE, columns: 4, rows: 4 }
+}
+
+/// A raised box: a light top and left, a dark bottom and right.
+fn bevel(x: u32, y: u32, base: [u8; 3]) -> [u8; 4] {
+    let [r, g, b] = base;
+    if y < 2 || x < 1 {
+        [r.saturating_add(60), g.saturating_add(60), b.saturating_add(60), 255]
+    } else if y >= 14 || x >= 15 {
+        [r / 2, g / 2, b / 2, 255]
+    } else {
+        [r, g, b, 255]
+    }
+}
+
+fn texel(cell: u32, x: u32, y: u32) -> [u8; 4] {
+    let dx = (x.saturating_mul(2).saturating_add(1)).abs_diff(16);
+    let dy = (y.saturating_mul(2).saturating_add(1)).abs_diff(16);
+    let far = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+    match cell {
+        0 => bevel(x, y, [196, 92, 72]),
+        1 => bevel(x, y, [204, 148, 60]),
+        2 => bevel(x, y, [92, 140, 168]),
+        3 => {
+            if (x == 2 || x == 13) && (y == 4 || y == 11) {
+                [60, 62, 70, 255]
+            } else {
+                bevel(x, y, [128, 130, 140])
+            }
+        }
+        4 => {
+            if far > 225 {
+                [0, 0, 0, 0]
+            } else if x < 8 && y < 7 && x > 3 && y > 2 {
+                [255, 255, 240, 255]
+            } else {
+                [238, 214, 150, 255]
+            }
+        }
+        5 | 6 | 7 | 8 => {
+            if far > 225 {
+                [0, 0, 0, 0]
+            } else if x.saturating_add(y).saturating_add(cell.saturating_mul(2)) % 8 < 4 {
+                [250, 224, 130, 255]
+            } else {
+                [180, 110, 50, 255]
+            }
+        }
+        9 => {
+            if x < 1 || y < 1 || x >= 15 || y >= 15 {
+                [214, 170, 90, 255]
+            } else if x < 3 || y < 3 || x >= 13 || y >= 13 {
+                [96, 60, 40, 255]
+            } else {
+                [28, 22, 30, 235]
+            }
+        }
+        10 => {
+            if x == 0 || y == 0 { [20, 24, 40, 255] } else { [26, 30, 48, 255] }
+        }
+        11 => {
+            if x == 0 || y == 0 || (x == 8 && y == 8) { [20, 24, 40, 255] } else { [29, 33, 52, 255] }
+        }
+        12 => bevel(x, y, [150, 96, 60]),
+        _ => [0, 0, 0, 0],
+    }
+}
+
+/// The atlas as RGBA8, `ATLAS_SIZE` square.
+pub fn atlas_pixels() -> Vec<u8> {
+    let mut small: Vec<u8> = Vec::new();
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let cell = (y / CELL).saturating_mul(4).saturating_add(x / CELL);
+            let c = texel(cell, x % CELL, y % CELL);
+            small.extend_from_slice(&c);
+        }
+    }
+    match upscale(64, 64, small.as_slice(), 4) {
+        Some(big) => big,
+        None => small,
+    }
+}

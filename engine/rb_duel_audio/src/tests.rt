@@ -1,0 +1,69 @@
+use crate::director::{Director, Event, Frame, Kind, Phase, Surface, choose, music_level};
+use crate::library::{Library, NAMES};
+use rb_audio::clip::Bank;
+use rb_audio::mixer::Command;
+use rb_audio::spatial::Listener;
+use rb_math::Vec3;
+use std::vec::Vec;
+
+fn moment(phase: Phase, x: f32) -> Frame {
+    Frame {
+        phase,
+        millis: 100,
+        listener: Listener { position: Vec3::new(0.0, 1.6, 0.0), right: Vec3::new(1.0, 0.0, 0.0) },
+        feet: [Vec3::new(x, 0.0, -2.0), Vec3::new(3.0, 0.0, -2.0)],
+        surface: [Surface::Gravel, Surface::Tatami],
+        winner: 1,
+    }
+}
+
+#[test]
+fn variants_and_levels()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(choose(0, 0, 3), 1);
+    assert_eq!(choose(2, 2, 3), 0);
+    assert_eq!(choose(1, 2, 3), 2);
+    assert_eq!(music_level(Phase::Menu, 0), 0);
+    assert_eq!(music_level(Phase::Fight, 0), 1000);
+    assert_eq!(music_level(Phase::Fight, 5500), 675);
+    assert_eq!(music_level(Phase::Fight, 60000), 350);
+}
+
+#[test]
+fn a_fight_makes_the_right_commands()
+    panics_only_if { ⊤ }
+{
+    let mut bank = Bank::new();
+    let mut library = Library::new(&mut bank);
+    for name in NAMES {
+        assert!(library.replace(name, 0));
+    }
+    assert!(!library.replace("no_such_sound", 0));
+    let mut director = Director::new(library, 7);
+    let mut out = Vec::new();
+    director.update(moment(Phase::Fight, 0.0), &[], &mut out);
+    // Wind, insects, and the music.
+    assert_eq!(out.len(), 3);
+    out.clear();
+    // Walking 0.4 m twice is one stride.
+    director.update(moment(Phase::Fight, 0.4), &[], &mut out);
+    assert_eq!(out.len(), 1);
+    out.clear();
+    director.update(moment(Phase::Fight, 0.8), &[], &mut out);
+    assert_eq!(out.len(), 2);
+    out.clear();
+    // A parry to the right is panned to the right.
+    let parry = Event { kind: Kind::Parry, who: 1, point: Vec3::new(2.0, 1.4, -1.0), paper: false };
+    director.update(moment(Phase::Fight, 0.8), &[parry], &mut out);
+    let mut panned = false;
+    for &c in out.as_slice() {
+        if let Command::Play(_, play) = c {
+            panned = play.pan > 0.3 && play.gain > 0.2;
+        }
+    }
+    assert!(panned);
+    out.clear();
+    director.update(moment(Phase::FinalBlow, 0.8), &[], &mut out);
+    assert!(matches!(out.first(), Some(&Command::Muffle(_))));
+}

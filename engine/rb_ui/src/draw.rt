@@ -1,0 +1,469 @@
+//! Widgets to quads, in the samurai look: ink panels, paper-coloured letters, vermilion brush strokes.
+
+use crate::layout::{Rect, float};
+use crate::style::{GOLD, INK, PAPER, PAPER_DIM, Style, VERMILION};
+use crate::{BarKind, Kind, Node, Ui};
+use rb_render::{UiList, UiQuad};
+use rb_text::{Face, Placed, Text, line_metrics};
+use std::vec::Vec;
+
+/// The UI texture that holds the glyph atlas.
+pub const ATLAS_TEXTURE: u32 = 1;
+
+/// Stroke shapes of the font, used as pictures.
+const BRUSH_LINE: u32 = 0xe000;
+const ENSO: u32 = 0xe001;
+
+/// The atlas as the renderer wants it: white, with the coverage in alpha.
+pub fn atlas_rgba(text: &Text) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &a in text.atlas.pixels.as_slice() {
+        out.push(255);
+        out.push(255);
+        out.push(255);
+        out.push(a);
+    }
+    out
+}
+
+/// `rows` rows of the atlas from row `from`, as `atlas_rgba`: for a texture update.
+pub fn atlas_rows(text: &Text, from: u32, rows: u32) -> Vec<u8> {
+    let width = text.atlas.width as usize;
+    let mut out = Vec::new();
+    let mut i = (from as usize).saturating_mul(width);
+    let end = (from.saturating_add(rows) as usize).saturating_mul(width).min(text.atlas.pixels.len());
+    while i < end {
+        if let Some(&a) = text.atlas.pixels.get(i) {
+            out.push(255);
+            out.push(255);
+            out.push(255);
+            out.push(a);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// `color` with its alpha scaled by `alpha` of 1000.
+pub fn faded(color: [u8; 4], alpha: u32) -> [u8; 4] {
+    let a = (color[3] as u32).wrapping_mul(alpha.min(1000)) / 1000;
+    [color[0], color[1], color[2], a.min(255) as u8]
+}
+
+/// From `a` to `b` as `t` goes from 0 to 1000.
+fn mix(a: [u8; 4], b: [u8; 4], t: u32) -> [u8; 4] {
+    let t = t.min(1000);
+    let one = |x: u8, y: u8| -> u8 {
+        let v = (x as u32).wrapping_mul(1000 - t).wrapping_add((y as u32).wrapping_mul(t)) / 1000;
+        v.min(255) as u8
+    };
+    [one(a[0], b[0]), one(a[1], b[1]), one(a[2], b[2]), one(a[3], b[3])]
+}
+
+fn signed(v: i32) -> f32 {
+    rb_text::num::small(v)
+}
+
+/// A pixel position as a signed number.
+fn at(v: u32) -> i32 {
+    (v & 0xff_ffff) as i32
+}
+
+fn solid(list: &mut UiList, r: Rect, color: [u8; 4], radius: u32) {
+    let mut q = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h), color);
+    q.radius = float(radius);
+    list.push(q);
+}
+
+/// Draws a line of text whose pen starts at (`x`, `baseline`).
+pub fn draw_line(list: &mut UiList, text: &mut Text, face: Face, size: u32, spacing: u32, x: i32, baseline: i32,
+    color: [u8; 4], line: &str)
+{
+    let mut placed: Vec<Placed> = Vec::new();
+    text.place(face, float(size), spacing, x, baseline, line, &mut placed);
+    let across = float(text.atlas.width).max(1.0);
+    let down = float(text.atlas.height).max(1.0);
+    for &p in placed.as_slice() {
+        let g = p.glyph;
+        let uv = [
+            ratio(g.x, across),
+            ratio(g.y, down),
+            ratio(g.x.saturating_add(g.width), across),
+            ratio(g.y.saturating_add(g.height), down),
+        ];
+        list.image([signed(p.x), signed(p.y), float(g.width), float(g.height)], uv, color, ATLAS_TEXTURE);
+    }
+}
+
+fn ratio(v: u32, of: f32) -> f32 {
+    rb_text::num::plain(rb_text::num::real(float(v)) / rb_text::num::real(of))
+}
+
+/// Stretches one of the font's stroke shapes over a rectangle.
+pub fn draw_shape(list: &mut UiList, text: &mut Text, shape: u32, r: Rect, color: [u8; 4]) {
+    let size: f32 = if shape == ENSO { 300.0 } else { 260.0 };
+    let face = Face::Brush;
+    let g = text.glyph(face, shape, size);
+    if g.width == 0 {
+        return;
+    }
+    let across = float(text.atlas.width).max(1.0);
+    let down = float(text.atlas.height).max(1.0);
+    let uv = [
+        ratio(g.x, across),
+        ratio(g.y, down),
+        ratio(g.x.saturating_add(g.width), across),
+        ratio(g.y.saturating_add(g.height), down),
+    ];
+    list.image([float(r.x), float(r.y), float(r.w), float(r.h)], uv, color, ATLAS_TEXTURE);
+}
+
+/// Text in a node's rectangle, placed by its style, centred upright.
+fn node_text(list: &mut UiList, text: &mut Text, s: Style, r: Rect, align: u8, color: [u8; 4], line: &str, alpha: u32) {
+    let width = text.width(s.face, float(s.size), s.spacing, line);
+    let (up, all) = line_metrics(float(s.size));
+    let slack = r.w.saturating_sub(width);
+    let x = r.x.saturating_add(if align == 1 { slack / 2 } else if align == 2 { slack } else { 0 });
+    let y = r.y.saturating_add(r.h.saturating_sub(all) / 2).saturating_add(up);
+    if s.shadow {
+        let drop = (s.size / 18).max(2);
+        draw_line(list, text, s.face, s.size, s.spacing, at(x.saturating_add(drop)), at(y.saturating_add(drop)),
+            faded([0, 0, 0, 190], alpha), line);
+    }
+    draw_line(list, text, s.face, s.size, s.spacing, at(x), at(y), faded(color, alpha), line);
+}
+
+fn bar(list: &mut UiList, kind: BarKind, r: Rect, value: u32, trail: u32, alpha: u32) {
+    let mut back = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h), faded([10, 8, 8, 200], alpha));
+    back.border = 1.0;
+    back.border_color = faded([150, 128, 88, 230], alpha);
+    back.radius = 2.0;
+    list.push(back);
+    let room = Rect {
+        x: r.x.saturating_add(3),
+        y: r.y.saturating_add(3),
+        w: r.w.saturating_sub(6),
+        h: r.h.saturating_sub(6),
+    };
+    let filled = crate::layout::share(room.w, value, 1000);
+    let pale = crate::layout::share(room.w, trail, 1000);
+    match kind {
+        BarKind::Progress => {
+            let mut q = UiQuad::new(float(room.x), float(room.y), float(filled), float(room.h), faded(PAPER, alpha));
+            q.color_bottom = faded(PAPER_DIM, alpha);
+            list.push(q);
+        }
+        BarKind::Health | BarKind::HealthRight => {
+            let left = |w: u32| -> u32 {
+                match kind {
+                    BarKind::Health => room.x,
+                    BarKind::HealthRight | BarKind::Posture | BarKind::Progress => {
+                        room.x.saturating_add(room.w.saturating_sub(w))
+                    }
+                }
+            };
+            if pale > filled {
+                solid(list, Rect { x: left(pale), y: room.y, w: pale, h: room.h }, faded([226, 206, 168, 235], alpha), 0);
+            }
+            let mut q = UiQuad::new(float(left(filled)), float(room.y), float(filled), float(room.h),
+                faded([214, 66, 44, 255], alpha));
+            q.color_bottom = faded([128, 24, 20, 255], alpha);
+            list.push(q);
+        }
+        BarKind::Posture => {
+            let from = room.x.saturating_add(room.w.saturating_sub(filled) / 2);
+            let heat = value.min(1000);
+            let top = mix([238, 196, 98, 255], [255, 96, 40, 255], heat);
+            let low = mix([168, 112, 40, 255], [168, 30, 20, 255], heat);
+            let mut q = UiQuad::new(float(from), float(room.y), float(filled), float(room.h), faded(top, alpha));
+            q.color_bottom = faded(low, alpha);
+            list.push(q);
+            // The mark in the middle.
+            let middle = r.x.saturating_add(r.w / 2);
+            let mut d = UiQuad::new(float(middle.saturating_sub(5)), float(r.y.saturating_add(r.h / 2).saturating_sub(5)),
+                10.0, 10.0, faded(if value >= 1000 { [255, 240, 200, 255] } else { [60, 46, 30, 255] }, alpha));
+            d.rotation = 0.785398;
+            d.border = 1.5;
+            d.border_color = faded(GOLD, alpha);
+            list.push(d);
+        }
+    }
+}
+
+impl Ui {
+    /// Appends the quads of every visible node, parents first. If the glyph atlas fills up on the way and
+    /// starts again, the quads are made a second time, so that none points at a glyph that has gone.
+    pub fn draw(&mut self, text: &mut Text, list: &mut UiList) {
+        let start = list.quads.len();
+        let resets = text.atlas.resets;
+        self.append(text, list);
+        if text.atlas.resets != resets {
+            list.quads.truncate(start);
+            self.append(text, list);
+        }
+    }
+
+    fn append(&mut self, text: &mut Text, list: &mut UiList) {
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            let parent_alpha = match self.nodes.get(i) {
+                Some(n) => match self.nodes.get(n.parent as usize) {
+                    Some(p) => p.alpha,
+                    None => 1000,
+                },
+                None => break,
+            };
+            let age = self.age;
+            if let Some(n) = self.nodes.get_mut(i) {
+                // An entrance takes 260 ms after the node's delay.
+                let own = if n.style.delay == 0 {
+                    1000
+                } else {
+                    (age.saturating_sub(n.style.delay).min(260)).wrapping_mul(1000) / 260
+                };
+                n.alpha = parent_alpha.min(own).min(n.opacity);
+            }
+            if let Some(n) = self.nodes.get(i) {
+                if n.shown && n.alpha > 0 && n.rect.w > 0 && n.rect.h > 0 {
+                    let from = list.quads.len();
+                    draw_node(n, text, list);
+                    if let Some(cut) = n.cut {
+                        scrolled(list, from, n.lift, cut);
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+/// Moves the quads from `from` on up by `lift` pixels and cuts them to `cut`.
+fn scrolled(list: &mut UiList, from: usize, lift: u32, cut: Rect) {
+    let up = float(lift);
+    let clip = [float(cut.x), float(cut.y), float(cut.x.saturating_add(cut.w)), float(cut.y.saturating_add(cut.h))];
+    let mut i = from;
+    while i < list.quads.len() {
+        if let Some(c) = list.quads.get_mut(i) {
+            c.quad.rect[1] = rb_text::num::plain(rb_text::num::real(c.quad.rect[1]) - rb_text::num::real(up));
+            c.clip = clip;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+fn draw_node(n: &Node, text: &mut Text, list: &mut UiList) {
+    let s = n.style;
+    let alpha = n.alpha;
+    let glow = n.glow;
+    let line = n.text.as_str();
+    // Nodes slide in from the left as they appear.
+    let back = 24u32.wrapping_mul(1000 - alpha.min(1000)) / 1000;
+    let r = Rect { x: n.rect.x.saturating_sub(back), ..n.rect };
+    let shade_node = matches!(n.kind, Kind::Shade);
+    if !shade_node && (s.background[3] > 0 || s.background_bottom[3] > 0 || s.border > 0) {
+        let mut q = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h), faded(s.background, alpha));
+        q.color_bottom = faded(s.background_bottom, alpha);
+        q.radius = float(s.radius);
+        q.border = float(s.border);
+        q.border_color = faded(s.border_color, alpha);
+        list.push(q);
+    }
+    match n.kind {
+        Kind::Box => {}
+        Kind::Scroll => {
+            // A thumb at the right edge where the content is higher than the box.
+            if n.content > r.h && n.content > 0 {
+                let long = crate::layout::share(r.h, r.h, n.content).max(16).min(r.h);
+                let top = crate::layout::share(r.h.saturating_sub(long), n.scroll, n.content.saturating_sub(r.h));
+                let x = r.x.saturating_add(r.w.saturating_sub(6));
+                solid(list, Rect { x, y: r.y.saturating_add(top), w: 4, h: long }, faded(GOLD, alpha), 2);
+            }
+        }
+        Kind::Paragraph => paragraph(list, text, s, r, line, alpha),
+        Kind::Field => {
+            let mut q = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h), faded([12, 10, 9, 230], alpha));
+            q.border = 1.5;
+            q.border_color = faded(mix([120, 102, 70, 255], GOLD, glow), alpha);
+            q.radius = 3.0;
+            list.push(q);
+            let inside = Rect { x: r.x.saturating_add(10), w: r.w.saturating_sub(20), ..r };
+            node_text(list, text, s, inside, 0, PAPER, line, alpha);
+            if glow > 500 {
+                let mut end: usize = 0;
+                let mut k: u32 = 0;
+                while k < n.value && end < line.len() {
+                    let (_, next) = rb_text::decode(line.as_bytes(), end);
+                    end = next;
+                    k = k.saturating_add(1);
+                }
+                let before = match line.get(..end) {
+                    Some(w) => text.width(s.face, float(s.size), s.spacing, w),
+                    None => 0,
+                };
+                let caret = Rect {
+                    x: inside.x.saturating_add(before.min(inside.w)),
+                    y: r.y.saturating_add(7),
+                    w: 2,
+                    h: r.h.saturating_sub(14),
+                };
+                solid(list, caret, faded(GOLD, alpha), 0);
+            }
+        }
+        Kind::Label => node_text(list, text, s, r, s.text_align, s.color, line, alpha),
+        Kind::Button => {
+            let mut q = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h),
+                faded(mix([26, 21, 18, 215], [122, 30, 22, 240], glow), alpha));
+            q.color_bottom = faded(mix([14, 11, 10, 225], [88, 18, 14, 245], glow), alpha);
+            q.radius = 3.0;
+            q.border = 1.5;
+            q.border_color = faded(mix([120, 102, 70, 220], [236, 196, 118, 255], glow), alpha);
+            list.push(q);
+            node_text(list, text, s, r, 1, mix(PAPER_DIM, PAPER, glow), line, alpha);
+        }
+        Kind::MenuItem => {
+            if glow > 0 {
+                // The stroke is painted on from the left.
+                let w = crate::layout::share(r.w, glow, 1000);
+                let stroke = Rect { x: r.x, y: r.y.saturating_add(r.h / 10), w, h: r.h.saturating_sub(r.h / 6) };
+                draw_shape(list, text, BRUSH_LINE, stroke, faded(VERMILION, alpha.wrapping_mul(glow.min(1000)) / 1000));
+            }
+            let slide = 14u32.wrapping_mul(glow.min(1000)) / 1000;
+            let inside = Rect { x: r.x.saturating_add(40).saturating_add(slide), w: r.w.saturating_sub(48), ..r };
+            node_text(list, text, s, inside, s.text_align, mix(PAPER_DIM, [255, 246, 228, 255], glow), line, alpha);
+        }
+        Kind::Slider => {
+            let (_, all) = line_metrics(float(s.size));
+            let head = Rect { x: r.x.saturating_add(12), y: r.y, w: r.w.saturating_sub(24), h: all };
+            node_text(list, text, s, head, 0, mix(PAPER_DIM, PAPER, glow), line, alpha);
+            let number = percent(n.value);
+            node_text(list, text, s, head, 2, mix(PAPER_DIM, GOLD, glow), number_text(number), alpha);
+            let y = r.y.saturating_add(all).saturating_add(8);
+            let track = Rect { x: head.x, y, w: head.w, h: 4 };
+            solid(list, track, faded([86, 74, 56, 230], alpha), 2);
+            let w = crate::layout::share(track.w, n.value, 1000);
+            solid(list, Rect { w, ..track }, faded(mix([150, 44, 32, 255], VERMILION, glow), alpha), 2);
+            let knob = 12u32.saturating_add(glow / 250);
+            let cx = track.x.saturating_add(w);
+            let mut k = UiQuad::new(float(cx.saturating_sub(knob / 2)), float((y.saturating_add(2)).saturating_sub(knob / 2)),
+                float(knob), float(knob), faded(mix(PAPER_DIM, PAPER, glow), alpha));
+            k.rotation = 0.785398;
+            k.border = 2.0;
+            k.border_color = faded(INK, alpha);
+            list.push(k);
+        }
+        Kind::Toggle => {
+            let inside = Rect { x: r.x.saturating_add(12), w: r.w.saturating_sub(12), ..r };
+            node_text(list, text, s, inside, 0, mix(PAPER_DIM, PAPER, glow), line, alpha);
+            let size = 22u32;
+            let box_rect = Rect {
+                x: r.x.saturating_add(r.w.saturating_sub(size.saturating_add(14))),
+                y: r.y.saturating_add(r.h.saturating_sub(size) / 2),
+                w: size,
+                h: size,
+            };
+            let mut q = UiQuad::new(float(box_rect.x), float(box_rect.y), float(size), float(size),
+                faded([12, 10, 9, 220], alpha));
+            q.border = 1.5;
+            q.border_color = faded(mix([120, 102, 70, 255], GOLD, glow), alpha);
+            q.radius = 3.0;
+            list.push(q);
+            if n.value > 0 {
+                let mark = Rect { x: box_rect.x.saturating_add(5), y: box_rect.y.saturating_add(5), w: 12, h: 12 };
+                solid(list, mark, faded(VERMILION, alpha), 6);
+            }
+        }
+        Kind::Bar(kind) => bar(list, kind, r, n.value, n.trail, alpha),
+        Kind::Image(texture, uv) => {
+            list.image([float(r.x), float(r.y), float(r.w), float(r.h)], uv, faded(s.color, alpha), texture);
+        }
+        Kind::Stroke => draw_shape(list, text, BRUSH_LINE, r, faded(s.color, alpha)),
+        Kind::Circle => draw_shape(list, text, ENSO, r, faded(s.color, alpha)),
+        Kind::Seal => seal(list, text, s, r, line, alpha),
+        Kind::Shade => shade(list, s, r, alpha),
+        Kind::Choice(_) | Kind::Key => {
+            let back = UiQuad::new(float(r.x), float(r.y), float(r.w), float(r.h),
+                faded([120, 30, 22, 255], alpha.wrapping_mul(glow.min(1000)) / 3000));
+            list.push(back);
+            let inside = Rect { x: r.x.saturating_add(12), w: r.w.saturating_sub(24), ..r };
+            node_text(list, text, s, inside, 0, mix(PAPER_DIM, PAPER, glow), line, alpha);
+            let ink = mix(PAPER_DIM, GOLD, glow);
+            let chosen = n.detail.as_str();
+            if let Kind::Choice(_) = n.kind {
+                // Arrows about the chosen name.
+                let width: u32 = 210;
+                let box_rect = Rect { x: inside.x.saturating_add(inside.w.saturating_sub(width)), w: width.min(inside.w), ..r };
+                node_text(list, text, s, box_rect, 1, ink, chosen, alpha);
+                node_text(list, text, s, box_rect, 0, ink, "<", alpha);
+                node_text(list, text, s, box_rect, 2, ink, ">", alpha);
+            } else {
+                node_text(list, text, s, inside, 2, ink, chosen, alpha);
+            }
+        }
+    }
+}
+
+fn paragraph(list: &mut UiList, text: &mut Text, s: Style, r: Rect, markup: &str, alpha: u32) {
+    let p = s.padding;
+    let room = r.w.saturating_sub(p[0]).saturating_sub(p[2]);
+    let (words, _) = crate::rich::flow(text, s.face, float(s.size), s.spacing, s.color, markup, room);
+    let (up, all) = line_metrics(float(s.size));
+    for &w in words.as_slice() {
+        if let Some(word) = markup.get(w.start..w.end) {
+            let x = r.x.saturating_add(p[0]).saturating_add(w.x);
+            let y = r.y.saturating_add(p[1]).saturating_add(w.line.saturating_mul(all)).saturating_add(up);
+            draw_line(list, text, s.face, s.size, s.spacing, at(x), at(y), faded(w.color, alpha), word);
+        }
+    }
+}
+
+/// The first character, centred by the box of its ink.
+fn seal(list: &mut UiList, text: &mut Text, s: Style, r: Rect, line: &str, alpha: u32) {
+    let code = match line.chars().next() {
+        Some(c) => c as u32,
+        None => return,
+    };
+    let g = text.glyph(Face::Brush, code, float(s.size));
+    if g.width == 0 {
+        return;
+    }
+    let across = float(text.atlas.width).max(1.0);
+    let down = float(text.atlas.height).max(1.0);
+    let uv = [
+        ratio(g.x, across),
+        ratio(g.y, down),
+        ratio(g.x.saturating_add(g.width), across),
+        ratio(g.y.saturating_add(g.height), down),
+    ];
+    let x = at(r.x).saturating_add(at(r.w).saturating_sub(at(g.width)) / 2);
+    let y = at(r.y).saturating_add(at(r.h).saturating_sub(at(g.height)) / 2);
+    list.image([signed(x), signed(y), float(g.width), float(g.height)], uv, faded(s.color, alpha), ATLAS_TEXTURE);
+}
+
+/// A gradient from left to right: a quad turned a quarter, whose top edge is then on the right.
+fn shade(list: &mut UiList, s: Style, r: Rect, alpha: u32) {
+    let (w, h) = (at(r.w), at(r.h));
+    let x = at(r.x).saturating_add(w.saturating_sub(h) / 2);
+    let y = at(r.y).saturating_add(h.saturating_sub(w) / 2);
+    let mut q = UiQuad::new(signed(x), signed(y), float(r.h), float(r.w), faded(s.background_bottom, alpha));
+    q.color_bottom = faded(s.background, alpha);
+    q.rotation = 1.5707964;
+    list.push(q);
+}
+
+/// A value of 1000 as a whole percent.
+fn percent(value: u32) -> u32 {
+    value.min(1000).saturating_add(5) / 10
+}
+
+/// The decimal text of a percent, in steps of 5 as sliders move, without allocating.
+fn number_text(n: u32) -> &'static str {
+    const NAMES: [&str; 21] = [
+        "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90",
+        "95", "100",
+    ];
+    let k = (n.min(100).saturating_add(2) / 5) as usize;
+    match NAMES.get(k) {
+        Some(&s) => s,
+        None => "100",
+    }
+}

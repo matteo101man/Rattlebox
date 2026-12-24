@@ -1,0 +1,83 @@
+use crate::front::{Front, fade_alpha};
+use crate::model::{Callout, Command, Model, Screen, callout_alpha, hint_alpha, next_screen};
+use rb_input::{Input, InputState};
+use rb_input::event;
+use rb_render::UiList;
+use rb_text::Text;
+
+fn press(front: &mut Front, model: &mut Model, input: &mut InputState, code: u32) -> usize {
+    input.begin_frame();
+    input.feed(Input::Down(code));
+    let commands = front.frame(model, input, 16);
+    input.begin_frame();
+    input.feed(Input::Up(code));
+    let _rest = front.frame(model, input, 16);
+    commands.len()
+}
+
+#[test]
+fn screens_follow_commands()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(next_screen(Screen::Title, Screen::Title, Command::Begin), Screen::Loading));
+    assert!(matches!(next_screen(Screen::Paused, Screen::Title, Command::OpenSettings), Screen::Settings));
+    assert!(matches!(next_screen(Screen::Settings, Screen::Paused, Command::Back), Screen::Paused));
+    assert_eq!(callout_alpha(0), 0);
+    assert_eq!(callout_alpha(500), 1000);
+    assert_eq!(callout_alpha(5000), 0);
+    assert_eq!(hint_alpha(0), 1000);
+    assert_eq!(hint_alpha(8000), 500);
+    assert_eq!(fade_alpha(0), 1000);
+    assert_eq!(fade_alpha(10000), 0);
+}
+
+#[test]
+fn keyboard_walks_the_menus_and_rebinds()
+    panics_only_if { ⊤ }
+{
+    let mut front = Front::new();
+    let mut model = Model::new();
+    let mut input = InputState::new();
+    let mut text = Text::new(1024, 1024);
+    let mut list = UiList::new();
+    front.draw(&model, &mut text, &mut list, 1920, 1080, None);
+    // Begin has the focus: three downs and Enter reach the settings, the fourth item.
+    let _n = press(&mut front, &mut model, &mut input, event::DOWN);
+    let _n = press(&mut front, &mut model, &mut input, event::DOWN);
+    let _n = press(&mut front, &mut model, &mut input, event::DOWN);
+    let _n = press(&mut front, &mut model, &mut input, event::ENTER);
+    assert!(matches!(model.screen, Screen::Settings));
+    front.draw(&model, &mut text, &mut list, 1280, 720, None);
+    // Walk to the first key row: three volumes, rival, look speed, blood, fullscreen, quality, then Forward.
+    let mut i = 0;
+    while i < 9 {
+        let _n = press(&mut front, &mut model, &mut input, event::DOWN);
+        i = i + 1;
+    }
+    let _n = press(&mut front, &mut model, &mut input, event::ENTER);
+    assert!(matches!(front.waiting, Some(0)));
+    let _n = press(&mut front, &mut model, &mut input, 0x7a);
+    assert!(front.waiting.is_none());
+    assert!(matches!(model.settings.keys.code_of(0), Some(0x7a)));
+    let _n = press(&mut front, &mut model, &mut input, event::ESCAPE);
+    assert!(matches!(model.screen, Screen::Title));
+}
+
+#[test]
+fn escape_pauses_and_returns()
+    panics_only_if { ⊤ }
+{
+    let mut front = Front::new();
+    let mut model = Model::new();
+    model.screen = Screen::Duel;
+    model.hud.call(Callout::Parry);
+    let mut input = InputState::new();
+    let _n = press(&mut front, &mut model, &mut input, event::ESCAPE);
+    assert!(matches!(model.screen, Screen::Paused));
+    let _n = press(&mut front, &mut model, &mut input, event::ESCAPE);
+    assert!(matches!(model.screen, Screen::Duel));
+    let mut text = Text::new(1024, 1024);
+    let mut list = UiList::new();
+    front.draw(&model, &mut text, &mut list, 1920, 1080, None);
+    assert!(list.len() > 20);
+}

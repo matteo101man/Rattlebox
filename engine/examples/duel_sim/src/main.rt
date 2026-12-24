@@ -1,0 +1,162 @@
+//! The computer fights itself, thousands of times, from a fixed seed; then the cost of a frame.
+//!
+//!     duel_sim [duels per pairing]
+//!
+//! Headless. The same seed must give the same state hash, which the program checks by running twice.
+
+#![targets("x86_64-linux")]
+
+mod bench;
+
+use rb_combat::{Brain, Duel, DuelCamera, EventKind, Level};
+use rb_math::Vec3;
+use rb_physics::geom::Obb;
+use rb_physics::World;
+use std::time::Instant;
+
+const SEED: u32 = 1897;
+const LIMIT: u32 = 7200;
+
+pub fn room() -> World {
+    let mut world = World::new();
+    world.add(Obb::axis_aligned(Vec3::new(0.0, 1.5, -5.1), Vec3::new(5.2, 1.5, 0.1)));
+    world.add(Obb::axis_aligned(Vec3::new(0.0, 1.5, 5.1), Vec3::new(5.2, 1.5, 0.1)));
+    world.add(Obb::axis_aligned(Vec3::new(-5.1, 1.5, 0.0), Vec3::new(0.1, 1.5, 5.2)));
+    world.add(Obb::axis_aligned(Vec3::new(5.1, 1.5, 0.0), Vec3::new(0.1, 1.5, 5.2)));
+    world
+}
+
+#[derive(Clone, Copy)]
+struct Tally {
+    wins_one: u32,
+    wins_two: u32,
+    draws: u32,
+    ticks: u64,
+    swings: u64,
+    wounds: u64,
+    blocks: u64,
+    parries: u64,
+    breaks: u64,
+    locks: u64,
+    hash: u64,
+}
+
+fn count(n: &mut u64) {
+    *n = n.wrapping_add(1);
+}
+
+fn fight(world: &World, one: Level, two: Level, seed: u32, tally: &mut Tally) {
+    let mut duel = Duel::new(4.0);
+    let mut first = Brain::new(one, seed.wrapping_mul(2));
+    let mut second = Brain::new(two, seed.wrapping_mul(2).wrapping_add(1));
+    let mut camera = DuelCamera::new();
+    for _ in 0..LIMIT {
+        let a = first.think(duel.one, duel.two);
+        let b = second.think(duel.two, duel.one);
+        duel.step(world, a, b);
+        if duel.tick % 30 == 0 {
+            camera.update(world, duel.one.body.position, duel.two.body.position);
+        }
+        for event in duel.events.as_slice() {
+            match event.kind {
+                EventKind::Swing => count(&mut tally.swings),
+                EventKind::Wound => count(&mut tally.wounds),
+                EventKind::Death => count(&mut tally.wounds),
+                EventKind::Block => count(&mut tally.blocks),
+                EventKind::Parry => count(&mut tally.parries),
+                EventKind::GuardBreak => count(&mut tally.breaks),
+                EventKind::Lock => count(&mut tally.locks),
+                _ => {}
+            }
+        }
+        if duel.over() {
+            break;
+        }
+    }
+    match duel.winner() {
+        1 => tally.wins_one = tally.wins_one.saturating_add(1),
+        2 => tally.wins_two = tally.wins_two.saturating_add(1),
+        _ => tally.draws = tally.draws.saturating_add(1),
+    }
+    tally.ticks = tally.ticks.wrapping_add(duel.tick as u64);
+    tally.hash = duel.hash(tally.hash);
+}
+
+fn series(world: &World, one: Level, two: Level, duels: u32) -> Tally {
+    let mut tally = Tally {
+        wins_one: 0,
+        wins_two: 0,
+        draws: 0,
+        ticks: 0,
+        swings: 0,
+        wounds: 0,
+        blocks: 0,
+        parries: 0,
+        breaks: 0,
+        locks: 0,
+        hash: 0xcbf2_9ce4_8422_2325,
+    };
+    for i in 0..duels {
+        fight(world, one, two, SEED.wrapping_add(i), &mut tally);
+    }
+    tally
+}
+
+#[unconfined]
+#[partial]
+fn report(name: &str, t: Tally, duels: u32) {
+    let n = duels.max(1) as u64;
+    println!(
+        "{name}: first wins {}, second wins {}, no result {} | mean {} s | per duel: swings {}, wounds {}, blocks {}, parries {} | in all: guard breaks {}, locks {} | hash {:016x}",
+        t.wins_one,
+        t.wins_two,
+        t.draws,
+        t.ticks / n / 60,
+        t.swings / n,
+        t.wounds / n,
+        t.blocks / n,
+        t.parries / n,
+        t.breaks,
+        t.locks,
+        t.hash
+    );
+}
+
+#[unconfined]
+#[partial]
+fn play(duels: u32) -> u64 {
+    let world = room();
+    let pairings: [(&str, Level, Level); 4] = [
+        ("novice v novice", Level::Novice, Level::Novice),
+        ("adept  v novice", Level::Adept, Level::Novice),
+        ("master v adept ", Level::Master, Level::Adept),
+        ("master v master", Level::Master, Level::Master),
+    ];
+    let mut hash: u64 = 0;
+    for &(name, one, two) in pairings.iter() {
+        let tally = series(&world, one, two, duels);
+        report(name, tally, duels);
+        hash = hash.rotate_left(17) ^ tally.hash;
+    }
+    hash
+}
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut duels: u32 = 1000;
+    for argument in std::env::args().skip(1) {
+        match argument.parse::<u32>() {
+            Ok(n) => duels = n,
+            Err(_) => {}
+        }
+    }
+    let start = Instant::now();
+    println!("seed {SEED}, {duels} duels in each of 4 pairings");
+    let one = play(duels);
+    println!("second run");
+    let two = play(duels);
+    println!("state hash run 1 {one:016x}, run 2 {two:016x}: {}", if one == two { "SAME" } else { "DIFFERENT" });
+    println!("duels took {} ms", start.elapsed().as_millis());
+    bench::run();
+}

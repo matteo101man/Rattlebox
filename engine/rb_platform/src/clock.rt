@@ -1,0 +1,25 @@
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub struct Clock {
+    start: Instant,
+}
+
+impl Clock {
+    #[partial]
+    #[unconfined]
+    pub fn start() -> Clock {
+        Clock { start: Instant::now() }
+    }
+
+    /// Microseconds since `start`. It never goes back.
+    #[partial]
+    #[unconfined]
+    pub fn micros(&self) -> u64 {
+        let elapsed = self.start.elapsed();
+        elapsed
+            .as_secs()
+            .saturating_mul(1_000_000)
+            .saturating_add(elapsed.subsec_micros() as u64)
+    }
+}

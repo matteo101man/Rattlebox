@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "house_sim",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_anim",
+        "//rb_asset",
+        "//rb_combat",
+        "//rb_data",
+        "//rb_destruct",
+        "//rb_duel",
+        "//rb_math",
+        "//rb_physics",
+        "@rattle//library/std",
+    ],
+)

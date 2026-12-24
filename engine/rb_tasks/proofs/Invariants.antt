@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_tasks.crate.given use pool-serve-given, pool-impl-Pool-J-run-given
+from RattleGenerated.Prelude use false, ◌≡◌, ⊤
+
+abbrev pub pool-serve {𝓁} : (generics : _) → pool-serve-given {𝓁, _} generics
+pool-serve generics = record {
+  serving = λ _. ⊤;
+  idle = λ now. now.queue.debt.is_owed ≡ false;
+}
+
+abbrev pub pool-impl-Pool-J-run {𝓁} : (generics : _) → pool-impl-Pool-J-run-given {𝓁, _} generics
+pool-impl-Pool-J-run generics = record {
+  loop-jobs = λ _. ⊤;
+  loop-taken = λ _. ⊤;
+  waiting = λ now. now.queue.debt.is_owed ≡ false;
+  loop-slots = λ _. ⊤;
+  loop-finished = λ _. ⊤;
+  loop-slot = λ _. ⊤;
+}

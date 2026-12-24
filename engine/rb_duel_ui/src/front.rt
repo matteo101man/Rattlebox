@@ -1,0 +1,269 @@
+//! Runs the screens: input to commands, the widgets' memory, key rebinding, fades, and scaling to the
+//! window. Screens are laid out for 1920 by 1080 and scaled.
+
+use crate::model::{ACTIONS, Command, DIFFICULTIES, DRILLS, Model, QUALITIES, Screen, default_keys};
+use crate::screens::{Ids, build, refresh};
+use rb_input::InputState;
+use rb_input::actions::code_name;
+use rb_input::event;
+use rb_render::{UiList, UiQuad};
+use rb_text::Text;
+use rb_text::num::{plain, real, small};
+use rb_ui::{Ui, UiEvent};
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Front {
+    pub ui: Ui,
+    pub ids: Ids,
+    built: Option<Screen>,
+    /// The action whose key is being waited for.
+    pub waiting: Option<u16>,
+    /// Window pixels for one design pixel, set by `draw`.
+    scale: f32,
+    /// The rounds won that the HUD was built with.
+    scored: u32,
+}
+
+/// How long a new screen takes to come up out of black, in milliseconds.
+const FADE_MILLIS: u32 = 320;
+
+/// The black over a screen of this age, of 1000.
+pub fn fade_alpha(age: u32) -> u32
+    ensures { result ≤ 1000 }
+{
+    FADE_MILLIS.saturating_sub(age).min(FADE_MILLIS).saturating_mul(1000) / FADE_MILLIS
+}
+
+impl Front {
+    pub fn new() -> Front {
+        Front { ui: Ui::new(), ids: Ids::none(), built: None, waiting: None, scale: 1.0, scored: 0 }
+    }
+
+    /// Builds the model's screen if it isn't the one that is up.
+    fn sync(&mut self, model: &Model) {
+        let score = model.hud.wins.min(9).saturating_mul(16).saturating_add(model.hud.rival_wins.min(9));
+        let same = match self.built {
+            Some(s) => s == model.screen && (model.screen != Screen::Duel || self.scored == score),
+            None => false,
+        };
+        if !same {
+            let (ui, ids) = build(model);
+            self.ui = ui;
+            self.ids = ids;
+            self.built = Some(model.screen);
+            self.scored = score;
+            self.waiting = None;
+            // The first press of an arrow moves on from the first button.
+            self.ui.focus = match model.screen {
+                Screen::Title => Some(self.ids.begin),
+                Screen::Paused => Some(self.ids.resume),
+                Screen::Victory | Screen::Defeat => Some(self.ids.restart),
+                Screen::Settings | Screen::Moves | Screen::Loading | Screen::Duel => None,
+            };
+        }
+        refresh(&mut self.ui, &self.ids, model);
+    }
+
+    /// One frame of input. Gives what the player asked for; the model's screen has already changed.
+    pub fn frame(&mut self, model: &mut Model, input: &mut InputState, millis: u32) -> Vec<Command> {
+        let mut commands = Vec::new();
+        self.sync(model);
+        if model.screen == Screen::Duel {
+            model.hud.callout_age = model.hud.callout_age.saturating_add(millis);
+            model.hud.age = model.hud.age.saturating_add(millis);
+        }
+        if let Some(action) = self.waiting {
+            if input.pressed(event::ESCAPE) {
+                self.waiting = None;
+                self.label_keys(model);
+            } else if let Some(code) = input.first_pressed() {
+                model.settings.keys.rebind(action, code);
+                self.waiting = None;
+                self.label_keys(model);
+                commands.push(Command::SettingsChanged);
+            }
+            self.ui.animate(millis);
+            return commands;
+        }
+        // Widgets are laid out in design pixels.
+        let mouse = input.mouse;
+        input.mouse = (unscale(mouse.0, self.scale), unscale(mouse.1, self.scale));
+        let events = self.ui.update(input, millis);
+        input.mouse = mouse;
+        for &e in events.as_slice() {
+            match e {
+                UiEvent::Back => match model.screen {
+                    Screen::Duel => commands.push(Command::Pause),
+                    Screen::Paused => commands.push(Command::Resume),
+                    Screen::Settings | Screen::Moves => commands.push(Command::Back),
+                    Screen::Title | Screen::Loading | Screen::Victory | Screen::Defeat => {}
+                },
+                UiEvent::Clicked(id) => self.clicked(model, id, &mut commands),
+                UiEvent::Changed(id, value) => self.changed(model, id, value, &mut commands),
+                UiEvent::Focused(_) => {}
+            }
+        }
+        for &c in commands.as_slice() {
+            model.apply(c);
+        }
+        commands
+    }
+
+    fn clicked(&mut self, model: &mut Model, id: u32, commands: &mut Vec<Command>) {
+        if id == 0 {
+            return;
+        }
+        if id == self.ids.begin {
+            commands.push(Command::Begin);
+        } else if id == self.ids.settings {
+            commands.push(Command::OpenSettings);
+        } else if id == self.ids.train {
+            commands.push(Command::Train);
+        } else if id == self.ids.moves {
+            commands.push(Command::OpenMoves);
+        } else if id == self.ids.quit {
+            commands.push(Command::Quit);
+        } else if id == self.ids.back {
+            commands.push(Command::Back);
+        } else if id == self.ids.resume {
+            commands.push(Command::Resume);
+        } else if id == self.ids.restart {
+            commands.push(Command::Restart);
+        } else if id == self.ids.to_title {
+            commands.push(Command::ToTitle);
+        } else if id == self.ids.restore {
+            model.settings.keys = default_keys();
+            self.label_keys(model);
+            commands.push(Command::SettingsChanged);
+        } else {
+            let mut action: u16 = 0;
+            for &row in self.ids.keys.as_slice() {
+                if row == id {
+                    self.waiting = Some(action);
+                }
+                action = action.saturating_add(1);
+            }
+            if self.waiting != None {
+                self.ui.set_detail(id, "press a key");
+            }
+        }
+    }
+
+    fn changed(&mut self, model: &mut Model, id: u32, value: u32, commands: &mut Vec<Command>) {
+        if id == 0 {
+            return;
+        }
+        let s = &mut model.settings;
+        if id == self.ids.master {
+            s.master = value;
+        } else if id == self.ids.music {
+            s.music = value;
+        } else if id == self.ids.effects {
+            s.effects = value;
+        } else if id == self.ids.sensitivity {
+            s.sensitivity = value;
+        } else if id == self.ids.difficulty {
+            s.difficulty = value.min(2);
+            if let Some(&name) = DIFFICULTIES.get(value.min(2) as usize) {
+                self.ui.set_detail(id, name);
+            }
+        } else if id == self.ids.blood {
+            s.blood = value > 0;
+        } else if id == self.ids.fullscreen {
+            s.fullscreen = value > 0;
+        } else if id == self.ids.quality {
+            s.quality = value.min(3);
+            if let Some(&name) = QUALITIES.get(value.min(3) as usize) {
+                self.ui.set_detail(id, name);
+            }
+        } else if id == self.ids.drill {
+            model.drill = value.min(2);
+            if let Some(&name) = DRILLS.get(value.min(2) as usize) {
+                self.ui.set_detail(id, name);
+            }
+            return;
+        } else {
+            return;
+        }
+        commands.push(Command::SettingsChanged);
+    }
+
+    fn label_keys(&mut self, model: &Model) {
+        let mut action: u16 = 0;
+        for &row in self.ids.keys.as_slice() {
+            if (action as usize) < ACTIONS.len() {
+                let bound = match model.settings.keys.code_of(action) {
+                    Some(c) => code_name(c),
+                    None => "none",
+                };
+                self.ui.set_detail(row, bound);
+            }
+            action = action.saturating_add(1);
+        }
+    }
+
+    /// Fills the list for a window of `width` by `height`. `backdrop` is a UI texture to paint behind the
+    /// title and the menus; `None` leaves what is under the list, such as the 3D house.
+    pub fn draw(&mut self, model: &Model, text: &mut Text, list: &mut UiList, width: u32, height: u32,
+        backdrop: Option<u32>)
+    {
+        self.sync(model);
+        let across = real(small((width.min(16384)) as i32)) / real(1920.0);
+        let down = real(small((height.min(16384)) as i32)) / real(1080.0);
+        let k = plain(if plain(across) < plain(down) { across } else { down });
+        let k = if k > 0.05 { k } else { 0.05 };
+        self.scale = k;
+        let design_width = design(width, k);
+        let design_height = design(height, k);
+        list.clear();
+        if let Some(handle) = backdrop {
+            list.image([0.0, 0.0, small((design_width & 0xffff) as i32), small((design_height & 0xffff) as i32)],
+                [0.0, 0.0, 1.0, 1.0], [255, 255, 255, 255], handle);
+        }
+        self.ui.layout(text, design_width, design_height);
+        self.ui.draw(text, list);
+        let entrance = match model.screen {
+            Screen::Title | Screen::Loading | Screen::Victory | Screen::Defeat => fade_alpha(self.ui.age),
+            Screen::Settings | Screen::Duel | Screen::Paused | Screen::Moves => 0,
+        };
+        let black = entrance.max(model.fade.min(1000));
+        if black > 0 {
+            let alpha = (black.saturating_mul(255) / 1000).min(255) as u8;
+            list.rect(0.0, 0.0, small((design_width & 0xffff) as i32), small((design_height & 0xffff) as i32),
+                [0, 0, 0, alpha]);
+        }
+        if k != 1.0 {
+            rescale(list, k);
+        }
+    }
+}
+
+fn design(window: u32, k: f32) -> u32 {
+    let v = plain(real(small((window.min(16384)) as i32)) / real(k) + real(0.5));
+    if v > 0.0 { core::num::casts::FloatCast::cast(v) } else { 0 }
+}
+
+fn unscale(v: i32, k: f32) -> i32 {
+    let v = v.max(-100000).min(100000);
+    core::num::casts::FloatCast::cast(plain(real(small(v)) / real(k)))
+}
+
+fn rescale(list: &mut UiList, k: f32) {
+    let k = real(k);
+    let mut i: usize = 0;
+    while i < list.quads.len() {
+        if let Some(c) = list.quads.as_mut_slice().get_mut(i) {
+            let q: &mut UiQuad = &mut c.quad;
+            q.rect = [
+                plain(real(q.rect[0]) * k),
+                plain(real(q.rect[1]) * k),
+                plain(real(q.rect[2]) * k),
+                plain(real(q.rect[3]) * k),
+            ];
+            q.radius = plain(real(q.radius) * k);
+            q.border = plain(real(q.border) * k);
+        }
+        i = i.saturating_add(1);
+    }
+}

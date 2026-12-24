@@ -1,0 +1,50 @@
+//! A PPM file from the rows that OpenGL gives.
+
+use std::vec::Vec;
+
+fn put_decimal(out: &mut Vec<u8>, value: u16) {
+    let mut unit: u16 = 10000;
+    let mut begun = false;
+    while unit > 0 {
+        let digit = ((value / unit.max(1)) % 10) as u8;
+        if digit != 0 || begun || unit == 1 {
+            out.push(b'0'.wrapping_add(digit));
+            begun = true;
+        }
+        unit /= 10;
+    }
+}
+
+/// `rgba` has the bottom row first, and a PPM the top row.
+pub fn from_rgba(rgba: &[u8], width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'P');
+    out.push(b'6');
+    out.push(b'\n');
+    put_decimal(&mut out, width);
+    out.push(b' ');
+    put_decimal(&mut out, height);
+    for &b in b"\n255\n" {
+        out.push(b);
+    }
+    let across = usize::from(width);
+    let mut row = usize::from(height);
+    while row > 0 {
+        row = row.saturating_sub(1);
+        let start = row.saturating_mul(across);
+        let mut x: usize = 0;
+        while x < across {
+            let at = start.saturating_add(x).saturating_mul(4);
+            let mut channel: usize = 0;
+            while channel < 3 {
+                match rgba.get(at.saturating_add(channel)) {
+                    Some(&b) => out.push(b),
+                    None => out.push(0),
+                }
+                channel = channel.saturating_add(1);
+            }
+            x = x.saturating_add(1);
+        }
+    }
+    out
+}

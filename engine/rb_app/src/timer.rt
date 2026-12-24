@@ -1,0 +1,101 @@
+//! Timers and stopwatches. A system ticks them with `time.delta_ns`.
+
+#[derive(Clone, Copy, Drop)]
+pub struct Timer {
+    pub duration_ns: u64,
+    pub elapsed_ns: u64,
+    pub repeating: bool,
+    pub paused: bool,
+    /// How many times the last `tick` reached the end.
+    pub finished_times: u64,
+    pub done: bool,
+}
+
+impl Timer {
+    pub fn once(duration_ns: u64) -> Timer {
+        Timer { duration_ns, elapsed_ns: 0, repeating: false, paused: false, finished_times: 0, done: false }
+    }
+
+    pub fn repeating(duration_ns: u64) -> Timer {
+        Timer { duration_ns, elapsed_ns: 0, repeating: true, paused: false, finished_times: 0, done: false }
+    }
+
+    pub fn tick(&mut self, delta_ns: u64)
+        ensures within { self.new.elapsed_ns ≤ self.new.duration_ns }
+        ensures same { self.new.duration_ns ≡ self.old.duration_ns }
+    {
+        self.finished_times = 0;
+        if self.paused {
+            if self.elapsed_ns > self.duration_ns {
+                self.elapsed_ns = self.duration_ns;
+            }
+            return;
+        }
+        let total = self.elapsed_ns.saturating_add(delta_ns);
+        if total < self.duration_ns {
+            self.elapsed_ns = total;
+            if self.repeating {
+                self.done = false;
+            }
+            return;
+        }
+        if self.repeating {
+            if self.duration_ns == 0 {
+                self.finished_times = 1;
+                self.elapsed_ns = 0;
+            } else {
+                self.finished_times = total / self.duration_ns;
+                self.elapsed_ns = total % self.duration_ns;
+            }
+            self.done = true;
+        } else {
+            if !self.done {
+                self.finished_times = 1;
+            }
+            self.done = true;
+            self.elapsed_ns = self.duration_ns;
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.done
+    }
+
+    pub fn just_finished(&self) -> bool {
+        self.finished_times > 0
+    }
+
+    pub fn remaining_ns(&self) -> u64 {
+        self.duration_ns.saturating_sub(self.elapsed_ns)
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_ns = 0;
+        self.done = false;
+        self.finished_times = 0;
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stopwatch {
+    pub elapsed_ns: u64,
+    pub paused: bool,
+}
+
+impl Stopwatch {
+    pub fn new() -> Stopwatch {
+        Stopwatch { elapsed_ns: 0, paused: false }
+    }
+
+    pub fn tick(&mut self, delta_ns: u64)
+        ensures forward { self.old.elapsed_ns ≤ self.new.elapsed_ns }
+    {
+        if !self.paused {
+            self.elapsed_ns = self.elapsed_ns.saturating_add(delta_ns);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_ns = 0;
+    }
+}

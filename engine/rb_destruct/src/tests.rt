@@ -1,0 +1,62 @@
+use crate::build::{crate_of, shoji};
+use rb_math::Vec3;
+use rb_physics::geom::Capsule;
+use rb_physics::{Debris, World};
+
+fn v(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+#[test]
+fn a_cut_takes_the_near_pieces_and_leaves_the_frame()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    let mut debris = Debris::new(256);
+    let mut door = shoji(v(0.0, 0.0, 0.0), 0.0, 0.9, 1.8);
+    door.place(&mut world);
+    let whole = door.attached();
+    assert!(door.slash(v(-0.2, 1.0, -0.5), v(-0.2, 1.0, 0.1), v(0.2, 1.0, -0.5), v(0.2, 1.0, 0.1), 40, 1, &mut debris, &mut world));
+    let after = door.attached();
+    assert!(after < whole && after > 8);
+    assert!(debris.len() == whole.saturating_sub(after));
+    // The same swing does nothing more.
+    assert!(!door.strike(v(0.0, 1.0, 0.0), v(0.0, 0.0, 3.0), 40, 1, &mut debris, &mut world));
+    assert!(door.durability.health == 60);
+    assert!(world.blocked(v(0.0, 1.0, -1.0), v(0.0, 1.0, 1.0)));
+    assert!(door.strike(v(0.0, 1.0, 0.0), v(0.0, 0.0, 3.0), 90, 2, &mut debris, &mut world));
+    // Only the four parts of the frame stand, and the way is open.
+    assert!(door.attached() == 4);
+    assert!(!world.blocked(v(0.0, 1.0, -1.0), v(0.0, 1.0, 1.0)));
+}
+
+#[test]
+fn a_running_body_crashes_through_and_a_walking_one_does_not()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    let mut debris = Debris::new(256);
+    let mut door = shoji(v(0.0, 0.0, 0.0), 0.0, 0.9, 1.8);
+    door.place(&mut world);
+    let body = Capsule { a: v(0.0, 0.3, -0.32), b: v(0.0, 1.45, -0.32), radius: 0.3 };
+    assert!(!door.crash(body, v(0.0, 0.0, 1.3), &mut debris, &mut world));
+    assert!(door.crash(body, v(0.0, 0.0, 4.0), &mut debris, &mut world));
+    assert!(door.attached() == 4 && door.durability.health == 0);
+    for _ in 0..600u32 {
+        debris.step(&world, 1.0 / 60.0);
+    }
+    assert!(debris.sleeping() > debris.len() / 2);
+}
+
+#[test]
+fn what_loses_its_support_falls()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    let mut debris = Debris::new(64);
+    let mut chest = crate_of(v(0.0, 0.0, 0.0), 0.0, 0.9);
+    // A cut low in the middle takes the whole bottom layer, and the two layers on it fall with it.
+    assert!(chest.strike(v(0.0, 0.1, 0.0), v(1.0, 0.0, 0.0), 10, 1, &mut debris, &mut world));
+    assert!(chest.attached() == 0);
+    assert!(debris.len() == 27);
+}

@@ -1,0 +1,158 @@
+//! A clip at a time, the events it passes, and the motion of its root.
+
+use crate::pose::Transform;
+use rb_data::{Channel, Clip, Track};
+use rb_math::scalar::{add, div, mul, sub};
+use rb_math::{Quat, Vec3};
+
+/// A looping time brought into `[0, duration)`, or a one-off time held within the clip.
+pub fn wrap(time: f32, duration: f32, looping: bool) -> f32 {
+    if !(duration > 0.0) {
+        return 0.0;
+    }
+    if looping {
+        let turns = div(time, duration).floor();
+        sub(time, mul(turns, duration)).max(0.0)
+    } else {
+        time.max(0.0).min(duration)
+    }
+}
+
+fn number(list: &[f32], index: usize) -> f32 {
+    match list.get(index) {
+        Some(&v) => v,
+        None => 0.0,
+    }
+}
+
+/// The keys before and after `time`, and the share of the way between them.
+fn span(times: &[f32], time: f32) -> (usize, usize, f32) {
+    let count = times.len();
+    if count < 2 || time <= number(times, 0) {
+        return (0, 0, 0.0);
+    }
+    let last = count.saturating_sub(1);
+    if time >= number(times, last) {
+        return (last, last, 0.0);
+    }
+    let mut low: usize = 0;
+    let mut high: usize = last;
+    for _ in 0..40u32 {
+        if high.saturating_sub(low) <= 1 {
+            break;
+        }
+        let middle = low.saturating_add(high.saturating_sub(low) / 2);
+        if number(times, middle) <= time {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let gap = sub(number(times, high), number(times, low));
+    let share = if gap > 0.0 { div(sub(time, number(times, low)), gap) } else { 0.0 };
+    (low, high, share)
+}
+
+fn three(values: &[f32], key: usize) -> Vec3 {
+    let at = key.wrapping_mul(3);
+    Vec3::new(number(values, at), number(values, at.saturating_add(1)), number(values, at.saturating_add(2)))
+}
+
+fn four(values: &[f32], key: usize) -> Quat {
+    let at = key.wrapping_mul(4);
+    Quat::from_array([
+        number(values, at),
+        number(values, at.saturating_add(1)),
+        number(values, at.saturating_add(2)),
+        number(values, at.saturating_add(3)),
+    ])
+}
+
+fn apply(track: &Track, time: f32, into: &mut Transform) {
+    let (low, high, share) = span(track.times.as_slice(), time);
+    let values = track.values.as_slice();
+    match track.channel {
+        Channel::Translation => into.translation = three(values, low).lerp(three(values, high), share),
+        Channel::Scale => into.scale = three(values, low).lerp(three(values, high), share),
+        Channel::Rotation => into.rotation = four(values, low).nlerp(four(values, high), share),
+    }
+}
+
+/// Writes the clip's tracks at `time` over `pose`; a node with no track keeps what it had.
+pub fn sample(clip: &Clip, time: f32, looping: bool, pose: &mut [Transform]) {
+    let at = wrap(time, clip.duration, looping);
+    for track in clip.tracks.as_slice() {
+        match pose.get_mut(track.node as usize) {
+            Some(slot) => apply(track, at, slot),
+            None => {}
+        }
+    }
+}
+
+/// A named moment of a clip, such as a footfall or the sword leaving the scabbard.
+#[derive(Clone, Copy)]
+pub struct ClipEvent {
+    /// The clip's index.
+    pub clip: u32,
+    pub time: f32,
+    pub id: u32,
+}
+
+/// Appends the ids of the clip's events in `(before, after]`, unwrapped times, so that none is missed or
+/// told twice when playing loops.
+pub fn crossed(events: &[ClipEvent], clip: u32, duration: f32, looping: bool, before: f32, after: f32, out: &mut Vec<u32>) {
+    for &event in events {
+        if event.clip != clip {
+            continue;
+        }
+        if looping && duration > 0.0 {
+            let first = div(sub(before, event.time), duration).floor();
+            let second = div(sub(after, event.time), duration).floor();
+            if second > first {
+                out.push(event.id);
+            }
+        } else if before < event.time && after >= event.time {
+            out.push(event.id);
+        }
+    }
+}
+
+fn root_at(clip: &Clip, root: u32, time: f32) -> Vec3 {
+    let mut t = Transform::identity();
+    for track in clip.tracks.as_slice() {
+        match track.channel {
+            Channel::Translation => {
+                if track.node == root {
+                    apply(track, time, &mut t);
+                }
+            }
+            _ => {}
+        }
+    }
+    t.translation
+}
+
+/// How far the root moves on the ground between two unwrapped times. The caller moves the body by it and
+/// takes it out of the pose with `keep_root_in_place`.
+pub fn root_motion(clip: &Clip, root: u32, looping: bool, before: f32, after: f32) -> Vec3 {
+    let d = clip.duration;
+    let a = wrap(before, d, looping);
+    let b = wrap(after, d, looping);
+    let mut moved = root_at(clip, root, b) - root_at(clip, root, a);
+    if looping && d > 0.0 {
+        let turns = sub(div(after, d).floor(), div(before, d).floor());
+        if turns > 0.0 {
+            moved = moved + (root_at(clip, root, d) - root_at(clip, root, 0.0)).scale(turns);
+        }
+    }
+    Vec3::new(moved.x(), 0.0, moved.z())
+}
+
+/// Puts the root back over where the clip starts, on the ground plane.
+pub fn keep_root_in_place(clip: &Clip, root: u32, pose: &mut [Transform]) {
+    let start = root_at(clip, root, 0.0);
+    match pose.get_mut(root as usize) {
+        Some(t) => t.translation = Vec3::new(start.x(), t.translation.y(), start.z()),
+        None => {}
+    }
+}

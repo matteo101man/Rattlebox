@@ -1,0 +1,145 @@
+use crate::{GlobalTransform, Transform, global_of, propagate, propagate_changed};
+use rb_ecs::{AppWorld, ChildOf, Entity, world};
+use rb_math::{Quat, Vec3};
+
+world! {
+    pub struct World {
+        components { transform: Transform, global: GlobalTransform, }
+        resources { }
+        messages { }
+        events { }
+        hashed { transform, global, }
+    }
+}
+
+fn run(world: &mut World) {
+    propagate(&world.child_of, &world.children, &world.transform, &mut world.global);
+}
+
+fn near(a: Vec3, x: f32, y: f32, z: f32) -> bool {
+    let d = a - Vec3::new(x, y, z);
+    d.length_squared() < 0.0001
+}
+
+fn at(world: &World, entity: Entity) -> Vec3 {
+    match world.global.get(entity) {
+        Some(g) => g.translation(),
+        None => Vec3::splat(999.0),
+    }
+}
+
+#[test]
+fn children_compose_with_parents() panics_only_if { ⊤ } {
+    let mut world = World::new();
+    let root = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0).with_scale(Vec3::splat(2.0)));
+    // Spawned before its parent's transform is known to the walk: order in the column must not matter.
+    let grandchild = world.spawn(Transform::from_xyz(0.0, 0.0, 1.0));
+    let child = world.spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(root)));
+    assert!(world.set_parent(grandchild, child));
+    run(&mut world);
+    assert!(near(at(&world, root), 1.0, 0.0, 0.0));
+    assert!(near(at(&world, child), 1.0, 2.0, 0.0));
+    assert!(near(at(&world, grandchild), 1.0, 2.0, 2.0));
+    world.remove_child_of(grandchild);
+    run(&mut world);
+    assert!(near(at(&world, grandchild), 0.0, 0.0, 1.0));
+}
+
+#[test]
+fn an_unchanged_global_is_not_marked_changed() panics_only_if { ⊤ } {
+    let mut world = World::new();
+    let e = world.spawn(Transform::from_xyz(1.0, 2.0, 3.0));
+    let first = world.begin_system(0);
+    run(&mut world);
+    let _ = world.begin_system(0);
+    run(&mut world);
+    assert!(world.global.changed_tick(e) == first);
+}
+
+#[test]
+fn looking_points_forward_at_the_target() panics_only_if { ⊤ } {
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    let t = Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(5.0, 0.0, 0.0), up);
+    assert!(near(t.forward(), 1.0, 0.0, 0.0));
+    assert!(near(t.up(), 0.0, 1.0, 0.0));
+    let behind = Transform::identity().looking_to(Vec3::new(0.0, 0.0, 1.0), up);
+    assert!(near(behind.forward(), 0.0, 0.0, 1.0));
+    let tilted = Transform::identity().looking_to(Vec3::new(0.0, -1.0, -1.0), up);
+    assert!(near(tilted.forward(), 0.0, -0.70710677, -0.70710677));
+    assert!(near(tilted.right(), 1.0, 0.0, 0.0));
+}
+
+#[test]
+fn rotations_turn_the_right_way() panics_only_if { ⊤ } {
+    let mut t = Transform::identity();
+    t.rotate_y(1.5707964);
+    assert!(near(t.forward(), -1.0, 0.0, 0.0));
+    assert!(near(t.transform_point(Vec3::new(1.0, 0.0, 0.0)), 0.0, 0.0, -1.0));
+}
+
+/// Runs both kinds of propagation as a system would, and compares every global with `global_of`.
+fn step(world: &mut World, previous: u64) -> u64 {
+    let now = world.begin_system(previous);
+    propagate_changed(&world.child_of, &world.children, &world.transform, &mut world.global, world.last_run);
+    now
+}
+
+fn agrees(world: &World, entity: Entity) -> bool {
+    match global_of(&world.child_of, &world.transform, entity) {
+        Some(expected) => near(at(world, entity), expected.0.translation.x(), expected.0.translation.y(), expected.0.translation.z()),
+        None => false,
+    }
+}
+
+#[test]
+fn skipping_unchanged_subtrees_gives_the_same_globals() panics_only_if { ⊤ } {
+    let mut world = World::new();
+    let root = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0));
+    let child = world.spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(root)));
+    let leaf = world.spawn((Transform::from_xyz(0.0, 0.0, 1.0), ChildOf(child)));
+    let other = world.spawn(Transform::from_xyz(5.0, 0.0, 0.0));
+    let t = step(&mut world, 0);
+    let first = world.global.changed_tick(leaf);
+    let t = step(&mut world, t);
+    assert!(world.global.changed_tick(leaf) == first);
+    // Writes happen in some other system, which has its own tick.
+    let _ = world.begin_system(0);
+    if let Some(local) = world.transform.get_mut(root) {
+        local.translation = Vec3::new(2.0, 0.0, 0.0);
+    }
+    let t = step(&mut world, t);
+    assert!(near(at(&world, leaf), 2.0, 1.0, 1.0));
+    assert!(world.global.changed_tick(other) < world.global.changed_tick(leaf));
+    let _ = world.begin_system(0);
+    assert!(world.set_parent(child, other));
+    let t = step(&mut world, t);
+    assert!(near(at(&world, leaf), 5.0, 1.0, 1.0));
+    let _ = world.begin_system(0);
+    world.remove_child_of(child);
+    let t = step(&mut world, t);
+    assert!(agrees(&world, child) && agrees(&world, leaf));
+    assert!(near(at(&world, leaf), 0.0, 1.0, 1.0));
+    let _ = world.begin_system(0);
+    assert!(world.set_parent(child, root));
+    let t = step(&mut world, t);
+    let _ = world.begin_system(0);
+    let _ = world.remove::<Transform>(root);
+    let _ = step(&mut world, t);
+    assert!(near(at(&world, leaf), 0.0, 1.0, 1.0));
+}
+
+#[test]
+fn decomposing_and_reparenting_give_the_transform_back() panics_only_if { ⊤ } {
+    let parent = Transform::from_xyz(1.0, 2.0, 3.0).with_rotation(Quat::from_yaw(0.7)).with_scale(Vec3::splat(2.0));
+    let local = Transform::from_xyz(0.5, 0.0, -1.0).with_rotation(Quat::from_yaw(-0.2));
+    let global = GlobalTransform(parent.to_affine() * local.to_affine()).compute_transform();
+    assert!(near(global.scale, 2.0, 2.0, 2.0));
+    let back = Transform::relative_to(global, parent);
+    assert!(near(back.translation, 0.5, 0.0, -1.0));
+    assert!(near(back.scale, 1.0, 1.0, 1.0));
+    assert!(near(back.forward(), local.forward().x(), local.forward().y(), local.forward().z()));
+    let mut orbit = Transform::from_xyz(1.0, 0.0, 0.0);
+    orbit.rotate_around(Vec3::zero(), Quat::from_yaw(1.5707964));
+    assert!(near(orbit.translation, 0.0, 0.0, -1.0));
+    assert!(near(orbit.forward(), -1.0, 0.0, 0.0));
+}

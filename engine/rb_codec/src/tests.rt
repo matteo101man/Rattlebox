@@ -1,0 +1,370 @@
+//! Known answers and mutated inputs.
+
+use std::vec::Vec;
+
+use crate::ogg_case::{EVERY_13TH, FILE, FRAMES};
+use crate::png_cases::CASES;
+use crate::{Error, crc::Crc, json, ogg, png, vorbis, wav, zlib};
+
+#[test]
+fn crc_of_digits()
+    panics_only_if { ⊤ }
+{
+    assert!(Crc::new().sum(b"123456789") == 0xcbf4_3926);
+    assert!(Crc::new().sum(b"") == 0);
+}
+
+#[test]
+fn zlib_from_python()
+    panics_only_if { ⊤ }
+{
+    // zlib.compress(b"hello hello hello", 9)
+    let stream = [120u8, 218, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125];
+    assert!(matches!(zlib::inflate_exact(&stream, 17), Ok(out) if out.as_slice() == b"hello hello hello"));
+    assert!(zlib::inflate_exact(&stream, 16).is_err());
+    assert!(zlib::inflate_exact(&stream, 18).is_err());
+    assert!(matches!(zlib::inflate_exact(&stream, usize::MAX), Err(Error::TooLarge)));
+}
+
+#[test]
+fn zlib_round_trip()
+    panics_only_if { ⊤ }
+{
+    let mut data: Vec<u8> = Vec::new();
+    for i in 0..100_000u32 {
+        data.push(((i.wrapping_mul(i) >> 3) & 0xff) as u8);
+    }
+    for level in [0u8, 1, 6] {
+        let Ok(packed) = zlib::deflate(&data, level) else { panic!("deflate") };
+        let Ok(back) = zlib::inflate_exact(&packed, data.len()) else { panic!("inflate") };
+        assert!(back.as_slice() == data.as_slice());
+    }
+}
+
+#[test]
+fn png_every_kind_and_filter()
+    panics_only_if { ⊤ }
+{
+    for &(file, expected) in &CASES {
+        let Ok(deep) = png::decode16(file) else { panic!("decode16") };
+        assert!(deep.pixels.as_slice() == expected);
+        let Ok(flat) = png::decode(file) else { panic!("decode") };
+        assert!(flat.pixels.len() == expected.len());
+        for (&got, &want) in flat.pixels.iter().zip(expected) {
+            assert!(got as u16 == want >> 8);
+        }
+    }
+}
+
+#[test]
+fn png_writes_what_it_reads()
+    panics_only_if { ⊤ }
+{
+    let mut rgba: Vec<u8> = Vec::new();
+    for i in 0..(31u32 * 17 * 4) {
+        rgba.push((i.wrapping_mul(2_654_435_761) >> 24) as u8);
+    }
+    let Ok(file) = png::encode_rgba8(31, 17, &rgba, 1) else { panic!("encode") };
+    let Ok(back) = png::decode(&file) else { panic!("decode") };
+    assert!(back.width == 31 && back.height == 17 && back.pixels.as_slice() == rgba.as_slice());
+
+    let deep: [u16; 8] = [1, 2, 3, 65535, 40000, 5, 6, 0];
+    let Ok(file) = png::encode_rgba16(2, 1, &deep, 6) else { panic!("encode16") };
+    let Ok(back) = png::decode16(&file) else { panic!("decode16") };
+    assert!(back.pixels.as_slice() == deep.as_slice());
+
+    let rgb: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    let Ok(file) = png::encode_rgb8(1, 2, &rgb, 6) else { panic!("encode rgb") };
+    let Ok(back) = png::decode(&file) else { panic!("decode rgb") };
+    assert!(back.pixels.as_slice() == [1u8, 2, 3, 255, 4, 5, 6, 255].as_slice());
+
+    assert!(png::encode_rgb8(2, 2, &rgb, 6).is_err());
+    assert!(png::encode_rgb8(0, 0, &rgb, 6).is_err());
+}
+
+#[test]
+fn png_refuses()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(png::decode(b""), Err(Error::Invalid)));
+    let Ok(mut file) = png::encode_rgb8(1, 1, &[9, 9, 9], 6) else { panic!("encode") };
+    if let Some(b) = file.get_mut(20) {
+        *b ^= 1;
+    }
+    assert!(matches!(png::decode(&file), Err(Error::Checksum)));
+}
+
+#[test]
+fn json_values()
+    panics_only_if { ⊤ }
+{
+    let text = b" {\"a\": [1, -2.5e1, true, false, null], \"s\": \"x\\n\\u00e9\\ud83d\\ude00\", \"o\": {}} ";
+    let Ok(v) = json::parse(text) else { panic!("parse") };
+    let Some(a) = v.get("a") else { panic!("a") };
+    assert!(a.items().len() == 5);
+    assert!(a.at(0).and_then(|x: &json::Value| -> Option<u32> { x.as_u32() }) == Some(1));
+    assert!(a.at(1).and_then(|x: &json::Value| -> Option<f32> { x.as_f32() }) == Some(-25.0));
+    assert!(a.at(1).and_then(|x: &json::Value| -> Option<u32> { x.as_u32() }).is_none());
+    assert!(a.at(2).and_then(|x: &json::Value| -> Option<bool> { x.as_bool() }) == Some(true));
+    let Some(s) = v.get("s") else { panic!("s") };
+    assert!(s.as_bytes() == Some("x\né\u{1f600}".as_bytes()));
+    assert!(v.get("missing").is_none());
+    for bad in ["", "{", "[1,]", "{\"a\" 1}", "01", "1.", "+1", "\"\\x\"", "tru", "1 2", "\"\n\""] {
+        assert!(json::parse(bad.as_bytes()).is_err());
+    }
+    let mut deep: Vec<u8> = Vec::new();
+    for _ in 0..100_000 {
+        deep.push(b'[');
+    }
+    assert!(matches!(json::parse(&deep), Err(Error::TooLarge)));
+}
+
+/// A WAV file of two channels and 16 bits with the given samples.
+fn wav_file(bits: u16, tag: u16, data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&48000u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&((data.len() & 0xffff) as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn wav_sample_kinds()
+    panics_only_if { ⊤ }
+{
+    let Ok(s) = wav::decode(&wav_file(16, 1, &[1, 0, 0, 128])) else { panic!("16") };
+    assert!(s.rate == 48000 && s.channels == 2 && s.samples.as_slice() == [1i16, -32768].as_slice());
+    let Ok(s) = wav::decode(&wav_file(8, 1, &[128, 0])) else { panic!("8") };
+    assert!(s.samples.as_slice() == [0i16, -32768].as_slice());
+    let Ok(s) = wav::decode(&wav_file(24, 1, &[9, 1, 2, 9, 255, 255])) else { panic!("24") };
+    assert!(s.samples.as_slice() == [513i16, -1].as_slice());
+    let Ok(s) = wav::decode(&wav_file(32, 3, &[0, 0, 128, 63, 0, 0, 128, 191])) else { panic!("float") };
+    assert!(s.samples.as_slice() == [32767i16, -32767].as_slice());
+    assert!(wav::decode(&wav_file(12, 1, &[0, 0])).is_err());
+    assert!(wav::decode(b"RIFF").is_err());
+}
+
+// Mutated inputs. A decoder that panics or aborts fails the test.
+
+#[derive(Drop)]
+struct Noise {
+    state: u64,
+}
+
+impl Noise {
+    fn next(&mut self) -> usize {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state & 0x7fff_ffff) as usize
+    }
+
+    /// A copy of `good` with a few bytes changed, and now and then cut short or made longer.
+    fn mutate(&mut self, good: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(good);
+        let changes = self.next() % 4 + 1;
+        for _ in 0..changes {
+            let len = out.len().max(1);
+            let at = self.next() % len;
+            let how = self.next() % 6;
+            let byte = (self.next() & 0xff) as u8;
+            match how {
+                0 => out.truncate(at),
+                1 => out.push(byte),
+                2 => {
+                    if let Some(b) = out.get_mut(at) {
+                        *b = 0xff;
+                    }
+                }
+                3 => {
+                    if let Some(b) = out.get_mut(at) {
+                        *b = 0;
+                    }
+                }
+                _ => {
+                    if let Some(b) = out.get_mut(at) {
+                        *b = byte;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Puts right every chunk's CRC, so that a mutation reaches the decoder behind it.
+fn repair(file: &mut [u8]) {
+    let crc = Crc::new();
+    let mut pos = 8usize;
+    while pos < file.len() {
+        let len = match file.get(pos..) {
+            Some(s) => match s.first_chunk::<4>() {
+                Some(w) => u32::from_be_bytes(*w) as usize,
+                None => return,
+            },
+            None => return,
+        };
+        let start = pos.saturating_add(4);
+        let end = start.saturating_add(4).saturating_add(len);
+        let sum = match file.get(start..end) {
+            Some(s) => crc.sum(s),
+            None => return,
+        };
+        match file.get_mut(end..end.saturating_add(4)) {
+            Some(slot) => {
+                if let Some(slot) = slot.first_chunk_mut::<4>() {
+                    *slot = sum.to_be_bytes();
+                }
+            }
+            None => return,
+        }
+        pos = end.saturating_add(4);
+    }
+}
+
+#[test]
+fn fuzz_png()
+    panics_only_if { ⊤ }
+{
+    let mut noise = Noise { state: 0x9e37_79b9_7f4a_7c15 };
+    let mut accepted = 0u32;
+    for _ in 0..1500 {
+        for &(good, _) in &CASES {
+            let mut bad = noise.mutate(good);
+            if noise.next() % 4 != 0 {
+                repair(&mut bad);
+            }
+            if png::decode(&bad).is_ok() {
+                accepted = accepted.wrapping_add(1);
+            }
+            drop(png::decode16(&bad));
+        }
+    }
+    // Some mutations are harmless (pixel values); most are refused.
+    assert!(accepted > 0);
+}
+
+#[test]
+fn fuzz_zlib_json_wav()
+    panics_only_if { ⊤ }
+{
+    let mut noise = Noise { state: 42 };
+    let text = b"{\"a\":[1,2.5e-3,true,null,\"s\\u0041\"],\"b\":{\"c\":-0}}";
+    let Ok(stream) = zlib::deflate(text, 6) else { panic!("deflate") };
+    let sound = wav_file(16, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    for _ in 0..20_000 {
+        drop(json::parse(&noise.mutate(text)));
+        drop(zlib::inflate_exact(&noise.mutate(&stream), text.len()));
+        drop(wav::decode(&noise.mutate(&sound)));
+    }
+}
+
+#[test]
+fn vorbis_matches_ffmpeg()
+    panics_only_if { ⊤ }
+{
+    let Ok(s) = vorbis::decode(&FILE) else { panic!("decode") };
+    assert!(s.rate == 16000 && s.channels == 2 && s.samples.len() == FRAMES * 2);
+    let mut at = 0usize;
+    for &want in &EVERY_13TH {
+        let Some(&got) = s.samples.get(at) else { panic!("short") };
+        // ffmpeg rounds with a scale of 32768, this crate with 32767.
+        assert!((got as i32).wrapping_sub(want as i32).wrapping_abs() <= 3);
+        at = at.saturating_add(13);
+    }
+}
+
+#[test]
+fn vorbis_refuses()
+    panics_only_if { ⊤ }
+{
+    assert!(vorbis::decode(b"").is_err());
+    assert!(vorbis::decode(b"OggS").is_err());
+    let mut bad: Vec<u8> = Vec::new();
+    bad.extend_from_slice(&FILE);
+    if let Some(b) = bad.get_mut(40) {
+        *b ^= 1;
+    }
+    assert!(matches!(vorbis::decode(&bad), Err(Error::Checksum)));
+}
+
+/// Mutates the packets of the file, past the page CRCs, and writes them back into valid pages.
+fn pages(packets: &ogg::Packets, bad: usize, noise: &mut Noise) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..packets.len() {
+        let Some(packet) = packets.get(i) else { break };
+        let mut body: Vec<u8> = Vec::new();
+        if i == bad {
+            body = noise.mutate(packet);
+        } else {
+            body.extend_from_slice(packet);
+        }
+        body.truncate(255 * 254);
+        let start = out.len();
+        out.extend_from_slice(b"OggS\0\0");
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&((i & 0xffff) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(((body.len() / 255).wrapping_add(1) & 0xff) as u8);
+        for _ in 0..body.len() / 255 {
+            out.push(255);
+        }
+        out.push((body.len() % 255) as u8);
+        out.extend_from_slice(&body);
+        let sum = match out.get(start..) {
+            Some(page) => ogg_sum(page),
+            None => 0,
+        };
+        if let Some(slot) = out.get_mut(start.saturating_add(22)..) {
+            if let Some(slot) = slot.first_chunk_mut::<4>() {
+                *slot = sum.to_le_bytes();
+            }
+        }
+    }
+    out
+}
+
+fn ogg_sum(page: &[u8]) -> u32 {
+    let mut c = 0u32;
+    for &b in page {
+        c ^= (b as u32) << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 };
+        }
+    }
+    c
+}
+
+#[test]
+fn fuzz_vorbis()
+    panics_only_if { ⊤ }
+{
+    let Ok(packets) = ogg::packets(&FILE) else { panic!("packets") };
+    let mut noise = Noise { state: 7 };
+    let mut accepted = 0u32;
+    for round in 0..1200usize {
+        // The identification, setup and audio packets in turn.
+        let bad = match round % 4 {
+            0 => 0,
+            1 | 2 => 2,
+            _ => 3usize.saturating_add(noise.next() % 4),
+        };
+        if vorbis::decode(&pages(&packets, bad, &mut noise)).is_ok() {
+            accepted = accepted.wrapping_add(1);
+        }
+        drop(vorbis::decode(&noise.mutate(&FILE)));
+    }
+    assert!(accepted > 0);
+}

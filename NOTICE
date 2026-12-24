@@ -1,0 +1,30 @@
+Third-party notices
+
+Rattlebox is licensed under MIT (LICENSE-MIT) or Apache-2.0 (LICENSE-APACHE), at your choice.
+Copyright The Rattlebox authors. The items below keep their own terms.
+
+The design of the engine follows Bevy (https://github.com/bevyengine/bevy, MIT or Apache-2.0, the Bevy
+contributors). It is written again in Rattle. engine/rb_pbr/src/shaders/pbr.frag translates closely, from Bevy's
+bevy_pbr shaders (pbr_lighting.wgsl and pbr_functions.wgsl): the diffuse and specular BRDF terms, the
+environment BRDF approximation with its multiple-scattering factor, the sphere light's representative point
+and roughness widening, and the distance and spot attenuation. The 13-tap bloom downsample follows the filter
+that Bevy's bloom uses (after Jorge Jimenez).
+
+engine/rb_post/src/shaders/composite.frag holds Stephen Hill's fit of the ACES transforms (MIT, from
+BakingLab) and a polynomial fit of Troy Sobotka's AgX (after Benjamin Wrensch's minimal AgX, MIT). Its FXAA
+is written after Timothy Lottes's description.
+
+The engine crates build with Rattle
+(https://github.com/anthropics/rattle, Apache-2.0) and its std library. Rattle is not part of this repository.
+
+The font in engine/rb_text/src/glyphs.rt is original work of this project.
+
+
+engine/rb_physics/src/cloth.rt is ported from Cloth-Sim (https://github.com/Ashutos1997/Cloth-Sim),
+MIT License, Copyright (c) Ashutos1997 (Cloth-Sim authors). The full notice is at the top of the file.
+
+engine/rb_codec uses the zlib codec of Rattle's examples (rattle/examples/zlib and third_party/adler2, Apache-2.0,
+Copyright 2026 Anthropic PBC and the adler2 authors) as a build dependency; no source is copied.
+
+engine/rb_codec/src/vorbis/ is written from the Vorbis I specification (Xiph.Org Foundation); no decoder's
+source is copied.

@@ -1,0 +1,89 @@
+/// Implements `Reflect` for a struct with named fields: `reflect_struct!(Position { x, y });`
+#[macro_export]
+macro_rules! reflect_struct {
+    ($T:ident { $($field:ident),* $(,)? }) => {
+        impl $crate::Reflect for $T {
+            fn write(&self, path: &str, out: &mut $crate::Fields) {
+                $($crate::Reflect::write(&self.$field, $crate::join(path, stringify!($field)).as_str(), out);)*
+            }
+            fn read(fields: &$crate::Fields, path: &str) -> Option<$T> {
+                Some($T { $($field: $crate::Reflect::read(fields, $crate::join(path, stringify!($field)).as_str())?,)* })
+            }
+        }
+    };
+}
+
+/// Implements `Reflect` for an enum with unit variants and variants with named fields:
+/// `reflect_enum!(Shape { Point, Ball { r }, Block { w, h } });`
+#[macro_export]
+macro_rules! reflect_enum {
+    ($T:ident { $($variant:ident $({ $($field:ident),* })?),* $(,)? }) => {
+        impl $crate::Reflect for $T {
+            fn write(&self, path: &str, out: &mut $crate::Fields) {
+                match self {
+                    $($T::$variant $({ $($field),* })? => {
+                        out.push(path, $crate::Scalar::Tag(String::from(stringify!($variant))));
+                        $($($crate::Reflect::write($field, $crate::join(path, stringify!($field)).as_str(), out);)*)?
+                    })*
+                }
+            }
+            fn read(fields: &$crate::Fields, path: &str) -> Option<$T> {
+                let tag = match fields.get(path) {
+                    Some($crate::Scalar::Tag(tag)) => tag.as_str(),
+                    _ => return None,
+                };
+                $(
+                    if tag == stringify!($variant) {
+                        return Some($T::$variant $({ $($field: $crate::Reflect::read(fields, $crate::join(path, stringify!($field)).as_str())?),* })?);
+                    }
+                )*
+                None
+            }
+        }
+    };
+}
+
+/// Writes a closed list of reflected types, so that a tool can name a type at run time:
+/// `registry! { pub enum Parts { Position(Position), Health(Health), } }`
+#[macro_export]
+macro_rules! registry {
+    (pub enum $R:ident { $($name:ident($T:ty)),* $(,)? }) => {
+        #[derive(Drop)]
+        pub enum $R {
+            $($name($T),)*
+        }
+
+        impl $R {
+            pub fn names() -> Vec<&'static str> {
+                let mut out = Vec::new();
+                $(out.push(stringify!($name));)*
+                out
+            }
+
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $($R::$name(_) => stringify!($name),)*
+                }
+            }
+
+            /// A value of the named type; `None` if there is no such type or the fields do not fit.
+            pub fn build(name: &str, fields: &$crate::Fields) -> Option<$R> {
+                $(
+                    if name == stringify!($name) {
+                        return match $crate::from_fields::<$T>(fields) {
+                            Some(value) => Some($R::$name(value)),
+                            None => None,
+                        };
+                    }
+                )*
+                None
+            }
+
+            pub fn fields(&self) -> $crate::Fields {
+                match self {
+                    $($R::$name(value) => $crate::to_fields(value),)*
+                }
+            }
+        }
+    };
+}

@@ -1,0 +1,142 @@
+//! A body gone limp: points at the joints, held at their distances, that fall and come to rest on the
+//! floor, on tables and on steps.
+
+use crate::scalar::{add, div, mul, sub};
+use crate::world::World;
+use rb_math::Vec3;
+
+const STILL: f32 = 0.0015;
+const STILL_STEPS: u32 = 30;
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub position: Vec3,
+    pub previous: Vec3,
+    pub radius: f32,
+}
+
+/// The two points stay between `low` and `high` apart.
+#[derive(Clone, Copy)]
+pub struct Tie {
+    pub a: u32,
+    pub b: u32,
+    pub low: f32,
+    pub high: f32,
+}
+
+#[derive(Drop)]
+pub struct Ragdoll {
+    pub nodes: Vec<Node>,
+    pub ties: Vec<Tie>,
+    calm: u32,
+    pub asleep: bool,
+}
+
+impl Ragdoll {
+    pub fn new() -> Ragdoll {
+        Ragdoll { nodes: Vec::new(), ties: Vec::new(), calm: 0, asleep: false }
+    }
+
+    /// A joint at `position` that moves at `velocity` (metres a second).
+    pub fn node(&mut self, position: Vec3, velocity: Vec3, radius: f32) {
+        self.nodes.push(Node { position, previous: position - velocity.scale(1.0 / 60.0), radius });
+    }
+
+    fn at(&self, index: u32) -> Vec3 {
+        match self.nodes.get(index as usize) {
+            Some(n) => n.position,
+            None => Vec3::zero(),
+        }
+    }
+
+    /// Keeps the distance of two joints within `low` to `high` times what it is now.
+    pub fn tie(&mut self, a: u32, b: u32, low: f32, high: f32) {
+        let length = (self.at(a) - self.at(b)).length();
+        self.ties.push(Tie { a, b, low: mul(length, low), high: mul(length, high) });
+    }
+
+    /// One tick of 1/60 s.
+    pub fn step(&mut self, world: &World) {
+        if self.asleep {
+            return;
+        }
+        let fall = Vec3::new(0.0, sub(0.0, mul(9.81, 1.0 / 3600.0)), 0.0);
+        let mut fastest: f32 = 0.0;
+        for n in self.nodes.iter_mut() {
+            let v = (n.position - n.previous).scale(0.985);
+            fastest = fastest.max(v.length_squared());
+            n.previous = n.position;
+            n.position = n.position + v + fall;
+        }
+        for _ in 0..6u32 {
+            self.relax();
+        }
+        let mut near: Vec<u32> = Vec::new();
+        let ground = world.ground();
+        for n in self.nodes.iter_mut() {
+            let p = n.position;
+            world.query(sub(p.x(), n.radius), sub(p.z(), n.radius), add(p.x(), n.radius), add(p.z(), n.radius), &mut near);
+            let mut touched: Option<Vec3> = None;
+            for &index in near.as_slice() {
+                match world.get(index) {
+                    Some(shape) => match shape.sphere_overlap(n.position, n.radius) {
+                        Some((normal, depth)) => {
+                            n.position = n.position + normal.scale(depth);
+                            touched = Some(normal);
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            let floor = add(ground, n.radius);
+            if n.position.y() < floor {
+                n.position = Vec3::new(n.position.x(), floor, n.position.z());
+                touched = Some(Vec3::new(0.0, 1.0, 0.0));
+            }
+            match touched {
+                Some(normal) => {
+                    // Friction: most of the sliding speed goes, and all of the speed into the surface.
+                    let v = n.position - n.previous;
+                    let slide = v - normal.scale(v.dot(normal));
+                    n.previous = n.position - slide.scale(0.5);
+                }
+                None => {}
+            }
+        }
+        if fastest < mul(STILL, STILL) {
+            self.calm = self.calm.saturating_add(1);
+            self.asleep = self.calm >= STILL_STEPS;
+        } else {
+            self.calm = 0;
+        }
+    }
+
+    fn relax(&mut self) {
+        for tie in self.ties.iter() {
+            let (a, b) = (tie.a as usize, tie.b as usize);
+            let (one, two) = match (self.nodes.get(a), self.nodes.get(b)) {
+                (Some(one), Some(two)) => (one.position, two.position),
+                _ => continue,
+            };
+            let d = two - one;
+            let length = d.length();
+            if length < 1.0e-6 {
+                continue;
+            }
+            let wanted = length.max(tie.low).min(tie.high);
+            if wanted == length {
+                continue;
+            }
+            let fix = d.scale(div(mul(0.5, sub(length, wanted)), length));
+            match self.nodes.get_mut(a) {
+                Some(n) => n.position = n.position + fix,
+                None => {}
+            }
+            match self.nodes.get_mut(b) {
+                Some(n) => n.position = n.position - fix,
+                None => {}
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+//! The application: plugins, ordered schedules, time, timers, states and a deterministic main loop.
+//!
+//! One frame is: First, PreUpdate, state transitions, Fixed (zero or more times), Update, PostUpdate,
+//! Last, Render. Startup runs once, before the first frame. Commands are applied after every system.
+//! Nothing here reads a clock: the caller passes each frame's real duration, so a headless run with
+//! the same inputs gives the same state hash.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod app;
+pub mod diagnostics;
+pub mod state;
+pub mod time;
+pub mod timer;
+
+pub use app::{App, Diagnostics, Label, Plugin, SetConfig, Stage, SystemConfig, TimedWorld, system};
+pub use state::{Computed, State, StateValue, SubState, Transition};
+pub use time::Time;
+pub use timer::{Stopwatch, Timer};
+
+#[cfg(test)]
+mod tests;

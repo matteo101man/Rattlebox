@@ -1,0 +1,254 @@
+//! The end of a frame. The screen pass draws into a texture of ours; `end` reads it back without waiting
+//! and hands an earlier frame to `screen`.
+
+use crate::screen::{HEAD_BYTES, Screen};
+use rb_gl::{Context, Image, Log, Sampling};
+use std::time::{Duration, Instant};
+
+/// Readback buffers: the one being filled, the one being shown and one spare.
+const RING: usize = 3;
+
+/// What the command line chose.
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// Frames are shown at most this many microseconds apart from each other; 0 is no limit.
+    pub period_us: u64,
+    /// Show each frame at once, waiting for the GPU, instead of one frame later.
+    pub at_once: bool,
+    /// Draw the frame's number as bars at the top, middle and bottom.
+    pub counter: bool,
+    /// Print where the time went when the host ends.
+    pub stats: bool,
+}
+
+impl Options {
+    pub fn new() -> Options {
+        Options { period_us: 16_667, at_once: false, counter: false, stats: false }
+    }
+}
+
+/// Microseconds in each stage, over all frames.
+#[derive(Clone, Copy)]
+struct Spent {
+    read: u64,
+    fence: u64,
+    copy: u64,
+    put: u64,
+    server: u64,
+    pace: u64,
+    frame: u64,
+}
+
+#[partial]
+#[unconfined]
+fn since(from: Instant) -> u64 {
+    u64::from(from.elapsed().subsec_nanos()) / 1000
+}
+
+#[partial]
+fn texture_of(context: Context, width: u32, height: u32) -> (u32, u32) {
+    let image = Image { format: rb_gpu::consts::FORMAT_RGBA8, width, height, kind: 0, layers: 1, samples: 1 };
+    let how = Sampling { mips: false, clamp: true, nearest: true, aniso: false, compare: false };
+    let texture = context.texture(image, how);
+    (texture, context.framebuffer(texture, -1, 0, -1))
+}
+
+#[derive(Drop)]
+pub struct Presenter {
+    pub options: Options,
+    screen: Screen,
+    width: u32,
+    height: u32,
+    /// What the screen pass draws into.
+    pub target: u32,
+    texture: u32,
+    pack: u32,
+    middle: u32,
+    buffers: [u32; RING],
+    fences: [usize; RING],
+    frame: u64,
+    band: Vec<u8>,
+    shown_at: Instant,
+    last_end: Instant,
+    spent: Spent,
+}
+
+impl Presenter {
+    #[partial]
+    #[unconfined]
+    pub fn open(context: Context, window: u32, width: u32, height: u32, options: Options) -> Option<Presenter> {
+        let screen = match Screen::open(window, width, height) {
+            Some(screen) => screen,
+            None => return None,
+        };
+        let mut log = Log { text: [0; 2048], length: 0 };
+        let now = Instant::now();
+        let mut presenter = Presenter {
+            options,
+            screen,
+            width: 0,
+            height: 0,
+            target: 0,
+            texture: 0,
+            pack: context.pack_program(&mut log),
+            middle: 0,
+            buffers: [0; RING],
+            fences: [0; RING],
+            frame: 0,
+            band: Vec::new(),
+            shown_at: now,
+            last_end: now,
+            spent: Spent { read: 0, fence: 0, copy: 0, put: 0, server: 0, pace: 0, frame: 0 },
+        };
+        if presenter.pack == 0 {
+            eprintln!("rb_gpu_host: the readback shader did not compile");
+            return None;
+        }
+        presenter.make(context, width, height);
+        Some(presenter)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn make(&mut self, context: Context, width: u32, height: u32) {
+        let width = if width == 0 || width > 8192 { 8192 } else { width };
+        let height = if height == 0 || height > 8192 { 8192 } else { height };
+        self.width = width;
+        self.height = height;
+        let (texture, target) = texture_of(context, width, height);
+        self.texture = texture;
+        self.target = target;
+        let size = width.wrapping_mul(height).wrapping_mul(4);
+        self.middle = context.gpu_buffer(size);
+        for i in 0..RING {
+            self.buffers[i % RING] = context.readback_buffer(size);
+        }
+        let rows = self.screen.band_rows();
+        self.band = vec![0u8; HEAD_BYTES.saturating_add((rows as usize).saturating_mul(width as usize).saturating_mul(4))];
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn resize(&mut self, context: Context, width: u32, height: u32) {
+        context.delete_framebuffer(self.target);
+        context.delete_texture(self.texture);
+        context.delete_buffer(self.middle);
+        for i in 0..RING {
+            context.pass_fence(self.fences[i % RING]);
+            self.fences[i % RING] = 0;
+            context.delete_buffer(self.buffers[i % RING]);
+        }
+        self.screen.resize(width, height);
+        self.make(context, width, height);
+    }
+
+    /// Sixteen bits of the frame's number as blocks of 16 pixels, between a magenta and a green one.
+    #[partial]
+    fn number(&self, context: Context) {
+        let n = self.frame;
+        let tops = [0u32, self.height / 2, self.height.saturating_sub(16)];
+        for k in 0..3usize {
+            let y = self.height.saturating_sub(tops[k % 3]).saturating_sub(16);
+            context.fill(self.target, 0, y, 16, 16, [1.0, 0.0, 1.0, 1.0]);
+            for bit in 0..16u32 {
+                let on = (n >> (bit & 15)) & 1 != 0;
+                let v = if on { 1.0f32 } else { 0.0 };
+                context.fill(self.target, bit.wrapping_add(1).wrapping_mul(16), y, 16, 16, [v, v, v, 1.0]);
+            }
+            context.fill(self.target, 17 * 16, y, 16, 16, [0.0, 1.0, 0.0, 1.0]);
+        }
+    }
+
+    /// Starts reading this frame back. Cheap: the GPU does it in its own time.
+    #[partial]
+    #[unconfined]
+    pub fn read(&mut self, context: Context) {
+        let clock = Instant::now();
+        if self.options.counter {
+            self.number(context);
+        }
+        let slot = (self.frame % (RING as u64)) as usize % RING;
+        self.fences[slot] =
+            context.begin_readback(self.pack, self.texture, self.middle, self.buffers[slot], self.width, self.height);
+        self.spent.read = self.spent.read.saturating_add(since(clock));
+    }
+
+    /// Puts in the window the frame before the one just read, or that one itself with `at_once`. With
+    /// `pace`, not sooner than a period after the last.
+    #[partial]
+    #[unconfined]
+    pub fn show(&mut self, context: Context, pace: bool) {
+        let back: u64 = if self.options.at_once { 0 } else { 1 };
+        let frame = self.frame;
+        self.frame = self.frame.wrapping_add(1);
+        if frame < back {
+            return;
+        }
+        let slot = (frame.wrapping_sub(back) % (RING as u64)) as usize % RING;
+
+        let clock = Instant::now();
+        self.screen.settle();
+        self.spent.server = self.spent.server.saturating_add(since(clock));
+
+        let clock = Instant::now();
+        context.pass_fence(self.fences[slot]);
+        self.fences[slot] = 0;
+        self.spent.fence = self.spent.fence.saturating_add(since(clock));
+
+        let rows = self.screen.band_rows();
+        let row = (self.width as usize).saturating_mul(4);
+        let mut top: u32 = 0;
+        while top < self.height {
+            let here = if self.height - top < rows { self.height - top } else { rows };
+            let end = HEAD_BYTES.saturating_add((here as usize).saturating_mul(row));
+            let offset = top.wrapping_mul(self.width).wrapping_mul(4);
+            let clock = Instant::now();
+            if let Some(pixels) = self.band.as_mut_slice().get_mut(HEAD_BYTES..end) {
+                context.read_buffer(self.buffers[slot], offset, pixels);
+            }
+            self.spent.copy = self.spent.copy.saturating_add(since(clock));
+            let clock = Instant::now();
+            if let Some(band) = self.band.as_mut_slice().get_mut(..end) {
+                self.screen.put(band, top, here);
+            }
+            self.spent.put = self.spent.put.saturating_add(since(clock));
+            top = top.saturating_add(here);
+        }
+
+        // Even steps: sleep to just before the time, then watch the clock.
+        if pace && self.options.period_us > 0 {
+            let clock = Instant::now();
+            let period = self.options.period_us;
+            let gone = since(self.shown_at);
+            if gone < period {
+                let left = period - gone;
+                if left > 1500 {
+                    std::thread::sleep(Duration::from_micros(left - 1500));
+                }
+                let mut spins: u32 = 0;
+                while since(self.shown_at) < period && spins < 100_000_000 {
+                    spins = spins.saturating_add(1);
+                }
+            }
+            self.spent.pace = self.spent.pace.saturating_add(since(clock));
+        }
+        self.shown_at = Instant::now();
+        self.screen.show();
+        self.spent.frame = self.spent.frame.saturating_add(since(self.last_end));
+        self.last_end = Instant::now();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn report(&self) {
+        if !self.options.stats || self.frame < 2 {
+            return;
+        }
+        let n = self.frame;
+        let s = self.spent;
+        eprintln!(
+            "rb_gpu_host: {} frames; us a frame: whole {}, readback start {}, fence wait {}, copy from GPU {}, PutImage {}, server wait {}, pacing {}",
+            n, s.frame / n, s.read / n, s.fence / n, s.copy / n, s.put / n, s.server / n, s.pace / n
+        );
+    }
+}

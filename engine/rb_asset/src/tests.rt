@@ -1,0 +1,229 @@
+//! A small GLB made in the test, the JSON sidecars, the stores and mutated files.
+
+use std::vec::Vec;
+
+use rb_data::{Alpha, Channel, Model};
+
+use crate::server::{Assets, LoadState};
+use crate::{Error, characters, house, load_glb, spawn};
+
+/// Wraps a JSON text and a binary chunk as a GLB file.
+pub(crate) fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(json.as_bytes());
+    while text.len() % 4 != 0 {
+        text.push(b' ');
+    }
+    let total = 12usize.saturating_add(8).saturating_add(text.len()).saturating_add(8).saturating_add(bin.len());
+    let mut out: Vec<u8> = Vec::new();
+    for word in [0x4654_6c67u32, 2, (total & 0xffff_ffff) as u32, (text.len() & 0xffff_ffff) as u32, 0x4e4f_534a] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&text);
+    for word in [(bin.len() & 0xffff_ffff) as u32, 0x004e_4942] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(bin);
+    out
+}
+
+/// Three positions (0..36), UVs (36..60), indices (60..66, padded to 68), a 1x1 picture, two key times
+/// (at the picture's end) and two translations.
+fn scene_bin() -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f32, 1.0, 1.0, 1.0, 0.0, 0.0] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    for i in [0u16, 1, 2, 0] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    for v in [0.0f32, 1.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    match rb_codec::png::encode_rgba8(1, 1, &[10, 20, 30, 40], 6) {
+        Ok(png) => bin.extend_from_slice(&png),
+        Err(_) => {}
+    }
+    bin
+}
+
+fn scene() -> Vec<u8> {
+    let bin = scene_bin();
+    let picture = bin.len().saturating_sub(100);
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\"}},\
+        \"nodes\":[{{\"name\":\"child\",\"mesh\":0,\"translation\":[0,2,0]}},\
+                  {{\"name\":\"root\",\"children\":[0],\"translation\":[1,0,0]}}],\
+        \"meshes\":[{{\"name\":\"tri\",\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1}},\
+                  \"indices\":2,\"material\":0}}]}}],\
+        \"materials\":[{{\"name\":\"m\",\"alphaMode\":\"MASK\",\"doubleSided\":true,\
+                  \"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},\"metallicFactor\":0.25}}}}],\
+        \"textures\":[{{\"source\":0}}],\
+        \"images\":[{{\"bufferView\":5,\"mimeType\":\"image/png\"}}],\
+        \"animations\":[{{\"name\":\"go\",\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"translation\"}}}}],\
+                  \"samplers\":[{{\"input\":3,\"output\":4,\"interpolation\":\"STEP\"}}]}}],\
+        \"accessors\":[\
+          {{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},\
+          {{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}},\
+          {{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}},\
+          {{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},\
+          {{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}],\
+        \"bufferViews\":[\
+          {{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},\
+          {{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}},\
+          {{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6}},\
+          {{\"buffer\":0,\"byteOffset\":68,\"byteLength\":8}},\
+          {{\"buffer\":0,\"byteOffset\":76,\"byteLength\":24}},\
+          {{\"buffer\":0,\"byteOffset\":100,\"byteLength\":{}}}]}}",
+        picture
+    );
+    glb(&json, &bin)
+}
+
+fn loaded() -> Model
+    panics_only_if { ⊤ }
+{
+    match load_glb(&scene()) {
+        Ok(m) => m,
+        Err(e) => panic!("{:?}", e),
+    }
+}
+
+#[test]
+fn nodes_come_parents_first()
+    panics_only_if { ⊤ }
+{
+    let m = loaded();
+    assert!(spawn::find_node(&m, b"root") == Some(0));
+    assert!(spawn::find_node(&m, b"child") == Some(1));
+    let worlds = spawn::world_transforms(&m);
+    let Some(&child) = worlds.get(1) else { panic!("no child") };
+    assert!(child.translation.x() == 1.0 && child.translation.y() == 2.0);
+    let drawn = spawn::instances(&m);
+    assert!(drawn.len() == 1);
+    assert!(spawn::subtree(&m, 0).len() == 2 && spawn::subtree(&m, 1).len() == 1);
+}
+
+#[test]
+fn mesh_material_and_image()
+    panics_only_if { ⊤ }
+{
+    let m = loaded();
+    let Some(mesh) = m.meshes.get(0) else { panic!("mesh") };
+    assert!(mesh.indices.as_slice() == [0u32, 1, 2].as_slice());
+    assert!(mesh.vertices.len() == 3 && mesh.skin.len() == 0);
+    // Normals and tangents are made: the triangle faces +Z and U grows with X.
+    for v in mesh.vertices.as_slice() {
+        assert!(v.normal[0] == 0.0 && v.normal[1] == 0.0 && v.normal[2] == 1.0);
+        assert!(v.tangent[0] > 0.99 && v.tangent[3] == 1.0);
+    }
+    let Some(part) = mesh.parts.get(0) else { panic!("part") };
+    assert!(part.index_count == 3 && part.bounds.high[0] == 1.0 && part.bounds.low[1] == 0.0);
+    let Some(material) = m.materials.get(0) else { panic!("material") };
+    assert!(material.double_sided && material.metallic == 0.25 && material.roughness == 1.0);
+    assert!(material.base_color_image == Some(0) && matches!(material.alpha, Alpha::Mask(c) if c == 0.5));
+    let Some(image) = m.images.get(0) else { panic!("image") };
+    assert!(image.srgb && image.width == 1 && image.pixels.as_slice() == [10u8, 20, 30, 40].as_slice());
+}
+
+#[test]
+fn step_keys_become_linear()
+    panics_only_if { ⊤ }
+{
+    let m = loaded();
+    let Some(clip) = m.clips.get(0) else { panic!("clip") };
+    assert!(clip.duration == 1.0);
+    let Some(track) = clip.tracks.get(0) else { panic!("track") };
+    assert!(track.node == 1 && matches!(track.channel, Channel::Translation));
+    assert!(track.times.len() == 3 && track.values.len() == 9);
+    let (Some(&held), Some(&before), Some(&after)) = (track.times.get(1), track.values.get(3), track.values.get(8))
+    else {
+        panic!("keys")
+    };
+    assert!(held < 1.0 && held > 0.999 && before == 5.0 && after == 0.0);
+}
+
+#[test]
+fn an_index_past_the_vertices_is_refused()
+    panics_only_if { ⊤ }
+{
+    let mut file = scene();
+    // The second index, in the binary chunk after its 8-byte header.
+    let at = file.len().saturating_sub(scene_bin().len()).saturating_add(62);
+    if let Some(b) = file.get_mut(at) {
+        *b = 3;
+    }
+    assert!(matches!(load_glb(&file), Err(Error::Invalid(_))));
+    assert!(load_glb(b"glTF").is_err());
+}
+
+#[test]
+fn a_cycle_of_nodes_is_refused()
+    panics_only_if { ⊤ }
+{
+    let empty: [u8; 0] = [];
+    let cycle = glb("{\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}", &empty);
+    assert!(load_glb(&cycle).is_err());
+    let twice = glb("{\"nodes\":[{\"children\":[2]},{\"children\":[2]},{}]}", &empty);
+    assert!(load_glb(&twice).is_err());
+}
+
+#[test]
+fn mutated_files()
+    panics_only_if { ⊤ }
+{
+    let good = scene();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut accepted = 0u32;
+    for _ in 0..4000 {
+        let mut bad = good.clone();
+        for _ in 0..3 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let at = (state & 0xffff_ffff) as usize % bad.len().max(1);
+            let byte = ((state >> 32) & 0xff) as u8;
+            if let Some(b) = bad.get_mut(at) {
+                // Digits keep the JSON well formed and change indices, counts and offsets.
+                *b = if (state >> 40) & 1 == 0 && b.is_ascii_digit() { b'0' + byte % 10 } else { byte };
+            }
+        }
+        if load_glb(&bad).is_ok() {
+            accepted = accepted.wrapping_add(1);
+        }
+    }
+    assert!(accepted > 0);
+}
+
+#[test]
+fn sidecars()
+    panics_only_if { ⊤ }
+{
+    let text = b"{\"files\":{\"player\":\"p.glb\"},\"fps\":30,\"joints\":76,\
+        \"weapon_space\":{\"blade_base\":[0,1,0],\"blade_tip\":[0,2,0],\"left_grip\":[0,0,0]},\
+        \"attachments\":{\"drawn\":{\"model\":\"k.glb\",\"joint\":\"hand\"}},\
+        \"capsules\":[{\"bone\":\"head\",\"a\":[0,0,0],\"b\":[0,1,0],\"radius\":0.5}],\
+        \"clips\":{\"slash\":{\"duration\":1.5,\"frames\":45,\"loop\":false,\"hit_window\":[0.25,0.5],\
+        \"cancel\":null,\"next\":\"slash_2\",\"events\":{\"hit\":0.25}}},\
+        \"roles\":{\"hips\":\"main\"}}";
+    let Ok(c) = characters::parse(text) else { panic!("characters") };
+    assert!(c.joints == 76 && c.capsules.len() == 1 && c.attachments.len() == 1);
+    let Some(clip) = c.clip(b"slash") else { panic!("clip") };
+    assert!(clip.frames == 45 && clip.cancel.is_none() && clip.events.len() == 1);
+    assert!(matches!(clip.hit_window, Some(w) if w[0] == 0.25 && w[1] == 0.5));
+    assert!(clip.next.as_slice() == b"slash_2");
+    assert!(c.joint(b"hips") == b"main" && c.joint(b"head") == b"head");
+    assert!(house::parse(b"{}").is_err());
+    assert!(characters::parse(b"[").is_err());
+}
+
+#[test]
+fn stores() {
+    let mut store: Assets<Vec<u8>> = Assets::new();
+    let handle = store.add(Vec::new());
+    assert!(store.get(handle).is_some());
+    assert!(matches!(store.state(handle), LoadState::Loaded));
+}

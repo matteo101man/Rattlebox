@@ -1,0 +1,62 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_asset.crate.given use validate-below-given
+from Rattle.rb_asset.crate.given use validate-parts-given
+from Rattle.rb_asset.crate.given use validate-meshes-given
+from Rattle.rb_asset.crate.given use validate-nodes-given
+from Rattle.rb_asset.crate.given use validate-skins-given
+from Rattle.rb_asset.crate.given use validate-materials-given
+from Rattle.rb_asset.crate.given use validate-tracks-given
+from Rattle.rb_asset.crate.given use validate-clips-given
+from Rattle.rb_asset.crate.given use validate-images-given
+from RattleGenerated.Prelude use ◌+◌, ◌≡◌, ◌<◌, ℕ, length, ◌*◌
+from Rattle.rb_data.types use Part, Mesh, Node, Skin, Material, Track, Clip, Image
+from Rattle.rb_asset.specs use Below, Fits, MeshOk, MaterialOk, TracksOk
+from native.List use get_elem?
+from std.Option use some
+
+abbrev pub validate-below {𝓁} : validate-below-given {𝓁, _}
+validate-below = record {
+  loop-k = λ now. (j : ℕ) → (x : ℕ) → j < now.k → get_elem? now.items.now j ≡ some x → x < now.bound;
+}
+
+abbrev pub validate-parts {𝓁} : validate-parts-given {𝓁, _}
+validate-parts = record {
+  loop-k = λ now. (j : ℕ) → (p : Part) → j < now.k → get_elem? now.items.now j ≡ some p → p.material < now.materials;
+}
+
+abbrev pub validate-meshes {𝓁} : validate-meshes-given {𝓁, _}
+validate-meshes = record {
+  loop-k = λ now. (j : ℕ) → (m : Mesh) → j < now.k → get_elem? now.items.now j ≡ some m → MeshOk m now.materials;
+}
+
+abbrev pub validate-nodes {𝓁} : validate-nodes-given {𝓁, _}
+validate-nodes = record {
+  loop-k = λ now. (j : ℕ) → (n : Node) → j < now.k → get_elem? now.items.now j ≡ some n → Fits n.parent j × Fits n.mesh now.meshes × Fits n.skin now.skins;
+}
+
+abbrev pub validate-skins {𝓁} : validate-skins-given {𝓁, _}
+validate-skins = record {
+  loop-k = λ now. (j : ℕ) → (s : Skin) → j < now.k → get_elem? now.items.now j ≡ some s → Below s.joints now.nodes × (length s.inverse_bind ≡ length s.joints);
+}
+
+abbrev pub validate-materials {𝓁} : validate-materials-given {𝓁, _}
+validate-materials = record {
+  loop-k = λ now. (j : ℕ) → (m : Material) → j < now.k → get_elem? now.items.now j ≡ some m → MaterialOk m now.images;
+}
+
+abbrev pub validate-tracks {𝓁} : validate-tracks-given {𝓁, _}
+validate-tracks = record {
+  loop-k = λ now. (j : ℕ) → (t : Track) → j < now.k → get_elem? now.items.now j ≡ some t → t.node < now.nodes;
+}
+
+abbrev pub validate-clips {𝓁} : validate-clips-given {𝓁, _}
+validate-clips = record {
+  loop-k = λ now. (j : ℕ) → (c : Clip) → j < now.k → get_elem? now.items.now j ≡ some c → TracksOk c.tracks now.nodes;
+}
+
+abbrev pub validate-images {𝓁} : validate-images-given {𝓁, _}
+validate-images = record {
+  loop-k = λ now. (j : ℕ) → (i : Image) → j < now.k → get_elem? now.items.now j ≡ some i → length i.pixels ≡ i.width * i.height * 4;
+}

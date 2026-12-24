@@ -1,0 +1,215 @@
+use crate::layout::{Rect, clamp_into, share};
+use crate::style::{Align, Justify, Size, Style};
+use crate::{BarKind, Ui, UiEvent, soft};
+use rb_input::{Input, InputState};
+use rb_input::event;
+use rb_render::{UiList, UiQuad};
+use rb_text::Text;
+use std::vec::Vec;
+
+#[test]
+fn shares_and_clamps()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(share(100, 1, 4), 25);
+    assert_eq!(share(100, 9, 4), 100);
+    let r = clamp_into(Rect { x: 0, y: 90, w: 500, h: 500 }, Rect { x: 10, y: 10, w: 100, h: 100 });
+    assert!(r.x == 10 && r.y == 90 && r.w == 100 && r.h == 20);
+}
+
+#[test]
+fn a_column_is_centred_and_grows()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let col = ui.panel(0, Style::column().sized(Size::Percent(100), Size::Percent(100)).flow(Justify::Center, Align::Center, 10));
+    let a = ui.panel(col, Style::column().sized(Size::Px(100), Size::Px(40)));
+    let b = ui.panel(col, Style::column().sized(Size::Px(50), Size::Px(40)));
+    let mut text = Text::new(64, 64);
+    ui.layout(&mut text, 400, 300);
+    let ra = ui.rect(a);
+    let rb = ui.rect(b);
+    assert!(ra.x == 150 && ra.y == 105 && ra.w == 100 && ra.h == 40);
+    assert!(rb.x == 175 && rb.y == 155);
+    let row = ui.panel(0, Style::row().sized(Size::Px(300), Size::Px(20)));
+    let mut s = Style::column().sized(Size::Px(10), Size::Px(20));
+    s.grow = 1;
+    let c = ui.panel(row, s);
+    let d = ui.panel(row, s);
+    ui.layout(&mut text, 400, 400);
+    assert_eq!(ui.rect(c).w, 150);
+    assert_eq!(ui.rect(d).w, 150);
+}
+
+#[test]
+fn keys_and_mouse_drive_widgets()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let first = ui.button(0, Style::column().sized(Size::Px(200), Size::Px(40)), "A");
+    let volume = ui.slider(0, Style::column().sized(Size::Px(224), Size::Px(40)), "V", 500);
+    let mut text = Text::new(256, 256);
+    ui.layout(&mut text, 400, 300);
+    let mut input = InputState::new();
+    input.begin_frame();
+    input.feed(Input::Down(event::DOWN));
+    let _events = ui.update(&input, 16);
+    assert!(matches!(ui.focus, Some(f) if f == first));
+    input.begin_frame();
+    input.feed(Input::Down(event::ENTER));
+    let events = ui.update(&input, 16);
+    assert!(matches!(events.get(0), Some(&UiEvent::Clicked(id)) if id == first));
+    input.begin_frame();
+    input.feed(Input::Up(event::DOWN));
+    input.feed(Input::Down(event::DOWN));
+    let _events = ui.update(&input, 16);
+    input.begin_frame();
+    input.feed(Input::Down(event::RIGHT));
+    let _events = ui.update(&input, 16);
+    assert_eq!(ui.value(volume), 550);
+    // A click near the slider's left end.
+    let r = ui.rect(volume);
+    input.begin_frame();
+    input.feed(Input::Move((r.x & 0xffff) as i32 + 12, (r.y & 0xffff) as i32 + 20));
+    input.feed(Input::Down(event::MOUSE_LEFT));
+    let _events = ui.update(&input, 16);
+    assert_eq!(ui.value(volume), 0);
+}
+
+#[test]
+fn a_health_bar_trails_behind()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let hp = ui.bar(0, BarKind::Health, Style::column(), 1000);
+    ui.set_value(hp, 400);
+    ui.animate(100);
+    let held = match ui.nodes.get(hp as usize) {
+        Some(n) => n.trail,
+        None => 0,
+    };
+    assert_eq!(held, 1000);
+    ui.animate(1000);
+    ui.animate(1000);
+    let after = match ui.nodes.get(hp as usize) {
+        Some(n) => n.trail,
+        None => 0,
+    };
+    assert_eq!(after, 400);
+}
+
+#[test]
+fn soft_drawing_blends_and_clips()
+    panics_only_if { ⊤ }
+{
+    let mut list = UiList::new();
+    list.rect(0.0, 0.0, 4.0, 4.0, [255, 0, 0, 255]);
+    list.push_clip(0.0, 0.0, 2.0, 4.0);
+    list.push(UiQuad::new(0.0, 0.0, 4.0, 4.0, [0, 0, 255, 128]));
+    let mut frame = soft::Frame::new(4, 4);
+    let textures: Vec<soft::Texture> = Vec::new();
+    soft::draw(&mut frame, &list, textures.as_slice());
+    assert!(matches!(frame.pixels.get(3), Some(&0x00ff_0000)));
+    assert!(matches!(frame.pixels.get(0), Some(&0x007f_0080)));
+}
+
+#[test]
+fn a_toggle_flips_on_enter()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let t = ui.toggle(0, Style::column().sized(Size::Px(200), Size::Px(40)), "T", false);
+    let mut text = Text::new(128, 128);
+    ui.layout(&mut text, 400, 300);
+    let mut input = InputState::new();
+    input.begin_frame();
+    input.feed(Input::Down(event::DOWN));
+    input.feed(Input::Down(event::ENTER));
+    let events = ui.update(&input, 16);
+    assert_eq!(ui.value(t), 1000);
+    assert!(matches!(events.get(0), Some(&UiEvent::Changed(id, 1000)) if id == t));
+}
+
+#[test]
+fn a_full_atlas_leaves_no_stale_quads()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let mut s = Style::column();
+    s.size = 60;
+    let _a = ui.seal(0, s.sized(Size::Px(80), Size::Px(80)), "A");
+    let _b = ui.seal(0, s.sized(Size::Px(80), Size::Px(80)), "B");
+    // Room for the white block and one large letter, not for both and what was there before.
+    let mut text = Text::new(64, 64);
+    let _old = text.glyph(rb_text::Face::Brush, 0x58, 60.0);
+    let resets = text.atlas.resets;
+    ui.layout(&mut text, 200, 200);
+    let mut list = UiList::new();
+    ui.draw(&mut text, &mut list);
+    assert!(text.atlas.resets != resets);
+}
+
+#[test]
+fn grid_paragraph_scroll_field_and_tween()
+    panics_only_if { ⊤ }
+{
+    let mut ui = Ui::new();
+    let mut grid = Style::column().sized(Size::Px(200), Size::Px(100));
+    grid.columns = 2;
+    let g = ui.panel(0, grid);
+    let a = ui.panel(g, Style::column().sized(Size::Px(30), Size::Px(20)));
+    let _b = ui.panel(g, Style::column().sized(Size::Px(30), Size::Px(20)));
+    let c = ui.panel(g, Style::column().sized(Size::Px(30), Size::Px(20)));
+    let narrow = Style::column().sized(Size::Px(60), Size::Auto);
+    let p = ui.paragraph(0, narrow, "one [g]two[/] three four five");
+    let boxed = ui.scroll_box(0, Style::column().sized(Size::Px(200), Size::Px(50)));
+    let mut last = 0;
+    let mut i = 0;
+    while i < 5 {
+        last = ui.button(boxed, Style::column().sized(Size::Px(100), Size::Px(30)), "x");
+        i = i + 1;
+    }
+    let f = ui.field(0, Style::column().sized(Size::Px(200), Size::Px(40)), "ab");
+    let mut text = Text::new(512, 512);
+    ui.layout(&mut text, 400, 800);
+    assert_eq!(ui.rect(a).x, 0);
+    assert_eq!(ui.rect(c).x, 0);
+    assert_eq!(ui.rect(c).y, 20);
+    assert!(ui.rect(p).h >= 3 * 24);
+
+    // Focus the last button with the keyboard: the box scrolls to show it.
+    let mut input = InputState::new();
+    ui.focus = Some(last);
+    input.begin_frame();
+    input.feed(Input::Down(event::UP));
+    let _e = ui.update(&input, 16);
+    input.begin_frame();
+    input.feed(Input::Up(event::UP));
+    input.feed(Input::Down(event::DOWN));
+    let _e = ui.update(&input, 16);
+    ui.layout(&mut text, 400, 800);
+    let scrolled = match ui.nodes.get(boxed as usize) {
+        Some(n) => n.scroll,
+        None => 0,
+    };
+    assert_eq!(scrolled, 100);
+
+    // Type into the field.
+    ui.focus = Some(f);
+    input.begin_frame();
+    input.feed(Input::Down(event::BACKSPACE));
+    let _e = ui.update(&input, 16);
+    input.begin_frame();
+    input.feed(Input::Char(0x63));
+    let _e = ui.update(&input, 16);
+    let typed = match ui.nodes.get(f as usize) {
+        Some(n) => n.text.as_str() == "ac",
+        None => false,
+    };
+    assert!(typed);
+
+    let mut t = crate::Tween::new(100, 0, 200, crate::Ease::Linear);
+    t.advance(50);
+    assert_eq!(t.value(), 75);
+    assert_eq!(crate::ease(crate::Ease::Smooth, 500), 500);
+}

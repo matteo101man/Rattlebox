@@ -1,0 +1,163 @@
+//! Reading assets from disk, on the calling thread; saving screenshots; reading a long WAV file in pieces.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::vec::Vec;
+
+use rb_codec::{png, wav};
+
+use rb_data::{Image, Model, Sound};
+
+use crate::{Error, characters, house, model};
+
+#[unconfined]
+#[partial]
+pub fn read(path: &str) -> Result<Vec<u8>, Error> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(Error::Io),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn load_model(path: &str) -> Result<Model, Error> {
+    let bytes = read(path)?;
+    model::load_glb(&bytes)
+}
+
+/// A PNG or JPEG file as RGBA8. `srgb` says how the GPU should sample it (lightmaps are not sRGB).
+#[unconfined]
+#[partial]
+pub fn load_image(path: &str, srgb: bool) -> Result<Image, Error> {
+    let bytes = read(path)?;
+    let p = model::picture(&bytes)?;
+    Ok(Image { width: p.width, height: p.height, srgb, pixels: p.pixels })
+}
+
+/// A WAV or Ogg Vorbis file, told apart by their first bytes.
+#[unconfined]
+#[partial]
+pub fn load_sound(path: &str) -> Result<Sound, Error> {
+    let bytes = read(path)?;
+    sound(&bytes)
+}
+
+/// The bytes of a WAV or Ogg Vorbis file.
+pub fn sound(bytes: &[u8]) -> Result<Sound, Error> {
+    if bytes.starts_with(b"OggS") {
+        Ok(rb_codec::vorbis::decode(bytes)?)
+    } else {
+        Ok(rb_codec::wav::decode(bytes)?)
+    }
+}
+
+/// Writes `width` by `height` RGBA8 pixels, the top row first, as a PNG file.
+#[unconfined]
+#[partial]
+pub fn save_screenshot(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), Error> {
+    let bytes = png::encode_rgba8(width, height, rgba, 1)?;
+    match std::fs::write(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Io),
+    }
+}
+
+/// How much of a file may stand before its samples.
+const HEAD: usize = 1 << 16;
+
+/// A WAV file that is read piece by piece, for music that should not sit in memory.
+#[derive(Drop)]
+pub struct WavStream {
+    file: File,
+    layout: wav::Layout,
+    /// Bytes of samples not read yet.
+    left: usize,
+}
+
+/// Reads until `buffer` is full or the file ends; how much was read.
+#[unconfined]
+#[partial]
+fn fill(file: &mut File, buffer: &mut [u8]) -> Result<usize, Error> {
+    let mut done = 0usize;
+    while done < buffer.len() {
+        let Some(rest) = buffer.get_mut(done..) else { break };
+        match file.read(rest) {
+            Ok(0) => break,
+            Ok(n) => done = done.saturating_add(n),
+            Err(_) => return Err(Error::Io),
+        }
+    }
+    Ok(done)
+}
+
+#[unconfined]
+#[partial]
+pub fn open_wav(path: &str) -> Result<WavStream, Error> {
+    let Ok(mut file) = File::open(path) else { return Err(Error::Io) };
+    let mut head = Vec::zeroed(HEAD);
+    let n = fill(&mut file, head.as_mut_slice())?;
+    let Some(head) = head.as_slice().get(..n) else { return Err(Error::Io) };
+    let layout = wav::layout(head)?;
+    let mut stream = WavStream { file, layout, left: layout.len };
+    stream.rewind()?;
+    Ok(stream)
+}
+
+impl WavStream {
+    pub fn rate(&self) -> u32 {
+        self.layout.rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.layout.channels
+    }
+
+    /// Frames in the whole file, as its header says.
+    pub fn frames(&self) -> usize {
+        self.layout.len / (self.layout.frame.max(1) as usize)
+    }
+
+    /// Back to the first frame.
+    #[unconfined]
+    #[partial]
+    pub fn rewind(&mut self) -> Result<(), Error> {
+        if self.file.seek(SeekFrom::Start(self.layout.start as u64)).is_err() {
+            return Err(Error::Io);
+        }
+        self.left = self.layout.len;
+        Ok(())
+    }
+
+    /// Replaces `out` by up to `frames` more frames of interleaved samples (at most 65536 frames a call) and
+    /// gives how many; 0 at the end.
+    #[unconfined]
+    #[partial]
+    pub fn read(&mut self, frames: usize, out: &mut Vec<i16>) -> Result<usize, Error> {
+        out.clear();
+        let frame = self.layout.frame.max(1) as usize;
+        let want = frames.min(1 << 16).saturating_mul(frame).min(self.left / frame * frame);
+        let mut buffer = Vec::zeroed(want);
+        let n = fill(&mut self.file, buffer.as_mut_slice())?;
+        let whole = n / frame * frame;
+        let Some(body) = buffer.as_slice().get(..whole) else { return Err(Error::Io) };
+        wav::convert(body, &self.layout, out);
+        // A file shorter than its header says ends here.
+        self.left = if n < want { 0 } else { self.left.saturating_sub(n) };
+        Ok(whole / frame)
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn load_house(path: &str) -> Result<house::House, Error> {
+    let bytes = read(path)?;
+    house::parse(&bytes)
+}
+
+#[unconfined]
+#[partial]
+pub fn load_characters(path: &str) -> Result<characters::Characters, Error> {
+    let bytes = read(path)?;
+    characters::parse(&bytes)
+}

@@ -1,0 +1,107 @@
+//! Reading typed fields out of JSON objects. A missing or wrong field is an error, unless a default is given.
+
+use std::vec::Vec;
+
+use rb_codec::json::Value;
+
+use crate::Error;
+
+pub fn member<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Error> {
+    match v.get(key) {
+        Some(m) => Ok(m),
+        None => Err(Error::Invalid("a JSON member is missing")),
+    }
+}
+
+pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.get(key) {
+        Some(m) => m.items(),
+        None => &[],
+    }
+}
+
+pub fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// A string member; empty if it is absent.
+pub fn text(v: &Value, key: &str) -> Vec<u8> {
+    match v.get(key) {
+        Some(m) => match m.as_bytes() {
+            Some(s) => copy(s),
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// An array of strings; other items are skipped.
+pub fn texts(v: &Value, key: &str) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for item in list(v, key) {
+        if let Some(s) = item.as_bytes() {
+            out.push(copy(s));
+        }
+    }
+    out
+}
+
+pub fn float_of(v: &Value) -> Result<f32, Error> {
+    match v.as_f32() {
+        Some(f) => Ok(f),
+        None => Err(Error::Invalid("a number was expected")),
+    }
+}
+
+pub fn float(v: &Value, key: &str) -> Result<f32, Error> {
+    float_of(member(v, key)?)
+}
+
+/// A number member, or `default` when it is absent or `null`.
+pub fn float_or(v: &Value, key: &str, default: f32) -> f32 {
+    match v.get(key) {
+        Some(m) => match m.as_f32() {
+            Some(f) => f,
+            None => default,
+        },
+        None => default,
+    }
+}
+
+/// A number member that may be absent or `null`.
+pub fn maybe_float(v: &Value, key: &str) -> Option<f32> {
+    v.get(key)?.as_f32()
+}
+
+pub fn flag(v: &Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(m) => m.as_bool() == Some(true),
+        None => false,
+    }
+}
+
+pub fn array<const N: usize>(v: &Value) -> Result<[f32; N], Error> {
+    let items = v.items();
+    if items.len() != N {
+        return Err(Error::Invalid("an array of numbers of the wrong length"));
+    }
+    let mut out = [0.0f32; N];
+    for (o, item) in out.iter_mut().zip(items) {
+        *o = float_of(item)?;
+    }
+    Ok(out)
+}
+
+pub fn floats<const N: usize>(v: &Value, key: &str) -> Result<[f32; N], Error> {
+    array::<N>(member(v, key)?)
+}
+
+/// A pair `[from, to]` that may be absent or `null`.
+pub fn window(v: &Value, key: &str) -> Option<[f32; 2]> {
+    match array::<2>(v.get(key)?) {
+        Ok(w) => Some(w),
+        Err(_) => None,
+    }
+}

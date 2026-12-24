@@ -1,0 +1,184 @@
+use crate::actions::ActionMap;
+use crate::buffer::PressBuffer;
+use crate::event::{self, Input};
+use crate::record::{Recording, Replay};
+use crate::state::InputState;
+use crate::text::TextField;
+use std::vec::Vec;
+
+#[test]
+fn pressed_held_released()
+    panics_only_if { ⊤ }
+{
+    let mut s = InputState::new();
+    s.begin_frame();
+    s.feed(Input::Down(0x77));
+    s.feed(Input::Down(0x77));
+    assert!(s.pressed(0x77) && s.down(0x77) && !s.released(0x77));
+    s.begin_frame();
+    assert!(!s.pressed(0x77) && s.down(0x77));
+    s.feed(Input::Up(0x77));
+    assert!(s.released(0x77) && !s.down(0x77));
+    s.begin_frame();
+    s.feed(Input::Down(0x61));
+    s.feed(Input::Focus(false));
+    assert!(!s.down(0x61) && s.released(0x61));
+}
+
+#[test]
+fn rebinding_moves_a_code()
+    panics_only_if { ⊤ }
+{
+    let mut map = ActionMap::new();
+    map.bind(1, 0x61);
+    map.bind(1, 0x62);
+    map.bind(2, 0x63);
+    map.rebind(2, 0x61);
+    let mut s = InputState::new();
+    s.begin_frame();
+    s.feed(Input::Down(0x61));
+    assert!(map.pressed(&s, 2) && !map.pressed(&s, 1));
+    assert!(matches!(map.code_of(1), Some(0x62)));
+}
+
+#[test]
+fn buffered_press_is_taken_once_and_expires()
+    panics_only_if { ⊤ }
+{
+    let mut b = PressBuffer::new();
+    b.push(3, 100);
+    assert!(!b.take(4, 101, 10));
+    assert!(b.take(3, 108, 10));
+    assert!(!b.take(3, 108, 10));
+    b.push(3, 100);
+    assert!(!b.take(3, 111, 10));
+}
+
+#[test]
+fn text_field_edits()
+    panics_only_if { ⊤ }
+{
+    let mut t = TextField::new(4);
+    let mut s = InputState::new();
+    s.begin_frame();
+    s.feed(Input::Char(0x61));
+    s.feed(Input::Char(0x62));
+    s.feed(Input::Char(0x63));
+    let _enter = t.update(&s);
+    s.begin_frame();
+    s.feed(Input::Down(event::LEFT));
+    let _enter = t.update(&s);
+    s.begin_frame();
+    s.feed(Input::Down(event::BACKSPACE));
+    let _enter = t.update(&s);
+    assert_eq!(t.chars.len(), 2);
+    assert!(matches!(t.chars.get(1), Some(&0x63)));
+    assert_eq!(t.cursor, 1);
+}
+
+#[test]
+fn replay_equals_recording()
+    panics_only_if { ⊤ }
+{
+    let mut live = InputState::new();
+    let mut recording = Recording::new();
+    let mut hashes = Vec::new();
+    let mut frame: u32 = 0;
+    while frame < 60 {
+        live.begin_frame();
+        let inputs = [
+            Input::Down(0x61 + frame % 3),
+            Input::Look(-5, 3),
+            Input::Up(0x61 + (frame / 2) % 3),
+            Input::Move(frame as i32, -7),
+        ];
+        let mut i: usize = 0;
+        while i < 4 {
+            if (frame as usize + i) % 3 == 0 {
+                let input = inputs[i & 3];
+                recording.record(live.frame, input);
+                live.feed(input);
+            }
+            i = i + 1;
+        }
+        hashes.push(live.hash());
+        frame = frame + 1;
+    }
+    let bytes = recording.to_bytes();
+    let loaded = match Recording::from_bytes(bytes.as_slice()) {
+        Some(r) => r,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut again = InputState::new();
+    let mut replay = Replay::new();
+    let mut i: usize = 0;
+    while i < 60 {
+        again.begin_frame();
+        let _more = replay.feed(&loaded, &mut again);
+        assert!(match hashes.get(i) {
+            Some(&h) => h == again.hash(),
+            None => false,
+        });
+        i = i + 1;
+    }
+}
+
+#[test]
+fn bad_recordings_are_refused()
+    panics_only_if { ⊤ }
+{
+    let short = [1u8; 16];
+    assert!(Recording::from_bytes(short.as_slice()).is_none());
+    let unknown = [9u8; 17];
+    assert!(Recording::from_bytes(unknown.as_slice()).is_none());
+}
+
+#[test]
+fn a_recorded_pad_and_two_fingers()
+    panics_only_if { ⊤ }
+{
+    // South button down; left stick x full right; left stick y a little (inside the dead zone); right
+    // trigger half; then half a record.
+    let mut bytes = std::vec::Vec::new();
+    for (kind, code, value) in [(1u16, 0x130u16, 1u32), (3, 0, 32767), (3, 1, 2000), (3, 5, 512)] {
+        let mut i = 0;
+        while i < 16 {
+            bytes.push(0u8);
+            i = i + 1;
+        }
+        for b in kind.to_le_bytes() {
+            bytes.push(b);
+        }
+        for b in code.to_le_bytes() {
+            bytes.push(b);
+        }
+        for b in value.to_le_bytes() {
+            bytes.push(b);
+        }
+    }
+    let mut i = 0;
+    while i < 10 {
+        bytes.push(0u8);
+        i = i + 1;
+    }
+    let mut pad = crate::Gamepad::new();
+    assert_eq!(pad.read(bytes.as_slice()), 96);
+    assert!(pad.down(crate::gamepad::BUTTON_SOUTH));
+    assert!(!pad.down(crate::gamepad::BUTTON_EAST));
+    assert_eq!(pad.axes[0], 1000);
+    assert_eq!(pad.axes[1], 0);
+    assert_eq!(pad.axes[5], 500);
+    assert_eq!(crate::gamepad::stick(-32768, 100), -1000);
+
+    let mut touches = crate::Touches::new();
+    touches.feed(1, 5, 5, crate::TouchPhase::Began);
+    touches.feed(2, 9, 9, crate::TouchPhase::Began);
+    touches.feed(1, 6, 7, crate::TouchPhase::Moved);
+    touches.feed(2, 9, 9, crate::TouchPhase::Ended);
+    assert_eq!(touches.list.len(), 2);
+    touches.begin_frame();
+    assert_eq!(touches.list.len(), 1);
+}

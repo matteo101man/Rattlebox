@@ -1,0 +1,337 @@
+//! Known-answer tests of the loop, ordering, time, timers and states.
+
+use crate::{App, Label, Plugin, Stage, State, StateValue, Stopwatch, TimedWorld, Time, Timer, Transition, system, timed_world};
+use rb_ecs::{AppWorld, Hasher, StateHash, world};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Screen(pub u32);
+
+impl StateValue for Screen {
+    fn code(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Unit(pub u32);
+
+impl StateHash for Unit {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_u32(self.0);
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Trail(pub u64);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ping(pub u32);
+
+world! {
+    pub struct World {
+        components { unit: Unit, }
+        resources { time: Time, trail: Trail, screen: State<Screen>, }
+        messages { ping: Ping, }
+        events { }
+        hashed { unit, }
+    }
+}
+
+timed_world!(World, time);
+
+fn mark(world: &mut World, digit: u64) {
+    world.trail = Trail(world.trail.0.wrapping_mul(10).wrapping_add(digit));
+}
+
+fn one(world: &mut World) { mark(world, 1); }
+fn two(world: &mut World) { mark(world, 2); }
+fn three(world: &mut World) { mark(world, 3); }
+fn never(_world: &World) -> bool { false }
+
+const A: Label = Label(1);
+const B: Label = Label(2);
+
+#[derive(Clone, Copy, Drop)]
+struct Ordered;
+
+impl Plugin<World> for Ordered {
+    fn build(&self, app: &mut App<World>) {
+        app.add(Stage::Update, system(three).after(B));
+        app.add(Stage::Update, system(two).label(B).after(A));
+        app.add(Stage::Update, system(one).label(A));
+        app.add(Stage::Update, system(one).run_if(never));
+    }
+}
+
+fn app() -> App<World> {
+    App::new(World::new(Time::new(), Trail(0), State::new(Screen(0))))
+}
+
+fn keep_going(_world: &World) -> bool { false }
+
+#[test]
+fn before_and_after_order_systems() panics_only_if { ⊤ } {
+    let mut app = app();
+    app.add_plugin(Ordered);
+    app.update(0);
+    assert!(app.world.trail.0 == 123);
+    assert!(!app.ordering_cycle);
+    assert!(app.diagnostics.system_runs == 3);
+}
+
+#[test]
+fn a_cycle_is_reported_and_still_runs() panics_only_if { ⊤ } {
+    let mut app = app();
+    app.add(Stage::Update, system(one).label(A).after(B));
+    app.add(Stage::Update, system(two).label(B).after(A));
+    app.update(0);
+    assert!(app.ordering_cycle);
+    assert!(app.world.trail.0 == 12);
+}
+
+fn startup(world: &mut World) { mark(world, 1); }
+fn first(world: &mut World) { mark(world, 2); }
+fn pre(world: &mut World) { mark(world, 3); }
+fn fixed(world: &mut World) { mark(world, 4); }
+fn update(world: &mut World) { mark(world, 5); }
+fn post(world: &mut World) { mark(world, 6); }
+fn last(world: &mut World) { mark(world, 7); }
+fn render(world: &mut World) { mark(world, 8); }
+
+#[test]
+fn stages_run_in_order_and_startup_once() panics_only_if { ⊤ } {
+    let mut app = app();
+    app.add_system(Stage::Render, render);
+    app.add_system(Stage::Last, last);
+    app.add_system(Stage::PostUpdate, post);
+    app.add_system(Stage::Update, update);
+    app.add_system(Stage::Fixed, fixed);
+    app.add_system(Stage::PreUpdate, pre);
+    app.add_system(Stage::First, first);
+    app.add_system(Stage::Startup, startup);
+    app.update(20_000_000);
+    assert!(app.world.trail.0 == 12345678);
+    app.world.trail = Trail(0);
+    app.update(1_000_000);
+    assert!(app.world.trail.0 == 235678);
+}
+
+#[test]
+fn fixed_steps_use_an_accumulator_and_a_clamp() panics_only_if { ⊤ } {
+    let mut app = app();
+    app.add_system(Stage::Fixed, fixed);
+    app.update(16_666_667);
+    assert!(app.diagnostics.fixed_steps == 1);
+    app.update(10_000_000);
+    assert!(app.diagnostics.fixed_steps == 1);
+    app.update(10_000_000);
+    assert!(app.diagnostics.fixed_steps == 2);
+    // A two second stall counts as 250 ms: 3.33 ms left over plus 250 ms is 15 steps.
+    app.update(2_000_000_000);
+    assert!(app.diagnostics.fixed_steps == 17);
+    assert!(app.world.time.delta_ns == 250_000_000);
+}
+
+#[test]
+fn pause_and_speed_scale_virtual_time() panics_only_if { ⊤ } {
+    let mut time = Time::new();
+    time.pause();
+    time.advance(100);
+    assert!(time.delta_ns == 0);
+    assert!(time.real_elapsed_ns == 100);
+    time.unpause();
+    time.set_speed_permille(500);
+    time.advance(100);
+    assert!(time.delta_ns == 50);
+    assert!(time.elapsed_ns == 50);
+}
+
+#[test]
+fn timers_and_stopwatch() panics_only_if { ⊤ } {
+    let mut once = Timer::once(100);
+    once.tick(60);
+    assert!(!once.finished());
+    once.tick(60);
+    assert!(once.just_finished() && once.elapsed_ns == 100);
+    once.tick(60);
+    assert!(once.finished() && !once.just_finished());
+    let mut repeat = Timer::repeating(100);
+    repeat.tick(250);
+    assert!(repeat.finished_times == 2 && repeat.elapsed_ns == 50);
+    repeat.tick(10);
+    assert!(!repeat.finished());
+    let mut watch = Stopwatch::new();
+    watch.tick(5);
+    watch.paused = true;
+    watch.tick(5);
+    assert!(watch.elapsed_ns == 5);
+}
+
+fn drive(world: &mut World) -> Option<Transition> {
+    world.screen.apply()
+}
+
+fn enter_menu(world: &mut World) { mark(world, 1); }
+fn exit_menu(world: &mut World) { mark(world, 2); }
+fn enter_game(world: &mut World) { mark(world, 3); }
+fn between(world: &mut World) { mark(world, 4); }
+fn start_game(world: &mut World) { world.screen.set_if_neq(Screen(1)); }
+fn in_game(world: &World) -> bool { world.screen.is(Screen(1)) }
+
+#[test]
+fn states_enter_exit_and_transition() panics_only_if { ⊤ } {
+    let mut app = app();
+    let screen = app.add_state(drive);
+    app.add_system(Stage::OnEnter(screen, 0), enter_menu);
+    app.add_system(Stage::OnExit(screen, 0), exit_menu);
+    app.add_system(Stage::OnEnter(screen, 1), enter_game);
+    app.add_system(Stage::OnTransition(screen, 0, 1), between);
+    app.add(Stage::Update, system(start_game));
+    app.add(Stage::Update, system(three).run_if(in_game));
+    app.update(0);
+    assert!(app.world.trail.0 == 1);
+    app.update(0);
+    assert!(app.world.trail.0 == 12433);
+}
+
+fn send(world: &mut World) {
+    world.ping.send(Ping(1));
+}
+
+#[test]
+fn a_headless_run_repeats_exactly() panics_only_if { ⊤ } {
+    let mut one_app = app();
+    let mut two_app = app();
+    one_app.add_system(Stage::Fixed, send);
+    two_app.add_system(Stage::Fixed, send);
+    one_app.run(30, 16_666_667, keep_going);
+    two_app.run(30, 16_666_667, keep_going);
+    assert!(one_app.state_hash() == two_app.state_hash());
+    two_app.update(16_666_667);
+    assert!(one_app.state_hash() != two_app.state_hash());
+    assert!(one_app.world.ping.len() == 2);
+}
+
+use crate::{Computed, SubState};
+
+fn step_one(world: &mut World) {
+    world.trail = Trail(world.trail.0.wrapping_mul(10).wrapping_add(1));
+}
+
+fn step_two(world: &mut World) {
+    world.trail = Trail(world.trail.0.wrapping_mul(10).wrapping_add(2));
+}
+
+fn step_three(world: &mut World) {
+    world.trail = Trail(world.trail.0.wrapping_mul(10).wrapping_add(3));
+}
+
+fn blocked(_world: &World) -> bool {
+    false
+}
+
+#[test]
+fn chains_and_sets_order_systems() panics_only_if { ⊤ } {
+    let mut app = App::new(World::new(Time::new(), Trail(0), State::new(Screen(0))));
+    let early = Label(1);
+    let late = Label(2);
+    app.add(Stage::Update, system(step_three).label(late));
+    let mut list = Vec::new();
+    list.push(system(step_one).label(early));
+    list.push(system(step_two).label(early));
+    app.chain(Stage::Update, list);
+    app.set_before(Stage::Update, early, late);
+    app.update(0);
+    assert!(app.world.trail.0 == 123);
+    app.set_run_if(Stage::Update, early, blocked);
+    app.world.trail = Trail(0);
+    app.update(0);
+    assert!(app.world.trail.0 == 3);
+}
+
+#[test]
+fn ambiguities_are_the_unordered_conflicts() panics_only_if { ⊤ } {
+    let mut app = App::new(World::new(Time::new(), Trail(0), State::new(Screen(0))));
+    let first = Label(1);
+    app.add(Stage::Update, system(step_one).label(first).writes(7));
+    app.add(Stage::Update, system(step_two).after(first).reads(7));
+    app.add(Stage::Update, system(step_three).reads(7));
+    let found = app.ambiguities();
+    assert!(found.len() == 1);
+    if let Some(&(a, b)) = found.as_slice().first() {
+        assert!(a == 0 && b == 2);
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Phase(u32);
+
+impl StateValue for Phase {
+    fn code(self) -> u32 {
+        self.0
+    }
+}
+
+fn went(transition: Option<Transition>, from: u32, to: u32) -> bool {
+    match transition {
+        Some(t) => {
+            let a = match t.from {
+                Some(code) => code,
+                None => 99,
+            };
+            let b = match t.to {
+                Some(code) => code,
+                None => 99,
+            };
+            a == from && b == to
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn computed_and_sub_states_follow_their_source() panics_only_if { ⊤ } {
+    let mut computed: Computed<Phase> = Computed::new();
+    assert!(computed.apply(None).is_none());
+    assert!(went(computed.apply(Some(Phase(1))), 99, 1));
+    assert!(computed.apply(Some(Phase(1))).is_none());
+    assert!(went(computed.apply(Some(Phase(2))), 1, 2));
+    assert!(went(computed.apply(None), 2, 99));
+    let mut sub: SubState<Phase> = SubState::new();
+    sub.set(Phase(5));
+    assert!(sub.apply(false, Phase(0)).is_none());
+    assert!(went(sub.apply(true, Phase(0)), 99, 0));
+    assert!(sub.apply(true, Phase(0)).is_none());
+    sub.set(Phase(3));
+    assert!(went(sub.apply(true, Phase(0)), 0, 3));
+    assert!(went(sub.apply(false, Phase(0)), 3, 99));
+    assert!(sub.get().is_none());
+}
+
+use crate::diagnostics::{Level, Log, Store};
+
+#[test]
+fn the_log_and_the_store_keep_the_latest() panics_only_if { ⊤ } {
+    let mut log = Log::new(2);
+    log.write(Level::Info, 1, "a");
+    log.write(Level::Warn, 2, "b");
+    log.write(Level::Error, 3, "c");
+    assert!(log.len() == 2 && log.warnings == 1 && log.errors == 1);
+    match log.get(0) { Some(e) => assert!(e.frame == 2), None => assert!(false) }
+    match log.get(1) { Some(e) => assert!(e.frame == 3), None => assert!(false) }
+    assert!(log.get(2).is_none());
+    let mut store = Store::new(3);
+    let mut i: u64 = 1;
+    while i <= 5 {
+        store.record(9, i);
+        i = i.wrapping_add(1);
+    }
+    match store.get(9) {
+        Some(s) => {
+            assert!(s.len() == 3 && s.average() == 4 && s.max() == 5);
+            assert!(s.latest().unwrap_or(0) == 5);
+        }
+        None => assert!(false),
+    }
+    assert!(store.get(1).is_none());
+}

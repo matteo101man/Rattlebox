@@ -1,0 +1,494 @@
+//! Each screen as a widget tree, made from the `Model` alone. `Ids` says which node is which; a node a
+//! screen lacks is 0, the root, which takes no events.
+
+use crate::model::{ACTIONS, Callout, DIFFICULTIES, DRILLS, Model, QUALITIES, Screen, callout_alpha, hint_alpha};
+use rb_input::actions::code_name;
+use rb_text::Face;
+use rb_ui::style::{GOLD, PAPER, PAPER_DIM, VERMILION};
+use rb_ui::{Align, BarKind, Justify, Kind, Size, Style, Ui};
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Ids {
+    pub begin: u32,
+    pub settings: u32,
+    pub quit: u32,
+    pub back: u32,
+    pub resume: u32,
+    pub restart: u32,
+    pub to_title: u32,
+    pub master: u32,
+    pub music: u32,
+    pub effects: u32,
+    pub sensitivity: u32,
+    pub difficulty: u32,
+    pub blood: u32,
+    pub fullscreen: u32,
+    pub quality: u32,
+    pub train: u32,
+    pub moves: u32,
+    pub drill: u32,
+    pub restore: u32,
+    /// The key row of each action.
+    pub keys: Vec<u32>,
+    pub progress: u32,
+    pub health: u32,
+    pub rival_health: u32,
+    pub posture: u32,
+    pub rival_posture: u32,
+    pub pips: Vec<u32>,
+    pub call: u32,
+    pub call_text: u32,
+    pub lock: u32,
+    pub lock_bar: u32,
+    pub hints: u32,
+}
+
+impl Ids {
+    pub fn none() -> Ids {
+        Ids {
+            begin: 0,
+            settings: 0,
+            quit: 0,
+            back: 0,
+            resume: 0,
+            restart: 0,
+            to_title: 0,
+            master: 0,
+            music: 0,
+            effects: 0,
+            sensitivity: 0,
+            difficulty: 0,
+            blood: 0,
+            fullscreen: 0,
+            quality: 0,
+            train: 0,
+            moves: 0,
+            drill: 0,
+            restore: 0,
+            keys: Vec::new(),
+            progress: 0,
+            health: 0,
+            rival_health: 0,
+            posture: 0,
+            rival_posture: 0,
+            pips: Vec::new(),
+            call: 0,
+            call_text: 0,
+            lock: 0,
+            lock_bar: 0,
+            hints: 0,
+        }
+    }
+}
+
+fn full() -> Style {
+    Style::column().sized(Size::Percent(100), Size::Percent(100))
+}
+
+fn words(face: Face, size: u32, color: [u8; 4], spacing: u32) -> Style {
+    let mut s = Style::text(face, size, color);
+    s.spacing = spacing;
+    s.shadow = true;
+    s
+}
+
+fn label(ui: &mut Ui, parent: u32, face: Face, size: u32, color: [u8; 4], spacing: u32, text: &str) -> u32 {
+    ui.label(parent, words(face, size, color, spacing), text)
+}
+
+fn spacer(ui: &mut Ui, parent: u32, height: u32) {
+    let _id = ui.panel(parent, Style::column().sized(Size::Px(1), Size::Px(height)));
+}
+
+fn line(ui: &mut Ui, parent: u32, width: u32, height: u32, color: [u8; 4]) {
+    let mut s = Style::column().sized(Size::Px(width), Size::Px(height));
+    s.color = color;
+    let _id = ui.add(parent, Kind::Stroke, s, "");
+}
+
+/// A vermilion seal with one character.
+fn seal(ui: &mut Ui, parent: u32, size: u32, glyph: &str) -> u32 {
+    let mut s = Style::column()
+        .sized(Size::Px(size), Size::Px(size))
+        .fill([170, 40, 28, 255])
+        .framed(3, [214, 190, 150, 255], size / 9);
+    s.color = [244, 230, 204, 255];
+    s.size = size.saturating_mul(4) / 5;
+    ui.seal(parent, s, glyph)
+}
+
+/// The dim veil behind a card or a result.
+fn veil(ui: &mut Ui, alpha: u8) {
+    let _id = ui.panel(0, full().at(0, 0, 0, 0).fill([6, 5, 7, alpha]));
+}
+
+fn card(ui: &mut Ui, width: u32, height: u32) -> u32 {
+    let holder = ui.panel(0, full().at(0, 0, 0, 0).flow(Justify::Center, Align::Center, 0));
+    ui.panel(
+        holder,
+        Style::column()
+            .sized(Size::Px(width), Size::Px(height))
+            .gradient([28, 22, 19, 244], [13, 10, 10, 250])
+            .framed(2, [150, 124, 80, 255], 6)
+            .pad(50, 34)
+            .flow(Justify::Start, Align::Center, 10),
+    )
+}
+
+fn heading(ui: &mut Ui, parent: u32, text: &str) {
+    let _h = label(ui, parent, Face::Regular, 22, GOLD, 6, text);
+    let mut rule = Style::column().sized(Size::Percent(100), Size::Px(2));
+    rule.background = [132, 108, 70, 170];
+    rule.background_bottom = rule.background;
+    let _l = ui.panel(parent, rule);
+}
+
+fn button(ui: &mut Ui, parent: u32, width: u32, text: &str) -> u32 {
+    let mut s = Style::text(Face::Bold, 30, PAPER).sized(Size::Px(width), Size::Px(58));
+    s.shadow = true;
+    ui.button(parent, s, text)
+}
+
+fn title(ui: &mut Ui, ids: &mut Ids) {
+    // Ink from the left, so that the menu reads over any picture.
+    let mut shade = Style::column().at(0, 0, 0, 0).sized(Size::Px(1500), Size::Percent(100));
+    shade.background = [5, 4, 7, 238];
+    shade.background_bottom = [5, 4, 7, 0];
+    let _s = ui.add(0, Kind::Shade, shade, "");
+    let column = ui.panel(0, Style::column().at(0, 0, 128, 112));
+    let top = ui.panel(column, Style::row().flow(Justify::Start, Align::Center, 30));
+    let _seal = seal(ui, top, 92, "\u{4f8d}");
+    let _sub = label(ui, top, Face::Regular, 28, GOLD, 8, "A DUEL IN THE HOUSE OF STILL WATER");
+    spacer(ui, column, 6);
+    let _name = label(ui, column, Face::Brush, 176, [245, 236, 214, 255], 3, "RATTLEBOX");
+    line(ui, column, 820, 34, VERMILION);
+    spacer(ui, column, 40);
+    let menu = ui.panel(column, Style::column().flow(Justify::Start, Align::Start, 8));
+    let mut n: u32 = 0;
+    for name in ["Begin the duel", "Training", "Moves", "Settings", "Leave"] {
+        let mut s = Style::text(Face::Bold, 40, PAPER).sized(Size::Px(560), Size::Px(60));
+        s.shadow = true;
+        s.spacing = 1;
+        s.delay = 120u32.saturating_add(n.saturating_mul(90));
+        let id = ui.menu_item(menu, s, name);
+        if n == 0 {
+            ids.begin = id;
+        } else if n == 1 {
+            ids.train = id;
+        } else if n == 2 {
+            ids.moves = id;
+        } else if n == 3 {
+            ids.settings = id;
+        } else {
+            ids.quit = id;
+        }
+        n = n.saturating_add(1);
+    }
+    let foot = ui.panel(0, Style::row().flow(Justify::Start, Align::Center, 36).at(0, 2, 128, -52));
+    let _a = label(ui, foot, Face::Regular, 24, PAPER_DIM, 1, "Enter  choose");
+    let _b = label(ui, foot, Face::Regular, 24, PAPER_DIM, 1, "Arrows  move");
+}
+
+fn settings(ui: &mut Ui, ids: &mut Ids, model: &Model) {
+    let s = &model.settings;
+    veil(ui, 150);
+    let panel = card(ui, 1240, 940);
+    let _t = label(ui, panel, Face::Brush, 62, PAPER, 6, "SETTINGS");
+    line(ui, panel, 420, 14, VERMILION);
+    let body = ui.panel(panel, Style::row().flow(Justify::Start, Align::Start, 70));
+    let left = ui.panel(body, Style::column().sized(Size::Px(520), Size::Auto).flow(Justify::Start, Align::Start, 8));
+    let right = ui.panel(body, Style::column().sized(Size::Px(520), Size::Auto).flow(Justify::Start, Align::Start, 4));
+    let mut row = Style::text(Face::Regular, 26, PAPER).sized(Size::Px(520), Size::Px(60));
+    row.shadow = false;
+    let mut small = row;
+    small.height = Size::Px(46);
+    heading(ui, left, "SOUND");
+    ids.master = ui.slider(left, row, "Master", s.master);
+    ids.music = ui.slider(left, row, "Music", s.music);
+    ids.effects = ui.slider(left, row, "Effects", s.effects);
+    heading(ui, left, "THE DUEL");
+    let name = match DIFFICULTIES.get(s.difficulty as usize) {
+        Some(&n) => n,
+        None => "Adept",
+    };
+    ids.difficulty = ui.choice(left, small, "Rival", 3, s.difficulty, name);
+    ids.sensitivity = ui.slider(left, row, "Look speed", s.sensitivity);
+    ids.blood = ui.toggle(left, small, "Blood", s.blood);
+    heading(ui, left, "SCREEN");
+    ids.fullscreen = ui.toggle(left, small, "Fullscreen", s.fullscreen);
+    let quality = match QUALITIES.get(s.quality as usize) {
+        Some(&n) => n,
+        None => "Auto",
+    };
+    ids.quality = ui.choice(left, small, "Quality", 4, s.quality, quality);
+
+    heading(ui, right, "KEYS");
+    let mut key = Style::text(Face::Regular, 24, PAPER).sized(Size::Px(520), Size::Px(44));
+    key.shadow = false;
+    let mut action: u16 = 0;
+    for name in ACTIONS {
+        let bound = match s.keys.code_of(action) {
+            Some(c) => code_name(c),
+            None => "none",
+        };
+        let id = ui.key_row(right, key, name, bound);
+        ids.keys.push(id);
+        action = action.saturating_add(1);
+    }
+    spacer(ui, right, 6);
+    ids.restore = button(ui, right, 520, "Restore the keys");
+    ids.back = button(ui, panel, 440, "Done");
+}
+
+fn loading(ui: &mut Ui, ids: &mut Ids, model: &Model) {
+    let _black = ui.panel(0, full().at(0, 0, 0, 0).gradient([14, 11, 12, 255], [4, 3, 4, 255]));
+    let middle = ui.panel(0, full().at(0, 0, 0, 0).flow(Justify::Center, Align::Center, 26));
+    let mut ring = Style::column().sized(Size::Px(220), Size::Px(220));
+    ring.color = [190, 50, 36, 235];
+    let circle = ui.add(middle, Kind::Circle, ring, "");
+    let mut mon = Style::column().sized(Size::Percent(100), Size::Percent(100));
+    mon.color = PAPER;
+    mon.size = 118;
+    let _m = ui.seal(circle, mon, "\u{9053}");
+    let _t = label(ui, middle, Face::Brush, 54, PAPER, 4, "Entering the house");
+    ids.progress = ui.bar(middle, BarKind::Progress, Style::column().sized(Size::Px(620), Size::Px(14)), model.loading);
+    let _tip = label(ui, middle, Face::Regular, 26, PAPER_DIM, 1,
+        "A blow met early is turned aside. Press guard just as it falls.");
+}
+
+fn fighter(ui: &mut Ui, parent: u32, name: &str, glyph: &str, mirrored: bool) -> u32 {
+    let top = ui.panel(parent, Style::row().flow(Justify::Start, Align::Center, 14));
+    if mirrored {
+        let _n = label(ui, top, Face::Brush, 40, PAPER, 3, name);
+        let _s = seal(ui, top, 50, glyph);
+    } else {
+        let _s = seal(ui, top, 50, glyph);
+        let _n = label(ui, top, Face::Brush, 40, PAPER, 3, name);
+    }
+    let kind = if mirrored { BarKind::HealthRight } else { BarKind::Health };
+    ui.bar(parent, kind, Style::column().sized(Size::Px(560), Size::Px(22)), 1000)
+}
+
+/// A circle for each round a side needs, red when won: at `top` of the screen, or in the flow of `parent`.
+fn pips(ui: &mut Ui, ids: &mut Ids, parent: u32, model: &Model, top: Option<i32>) {
+    let h = model.hud;
+    let mut style = Style::row().flow(Justify::Center, Align::Center, 14);
+    if let Some(y) = top {
+        style = style.at(1, 0, 0, y);
+    }
+    let rounds = ui.panel(parent, style);
+    let each = h.rounds_to_win.min(5);
+    let mut k: u32 = 0;
+    while k < each.saturating_mul(2) {
+        let won = if k < each { k < h.wins } else { each.saturating_mul(2).saturating_sub(k) <= h.rival_wins };
+        let pip = Style::column()
+            .sized(Size::Px(22), Size::Px(22))
+            .fill(if won { VERMILION } else { [20, 16, 14, 190] })
+            .framed(2, GOLD, 11);
+        let id = ui.panel(rounds, pip);
+        ids.pips.push(id);
+        if k.saturating_add(1) == each {
+            let _gap = ui.panel(rounds, Style::column().sized(Size::Px(34), Size::Px(2)));
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+fn hud(ui: &mut Ui, ids: &mut Ids, model: &Model) {
+    let h = model.hud;
+    let mine = ui.panel(0, Style::column().flow(Justify::Start, Align::Start, 8).at(0, 2, 70, -62));
+    ids.health = fighter(ui, mine, model.player_name, "\u{4f8d}", false);
+    let theirs = ui.panel(0, Style::column().flow(Justify::Start, Align::End, 8).at(2, 0, -70, 52));
+    ids.rival_health = fighter(ui, theirs, model.rival_name, "\u{5200}", true);
+    ids.rival_posture = ui.bar(0, BarKind::Posture, Style::column().sized(Size::Px(620), Size::Px(16)).at(1, 0, 0, 148), 0);
+    ids.posture = ui.bar(0, BarKind::Posture, Style::column().sized(Size::Px(760), Size::Px(18)).at(1, 2, 0, -150), 0);
+    let mut name = words(Face::Regular, 20, PAPER_DIM, 8).at(1, 2, 0, -112);
+    name.text_align = 1;
+    let _p = ui.label(0, name, "POSTURE");
+    // Rounds: the player's wins to the left of the middle, the rival's to the right.
+    pips(ui, ids, 0, model, Some(52));
+    ids.call = ui.panel(0, Style::column().flow(Justify::Start, Align::Center, 2).at(1, 2, 0, -186));
+    let word = words(Face::Brush, 92, [248, 238, 214, 255], 8);
+    ids.call_text = ui.label(ids.call, word, call_word(h.callout, h.round));
+    line(ui, ids.call, 340, 18, VERMILION);
+    ids.lock = ui.panel(0, Style::column().flow(Justify::Start, Align::Center, 12).at(1, 0, 0, 196));
+    let _l = label(ui, ids.lock, Face::Brush, 58, PAPER, 5, "BLADES LOCKED");
+    ids.lock_bar = ui.bar(ids.lock, BarKind::Health, Style::column().sized(Size::Px(520), Size::Px(26)), h.lock_share);
+    let _p = label(ui, ids.lock, Face::Regular, 26, GOLD, 2, "Press cut, again and again");
+    let hints = ui.panel(
+        0,
+        Style::row().flow(Justify::Center, Align::Center, 26).at(2, 2, -70, -62).fill([10, 8, 8, 170])
+            .framed(1, [120, 100, 68, 200], 4).pad(22, 10),
+    );
+    ids.hints = hints;
+    for (action, what) in [(crate::model::CUT, "cut"), (crate::model::GUARD, "guard"), (crate::model::DODGE, "step")] {
+        let bound = match model.settings.keys.code_of(action) {
+            Some(c) => code_name(c),
+            None => "none",
+        };
+        let pair = ui.panel(hints, Style::row().flow(Justify::Start, Align::Center, 8));
+        let _k = label(ui, pair, Face::Bold, 22, GOLD, 1, bound);
+        let _w = label(ui, pair, Face::Regular, 22, PAPER_DIM, 1, what);
+    }
+}
+
+pub fn call_word(callout: Callout, round: u32) -> &'static str {
+    match callout {
+        Callout::Nothing => "",
+        Callout::Round => {
+            if round <= 1 {
+                "ROUND ONE"
+            } else if round == 2 {
+                "ROUND TWO"
+            } else if round == 3 {
+                "ROUND THREE"
+            } else {
+                "LAST ROUND"
+            }
+        }
+        Callout::Fight => "FIGHT",
+        Callout::Parry => "PARRY",
+        Callout::GuardBroken => "GUARD BROKEN",
+        Callout::Cut => "A CLEAN CUT",
+        Callout::FinalBlow => "THE LAST BLOW",
+    }
+}
+
+fn moves(ui: &mut Ui, ids: &mut Ids, model: &Model) {
+    veil(ui, 170);
+    let panel = card(ui, 1100, 920);
+    let _t = label(ui, panel, Face::Brush, 62, PAPER, 6, "MOVES");
+    line(ui, panel, 420, 14, VERMILION);
+    spacer(ui, panel, 6);
+    let keys = &model.settings.keys;
+    let bound = |action: u16| match keys.code_of(action) {
+        Some(c) => code_name(c),
+        None => "none",
+    };
+    for (action, what) in [
+        (crate::model::CUT, "Cut. Press again in time for a second and a third."),
+        (crate::model::HEAVY, "Heavy cut (or hold the cut). Slow, breaks a guard and a door."),
+        (crate::model::THRUST, "Thrust. Long and straight."),
+        (crate::model::KICK, "Kick. Opens a guard; throws them through paper."),
+        (crate::model::GUARD, "Guard. Press just as a blow falls to parry it."),
+        (crate::model::DODGE, "Step away, with a direction or back."),
+        (crate::model::DRAW, "Draw or sheathe."),
+        (crate::model::RUN, "Run. Into a paper door, and it gives way."),
+    ] {
+        let row = ui.panel(panel, Style::row().flow(Justify::Start, Align::Center, 30).sized(Size::Px(980), Size::Px(52)));
+        let cell = ui.panel(row, Style::row().flow(Justify::End, Align::Center, 0).sized(Size::Px(240), Size::Px(52)));
+        let _k = label(ui, cell, Face::Bold, 28, GOLD, 1, bound(action));
+        let _w = label(ui, row, Face::Regular, 26, PAPER, 1, what);
+    }
+    spacer(ui, panel, 6);
+    let _a = label(ui, panel, Face::Regular, 26, PAPER_DIM, 1, "Tab locks on the rival. Esc pauses. When blades lock, press cut again and again.");
+    spacer(ui, panel, 10);
+    ids.back = button(ui, panel, 440, "Done");
+}
+
+fn pause(ui: &mut Ui, ids: &mut Ids, model: &Model) {
+    veil(ui, 150);
+    let panel = card(ui, 620, if model.training { 820 } else { 720 });
+    let mut ring = Style::column().sized(Size::Px(140), Size::Px(140));
+    ring.color = [190, 50, 36, 235];
+    let circle = ui.add(panel, Kind::Circle, ring, "");
+    let mut mon = Style::column().sized(Size::Percent(100), Size::Percent(100));
+    mon.color = PAPER;
+    mon.size = 72;
+    let _m = ui.seal(circle, mon, "\u{6b66}");
+    let _p = label(ui, panel, Face::Brush, 72, PAPER, 6, "PAUSED");
+    spacer(ui, panel, 8);
+    ids.resume = button(ui, panel, 440, "Return to the duel");
+    ids.restart = button(ui, panel, 440, "Begin again");
+    if model.training {
+        let mut row = Style::text(Face::Regular, 26, PAPER).sized(Size::Px(440), Size::Px(52));
+        row.shadow = false;
+        let name = match DRILLS.get(model.drill as usize) {
+            Some(&n) => n,
+            None => "Stands",
+        };
+        ids.drill = ui.choice(panel, row, "Rival", 3, model.drill, name);
+    }
+    ids.moves = button(ui, panel, 440, "Moves");
+    ids.settings = button(ui, panel, 440, "Settings");
+    ids.to_title = button(ui, panel, 440, "Leave the house");
+}
+
+fn result(ui: &mut Ui, ids: &mut Ids, model: &Model, won: bool) {
+    veil(ui, if won { 120 } else { 185 });
+    let middle = ui.panel(0, full().at(0, 0, 0, 0).flow(Justify::Center, Align::Center, 16));
+    let _seal = seal(ui, middle, 170, if won { "\u{6b66}" } else { "\u{6708}" });
+    let mut big = words(Face::Brush, 190, if won { [248, 236, 204, 255] } else { [178, 168, 164, 255] }, 12);
+    big.delay = 100;
+    let _w = ui.label(middle, big, if won { "VICTORY" } else { "DEFEAT" });
+    line(ui, middle, 760, 30, if won { VERMILION } else { [96, 84, 84, 255] });
+    let score = if won {
+        "The house is still again."
+    } else {
+        "The blade was quicker. Rise, and try once more."
+    };
+    let _s = label(ui, middle, Face::Regular, 34, PAPER_DIM, 2, score);
+    pips(ui, ids, middle, model, None);
+    let _count = label(ui, middle, Face::Bold, 30, GOLD, 4, rounds_line(model.hud.wins, model.hud.rival_wins));
+    spacer(ui, middle, 20);
+    let buttons = ui.panel(middle, Style::row().flow(Justify::Center, Align::Center, 30));
+    ids.restart = button(ui, buttons, 360, "Fight again");
+    ids.to_title = button(ui, buttons, 360, "To the title");
+}
+
+fn rounds_line(wins: u32, rival: u32) -> &'static str {
+    if wins == 2 && rival == 0 {
+        "Rounds  2 : 0"
+    } else if wins == 2 && rival == 1 {
+        "Rounds  2 : 1"
+    } else if wins == 0 && rival == 2 {
+        "Rounds  0 : 2"
+    } else if wins == 1 && rival == 2 {
+        "Rounds  1 : 2"
+    } else {
+        ""
+    }
+}
+
+/// The tree of the model's screen.
+pub fn build(model: &Model) -> (Ui, Ids) {
+    let mut ui = Ui::new();
+    let mut ids = Ids::none();
+    match model.screen {
+        Screen::Title => title(&mut ui, &mut ids),
+        Screen::Settings => settings(&mut ui, &mut ids, model),
+        Screen::Loading => loading(&mut ui, &mut ids, model),
+        Screen::Duel => hud(&mut ui, &mut ids, model),
+        Screen::Paused => pause(&mut ui, &mut ids, model),
+        Screen::Moves => moves(&mut ui, &mut ids, model),
+        Screen::Victory => result(&mut ui, &mut ids, model, true),
+        Screen::Defeat => result(&mut ui, &mut ids, model, false),
+    }
+    refresh(&mut ui, &ids, model);
+    (ui, ids)
+}
+
+/// Writes the model's changing values into the tree.
+pub fn refresh(ui: &mut Ui, ids: &Ids, model: &Model) {
+    match model.screen {
+        Screen::Loading => ui.set_value(ids.progress, model.loading),
+        Screen::Duel => {
+            let h = model.hud;
+            ui.set_value(ids.health, h.health.min(100).saturating_mul(10));
+            ui.set_value(ids.rival_health, h.rival_health.min(100).saturating_mul(10));
+            ui.set_value(ids.posture, h.posture.min(100).saturating_mul(10));
+            ui.set_value(ids.rival_posture, h.rival_posture.min(100).saturating_mul(10));
+            let alpha = if h.callout == Callout::Nothing { 0 } else { callout_alpha(h.callout_age) };
+            ui.set_text(ids.call_text, call_word(h.callout, h.round));
+            ui.set_visible(ids.call, alpha > 0);
+            ui.set_opacity(ids.call, alpha);
+            ui.set_visible(ids.lock, h.locked);
+            ui.set_value(ids.lock_bar, h.lock_share);
+            let hints = hint_alpha(h.age);
+            ui.set_visible(ids.hints, hints > 0);
+            ui.set_opacity(ids.hints, hints);
+        }
+        Screen::Title | Screen::Settings | Screen::Paused | Screen::Victory | Screen::Defeat | Screen::Moves => {}
+    }
+}

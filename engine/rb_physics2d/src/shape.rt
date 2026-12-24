@@ -1,0 +1,99 @@
+use rb_math::scalar::{add, div, mul, neg, sub};
+
+/// x and y.
+pub type Vector = [f32; 2];
+
+#[derive(Clone, Copy)]
+pub struct Circle {
+    pub center: Vector,
+    pub radius: f32,
+}
+
+/// An axis-aligned box, by its middle and half its width and height.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub center: Vector,
+    pub half: Vector,
+}
+
+/// Two shapes that overlap: moving the first by `depth` along `normal` separates them.
+#[derive(Clone, Copy)]
+pub struct Contact {
+    pub normal: Vector,
+    pub depth: f32,
+}
+
+pub(crate) fn dot(a: Vector, b: Vector) -> f32 {
+    add(mul(a[0], b[0]), mul(a[1], b[1]))
+}
+
+pub(crate) fn minus(a: Vector, b: Vector) -> Vector {
+    [sub(a[0], b[0]), sub(a[1], b[1])]
+}
+
+/// The unit vector and the length; the zero vector gives (0, 1) and 0.
+pub(crate) fn unit(v: Vector) -> (Vector, f32) {
+    let squared = dot(v, v);
+    if squared > 0.0 {
+        let length = squared.sqrt();
+        ([div(v[0], length), div(v[1], length)], length)
+    } else {
+        ([0.0, 1.0], 0.0)
+    }
+}
+
+/// `v` mirrored in a surface with the unit normal `n`. A vector that already leaves it is unchanged.
+pub fn reflect(v: Vector, n: Vector) -> Vector {
+    let along = dot(v, n);
+    if along < 0.0 {
+        let twice = mul(2.0, along);
+        [sub(v[0], mul(twice, n[0])), sub(v[1], mul(twice, n[1]))]
+    } else {
+        v
+    }
+}
+
+pub fn circle_circle(a: Circle, b: Circle) -> Option<Contact> {
+    let (normal, distance) = unit(minus(a.center, b.center));
+    let depth = sub(add(a.radius, b.radius), distance);
+    if depth > 0.0 { Some(Contact { normal, depth }) } else { None }
+}
+
+pub fn rect_rect(a: Rect, b: Rect) -> Option<Contact> {
+    let d = minus(a.center, b.center);
+    let x = sub(add(a.half[0], b.half[0]), d[0].abs());
+    let y = sub(add(a.half[1], b.half[1]), d[1].abs());
+    if !(x > 0.0 && y > 0.0) {
+        return None;
+    }
+    // The shorter way out.
+    if x < y {
+        Some(Contact { normal: [if d[0] < 0.0 { -1.0 } else { 1.0 }, 0.0], depth: x })
+    } else {
+        Some(Contact { normal: [0.0, if d[1] < 0.0 { -1.0 } else { 1.0 }], depth: y })
+    }
+}
+
+/// The contact of a circle with a box, the normal pointing out of the box.
+pub fn circle_rect(c: Circle, r: Rect) -> Option<Contact> {
+    let d = minus(c.center, r.center);
+    let inside_x = d[0].abs() <= r.half[0];
+    let inside_y = d[1].abs() <= r.half[1];
+    if inside_x && inside_y {
+        // The centre is in the box: out through the nearest side.
+        let x = sub(r.half[0], d[0].abs());
+        let y = sub(r.half[1], d[1].abs());
+        return if x < y {
+            Some(Contact { normal: [if d[0] < 0.0 { neg(1.0) } else { 1.0 }, 0.0], depth: add(x, c.radius) })
+        } else {
+            Some(Contact { normal: [0.0, if d[1] < 0.0 { neg(1.0) } else { 1.0 }], depth: add(y, c.radius) })
+        };
+    }
+    let nearest = [
+        rb_math::scalar::clamp(d[0], neg(r.half[0]), r.half[0]),
+        rb_math::scalar::clamp(d[1], neg(r.half[1]), r.half[1]),
+    ];
+    let (normal, distance) = unit(minus(d, nearest));
+    let depth = sub(c.radius, distance);
+    if depth > 0.0 { Some(Contact { normal, depth }) } else { None }
+}

@@ -1,0 +1,17 @@
+//! An X11 window with its input, a PulseAudio client with its thread, and a monotonic clock.
+//! Pure Rattle over unix sockets.
+
+#![targets("x86_64-linux")]
+
+pub mod audio;
+mod clock;
+pub mod pulse;
+pub mod pulse_wire;
+pub mod wire;
+mod x11;
+
+pub use clock::Clock;
+pub use x11::{Event, KEY_ESCAPE, Window};
+
+#[cfg(test)]
+mod tests;

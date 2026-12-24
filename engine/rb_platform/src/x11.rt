@@ -1,0 +1,762 @@
+//! The client. The socket blocks, except while `poll` reads what has come.
+
+use crate::wire;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::vec::Vec;
+
+pub const KEY_ESCAPE: u32 = 0xff1b;
+
+/// KeyPress, KeyRelease, ButtonPress, ButtonRelease, PointerMotion, StructureNotify, FocusChange.
+const EVENT_MASK: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x2_0000 | 0x20_0000;
+const CARDINAL: u32 = 6;
+
+const ATOM: u32 = 4;
+const STRING: u32 = 31;
+const WM_NAME: u32 = 39;
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// The keysym without shift.
+    KeyDown(u32),
+    KeyUp(u32),
+    /// The button, x and y.
+    ButtonDown(u8, i32, i32),
+    ButtonUp(u8, i32, i32),
+    Motion(i32, i32),
+    Resize(u16, u16),
+    /// The window manager asks to close the window, or the server has gone.
+    Close,
+    /// An error's code, and the opcode of its request.
+    Error(u8, u8),
+    /// A typed character, as a Unicode code point. Key repeat gives more of these, but no more `KeyDown`.
+    Text(u32),
+    /// Wheel steps: right and up are positive.
+    Wheel(i32, i32),
+    /// Pointer movement while the pointer is captured, in pixels.
+    MouseDelta(i32, i32),
+    Focus(bool),
+}
+
+#[derive(Drop)]
+pub struct Window {
+    stream: UnixStream,
+    inbox: Vec<u8>,
+    at: usize,
+    events: Vec<Event>,
+    staging: Vec<u8>,
+    keymap: Vec<u8>,
+    keysyms_per_code: u8,
+    min_keycode: u8,
+    id: u32,
+    gc: u32,
+    depth: u8,
+    width: u16,
+    height: u16,
+    max_words: u32,
+    protocols: u32,
+    delete_window: u32,
+    root: u32,
+    net_wm_state: u32,
+    net_wm_fullscreen: u32,
+    net_wm_icon: u32,
+    hidden_cursor: u32,
+    /// CLIPBOARD, UTF8_STRING, TARGETS and the property that pastes arrive in.
+    clipboard: [u32; 4],
+    /// What this window offers to others, and whether it still owns the clipboard.
+    offered: Vec<u8>,
+    owns: bool,
+    /// Requests to send at the next poll: answers to those who paste from this window.
+    outbox: Vec<u8>,
+    /// A paste has arrived in the property; then what was in it.
+    arrived: bool,
+    pasted: Option<Vec<u8>>,
+    /// Cursor shapes made so far, by glyph.
+    shapes: [u32; 4],
+    /// A release that may be the first half of a key repeat: keycode and time.
+    held_back: Option<(u8, u32)>,
+    captured: bool,
+    warp_pending: bool,
+    last_x: i32,
+    last_y: i32,
+}
+
+fn byte(bytes: &[u8], at: usize) -> u8 {
+    match bytes.get(at) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+fn half(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([byte(bytes, at), byte(bytes, at.saturating_add(1))])
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([
+        byte(bytes, at),
+        byte(bytes, at.saturating_add(1)),
+        byte(bytes, at.saturating_add(2)),
+        byte(bytes, at.saturating_add(3)),
+    ])
+}
+
+/// A signed 16-bit coordinate.
+fn coordinate(bytes: &[u8], at: usize) -> i32 {
+    let v = half(bytes, at) as u32;
+    let wide = if v >= 0x8000 { v.wrapping_sub(0x1_0000) } else { v };
+    i32::from_le_bytes(wide.to_le_bytes())
+}
+
+fn failure() -> io::Error {
+    io::Error::from(ErrorKind::InvalidData)
+}
+
+/// Displays 0 to 9 of this machine.
+#[partial]
+#[unconfined]
+fn socket_path() -> &'static str {
+    let display = match std::env::var_bytes(b"DISPLAY") {
+        Some(value) => byte(value, 1),
+        None => b'0',
+    };
+    match display {
+        b'1' => "/tmp/.X11-unix/X1",
+        b'2' => "/tmp/.X11-unix/X2",
+        b'3' => "/tmp/.X11-unix/X3",
+        _ => "/tmp/.X11-unix/X0",
+    }
+}
+
+impl Window {
+    /// Opens and maps a window. The server has done so when this returns.
+    #[partial]
+    #[unconfined]
+    pub fn open(width: u16, height: u16, title: &[u8]) -> io::Result<Window> {
+        let mut stream = UnixStream::connect(socket_path())?;
+        let mut out = Vec::new();
+        wire::setup(&mut out);
+        stream.write_all(out.as_slice())?;
+
+        let mut head = [0u8; 8];
+        stream.read_exact(&mut head)?;
+        let size = (half(head.as_slice(), 6) as usize).saturating_mul(4);
+        let mut body = vec![0u8; size];
+        stream.read_exact(body.as_mut_slice())?;
+        if byte(head.as_slice(), 0) != 1 {
+            return Err(failure());
+        }
+        let b = body.as_slice();
+        let base = word(b, 4);
+        let vendor = half(b, 16) as usize;
+        let formats = byte(b, 21) as usize;
+        let min_keycode = byte(b, 26);
+        let max_keycode = byte(b, 27);
+        let screen = 32usize
+            .saturating_add(vendor.saturating_add(3) / 4 * 4)
+            .saturating_add(formats.saturating_mul(8));
+        let root = word(b, screen);
+        let visual = word(b, screen.saturating_add(32));
+        let depth = byte(b, screen.saturating_add(38));
+        if depth != 24 {
+            return Err(failure());
+        }
+
+        let mut window = Window {
+            stream,
+            inbox: Vec::new(),
+            at: 0,
+            events: Vec::new(),
+            staging: Vec::new(),
+            keymap: Vec::new(),
+            keysyms_per_code: 0,
+            min_keycode,
+            id: base | 1,
+            gc: base | 2,
+            depth,
+            width,
+            height,
+            max_words: 0,
+            protocols: 0,
+            delete_window: 0,
+            root,
+            net_wm_state: 0,
+            net_wm_fullscreen: 0,
+            net_wm_icon: 0,
+            clipboard: [0; 4],
+            offered: Vec::new(),
+            owns: false,
+            outbox: Vec::new(),
+            arrived: false,
+            pasted: None,
+            shapes: [0; 4],
+            hidden_cursor: 0,
+            held_back: None,
+            captured: false,
+            warp_pending: false,
+            last_x: 0,
+            last_y: 0,
+        };
+
+        window.protocols = window.intern(b"WM_PROTOCOLS")?;
+        window.delete_window = window.intern(b"WM_DELETE_WINDOW")?;
+        window.net_wm_state = window.intern(b"_NET_WM_STATE")?;
+        window.net_wm_fullscreen = window.intern(b"_NET_WM_STATE_FULLSCREEN")?;
+        window.net_wm_icon = window.intern(b"_NET_WM_ICON")?;
+        window.clipboard = [
+            window.intern(b"CLIPBOARD")?,
+            window.intern(b"UTF8_STRING")?,
+            window.intern(b"TARGETS")?,
+            window.intern(b"RATTLEBOX_PASTE")?,
+        ];
+
+        let mut out = Vec::new();
+        wire::named(&mut out, 98, b"BIG-REQUESTS");
+        let reply = window.ask(out.as_slice())?;
+        if byte(reply.as_slice(), 8) == 0 {
+            return Err(failure());
+        }
+        let mut out = Vec::new();
+        wire::enable_big_requests(&mut out, byte(reply.as_slice(), 9));
+        let reply = window.ask(out.as_slice())?;
+        window.max_words = word(reply.as_slice(), 8);
+
+        let mut out = Vec::new();
+        let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
+        wire::get_keyboard_mapping(&mut out, min_keycode, count);
+        let reply = window.ask(out.as_slice())?;
+        window.keysyms_per_code = byte(reply.as_slice(), 1);
+        window.keymap = reply;
+
+        let mut out = Vec::new();
+        wire::create_window(&mut out, depth, window.id, root, width, height, visual, EVENT_MASK);
+        if title.len() < 4096 {
+            wire::change_property_bytes(&mut out, window.id, WM_NAME, STRING, title);
+        }
+        wire::change_property_u32(&mut out, window.id, window.protocols, ATOM, window.delete_window);
+        wire::map_window(&mut out, window.id);
+        wire::create_gc(&mut out, window.gc, window.id);
+        window.stream.write_all(out.as_slice())?;
+        window.sync()?;
+        Ok(window)
+    }
+
+    /// The window's id in the server, for another process that draws into it.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    #[partial]
+    #[unconfined]
+    fn intern(&mut self, name: &[u8]) -> io::Result<u32> {
+        let mut out = Vec::new();
+        if name.len() < 4096 {
+            wire::named(&mut out, 16, name);
+        }
+        let reply = self.ask(out.as_slice())?;
+        Ok(word(reply.as_slice(), 8))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        self.stream.write_all(request)?;
+        self.reply()
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sync(&mut self) -> io::Result<()> {
+        let mut out = Vec::new();
+        wire::get_input_focus(&mut out);
+        let _reply = self.ask(out.as_slice())?;
+        Ok(())
+    }
+
+    /// Reads once into the inbox. False at the end, or where nothing has come and the socket doesn't block.
+    #[partial]
+    #[unconfined]
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(n) => {
+                if n == 0 {
+                    self.events.push(Event::Close);
+                }
+                let mut i = 0;
+                while i < n {
+                    self.inbox.push(byte(chunk.as_slice(), i));
+                    i = i.saturating_add(1);
+                }
+                n > 0
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The next whole packet of the inbox.
+    fn take_packet(&mut self) -> Option<Vec<u8>> {
+        let start = self.at;
+        let waiting = self.inbox.len().saturating_sub(start);
+        if waiting < 32 {
+            return None;
+        }
+        let code = byte(self.inbox.as_slice(), start) & 0x7f;
+        let extra = if code == 1 || code == 35 {
+            (word(self.inbox.as_slice(), start.saturating_add(4)) as usize).saturating_mul(4)
+        } else {
+            0
+        };
+        let size = extra.saturating_add(32);
+        if waiting < size {
+            return None;
+        }
+        let mut packet = Vec::new();
+        let mut i = 0;
+        while i < size {
+            packet.push(byte(self.inbox.as_slice(), start.saturating_add(i)));
+            i = i.saturating_add(1);
+        }
+        self.at = start.saturating_add(size);
+        if self.at >= self.inbox.len() {
+            self.inbox.clear();
+            self.at = 0;
+        }
+        Some(packet)
+    }
+
+    /// Waits for the next reply, and keeps the events that come before it.
+    #[partial]
+    #[unconfined]
+    fn reply(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            match self.take_packet() {
+                Some(packet) => {
+                    if byte(packet.as_slice(), 0) == 1 {
+                        return Ok(packet);
+                    }
+                    self.handle(packet.as_slice());
+                }
+                None => {
+                    if !self.fill() {
+                        return Err(failure());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The keysym of a key in a column of the keyboard mapping: 0 plain, 1 with shift.
+    fn keysym(&self, keycode: u8, column: u8) -> u32 {
+        if column >= self.keysyms_per_code {
+            return 0;
+        }
+        let row = keycode.saturating_sub(self.min_keycode) as usize;
+        let at = row
+            .saturating_mul(self.keysyms_per_code as usize)
+            .saturating_add(column as usize)
+            .saturating_mul(4)
+            .saturating_add(32);
+        word(self.keymap.as_slice(), at)
+    }
+
+    /// Gives the character that a key press types, if it types one.
+    fn type_text(&mut self, keycode: u8, state: u16) {
+        // Control and Alt make shortcuts, not text.
+        if state & 0x0c != 0 {
+            return;
+        }
+        let plain = self.keysym(keycode, 0);
+        let shifted = self.keysym(keycode, 1);
+        let letter = plain >= 0x61 && plain <= 0x7a;
+        let shift = state & 1 != 0;
+        let upper = if letter && state & 2 != 0 { !shift } else { shift };
+        let mut symbol = if upper && shifted != 0 { shifted } else { plain };
+        if upper && letter && shifted == 0 {
+            symbol = plain.saturating_sub(32);
+        }
+        let printable = (symbol >= 0x20 && symbol < 0x7f) || (symbol >= 0xa0 && symbol < 0x100);
+        if printable {
+            self.events.push(Event::Text(symbol));
+        } else if symbol >= 0x0100_0000 {
+            self.events.push(Event::Text(symbol & 0x00ff_ffff));
+        }
+    }
+
+    fn release_held_back(&mut self) {
+        if let Some((keycode, _time)) = self.held_back {
+            self.held_back = None;
+            let key = self.keysym(keycode, 0);
+            self.events.push(Event::KeyUp(key));
+        }
+    }
+
+    fn handle(&mut self, p: &[u8]) {
+        let code = byte(p, 0) & 0x7f;
+        let detail = byte(p, 1);
+        // A repeat is a release with its press next to it: anything else in between makes the release real,
+        // and it goes out in its place.
+        if code != 2 {
+            self.release_held_back();
+        }
+        match code {
+            0 => self.events.push(Event::Error(detail, byte(p, 10))),
+            2 => {
+                let time = word(p, 4);
+                let repeat = match self.held_back {
+                    Some((keycode, when)) => keycode == detail && when == time,
+                    None => false,
+                };
+                if repeat {
+                    self.held_back = None;
+                } else {
+                    self.release_held_back();
+                    let key = self.keysym(detail, 0);
+                    self.events.push(Event::KeyDown(key));
+                }
+                self.type_text(detail, half(p, 28));
+            }
+            3 => {
+                self.held_back = Some((detail, word(p, 4)));
+            }
+            4 => {
+                let (x, y) = (coordinate(p, 24), coordinate(p, 26));
+                match detail {
+                    4 => self.events.push(Event::Wheel(0, 1)),
+                    5 => self.events.push(Event::Wheel(0, -1)),
+                    6 => self.events.push(Event::Wheel(-1, 0)),
+                    7 => self.events.push(Event::Wheel(1, 0)),
+                    _ => self.events.push(Event::ButtonDown(detail, x, y)),
+                }
+            }
+            5 => {
+                if detail < 4 || detail > 7 {
+                    self.events.push(Event::ButtonUp(detail, coordinate(p, 24), coordinate(p, 26)));
+                }
+            }
+            6 => {
+                let (x, y) = (coordinate(p, 24), coordinate(p, 26));
+                if self.captured {
+                    self.look(x, y);
+                } else {
+                    self.events.push(Event::Motion(x, y));
+                }
+            }
+            9 => self.events.push(Event::Focus(true)),
+            10 => self.events.push(Event::Focus(false)),
+            22 => {
+                let (width, height) = (half(p, 20), half(p, 22));
+                if width != self.width || height != self.height {
+                    self.width = width;
+                    self.height = height;
+                    self.events.push(Event::Resize(width, height));
+                }
+            }
+            29 => self.owns = false,
+            30 => self.answer(word(p, 4), word(p, 12), word(p, 16), word(p, 20), word(p, 24)),
+            31 => {
+                if word(p, 20) != 0 {
+                    self.arrived = true;
+                } else {
+                    self.pasted = Some(Vec::new());
+                }
+            }
+            33 => {
+                if word(p, 8) == self.protocols && word(p, 12) == self.delete_window {
+                    self.events.push(Event::Close);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The events that have come, without waiting.
+    #[partial]
+    #[unconfined]
+    pub fn poll(&mut self) -> Vec<Event> {
+        if self.stream.set_nonblocking(true).is_ok() {
+            while self.fill() {}
+            if self.stream.set_nonblocking(false).is_err() {
+                self.events.push(Event::Close);
+            }
+        }
+        loop {
+            match self.take_packet() {
+                Some(packet) => self.handle(packet.as_slice()),
+                None => break,
+            }
+        }
+        // A repeat's two halves come together, so a release that is alone by now is a real one.
+        if self.inbox.len() == self.at {
+            self.release_held_back();
+        }
+        if self.warp_pending {
+            self.warp_to_centre();
+        }
+        self.clipboard_work();
+        core::mem::replace(&mut self.events, Vec::new())
+    }
+
+    fn centre(&self) -> (i32, i32) {
+        ((self.width / 2) as i32, (self.height / 2) as i32)
+    }
+
+    /// Turns a pointer position into movement while the pointer is captured.
+    fn look(&mut self, x: i32, y: i32) {
+        let (cx, cy) = self.centre();
+        if x == cx && y == cy {
+            // The answer to a warp, or no movement.
+            self.last_x = x;
+            self.last_y = y;
+            return;
+        }
+        let dx = x.saturating_sub(self.last_x);
+        let dy = y.saturating_sub(self.last_y);
+        self.last_x = x;
+        self.last_y = y;
+        if dx != 0 || dy != 0 {
+            self.events.push(Event::MouseDelta(dx, dy));
+        }
+        self.warp_pending = true;
+    }
+
+    #[partial]
+    #[unconfined]
+    fn warp_to_centre(&mut self) {
+        self.warp_pending = false;
+        let (cx, cy) = self.centre();
+        let mut out = Vec::new();
+        wire::warp_pointer(&mut out, self.id, (cx & 0xffff) as u16, (cy & 0xffff) as u16);
+        if self.stream.write_all(out.as_slice()).is_err() {
+            self.events.push(Event::Close);
+        }
+    }
+
+    /// Asks the window manager for, or out of, fullscreen. A `Resize` event follows when it does so.
+    #[partial]
+    #[unconfined]
+    pub fn set_fullscreen(&mut self, on: bool) -> io::Result<()> {
+        let mut out = Vec::new();
+        wire::net_wm_state(&mut out, self.root, self.id, self.net_wm_state, on, self.net_wm_fullscreen);
+        self.stream.write_all(out.as_slice())?;
+        self.sync()
+    }
+
+    /// Sets the window's icon from `0xAARRGGBB` pixels by rows, at most 128 by 128.
+    #[partial]
+    #[unconfined]
+    pub fn set_icon(&mut self, width: u16, height: u16, pixels: &[u32]) -> io::Result<()> {
+        if width > 128 || height > 128 || pixels.len() > 16384
+            || pixels.len() != (width as usize).saturating_mul(height as usize)
+        {
+            return Err(failure());
+        }
+        let mut out = Vec::new();
+        wire::change_property_icon(&mut out, self.id, self.net_wm_icon, CARDINAL, width, height, pixels);
+        self.stream.write_all(out.as_slice())?;
+        self.sync()
+    }
+
+    /// Hides the pointer, keeps it in the window, and reports `MouseDelta` in place of `Motion`; or ends that.
+    /// Gives false if the server refused the grab; the pointer is still hidden then.
+    #[partial]
+    #[unconfined]
+    pub fn capture_pointer(&mut self, on: bool) -> io::Result<bool> {
+        if self.hidden_cursor == 0 {
+            let pixmap = self.gc.wrapping_add(1);
+            let mask_gc = self.gc.wrapping_add(2);
+            let cursor = self.gc.wrapping_add(3);
+            let mut out = Vec::new();
+            wire::hidden_cursor(&mut out, self.id, pixmap, mask_gc, cursor);
+            self.stream.write_all(out.as_slice())?;
+            self.hidden_cursor = cursor;
+        }
+        let mut out = Vec::new();
+        wire::set_cursor(&mut out, self.id, if on { self.hidden_cursor } else { 0 });
+        self.captured = on;
+        self.warp_pending = false;
+        if on {
+            let (cx, cy) = self.centre();
+            self.last_x = cx;
+            self.last_y = cy;
+            wire::grab_pointer(&mut out, self.id, self.hidden_cursor);
+            let reply = self.ask(out.as_slice())?;
+            self.warp_to_centre();
+            self.sync()?;
+            Ok(byte(reply.as_slice(), 1) == 0)
+        } else {
+            wire::ungrab_pointer(&mut out);
+            self.stream.write_all(out.as_slice())?;
+            self.sync()?;
+            Ok(true)
+        }
+    }
+
+    /// Queues the answer to someone who wants what this window offers.
+    fn answer(&mut self, time: u32, requestor: u32, selection: u32, target: u32, property: u32) {
+        let property = if property == 0 { target } else { property };
+        let mut given: u32 = 0;
+        if self.owns && selection == self.clipboard[0] && self.outbox.len() < 1_000_000 {
+            if (target == self.clipboard[1] || target == STRING) && self.offered.len() < 4096 {
+                wire::change_property_bytes(&mut self.outbox, requestor, property, target, self.offered.as_slice());
+                given = property;
+            } else if target == self.clipboard[2] {
+                wire::change_property_u32(&mut self.outbox, requestor, property, ATOM, self.clipboard[1]);
+                given = property;
+            }
+        }
+        wire::selection_notify(&mut self.outbox, requestor, selection, target, given, time);
+    }
+
+    /// Sends the queued answers and fetches a paste that has arrived.
+    #[partial]
+    #[unconfined]
+    fn clipboard_work(&mut self) {
+        if self.outbox.len() > 0 {
+            let out = core::mem::replace(&mut self.outbox, Vec::new());
+            if self.stream.write_all(out.as_slice()).is_err() {
+                self.events.push(Event::Close);
+            }
+        }
+        if self.arrived {
+            self.arrived = false;
+            let mut out = Vec::new();
+            wire::take_property(&mut out, self.id, self.clipboard[3]);
+            let mut text = Vec::new();
+            if let Ok(reply) = self.ask(out.as_slice()) {
+                let n = (word(reply.as_slice(), 16) as usize).min(65536);
+                if byte(reply.as_slice(), 1) == 8 {
+                    let mut i: usize = 0;
+                    while i < n {
+                        text.push(byte(reply.as_slice(), i.saturating_add(32)));
+                        i = i.saturating_add(1);
+                    }
+                }
+            }
+            self.pasted = Some(text);
+        }
+    }
+
+    /// Offers `text` (UTF-8, under 4096 bytes) to other programs as the clipboard. It is given out while
+    /// this window keeps polling.
+    #[partial]
+    #[unconfined]
+    pub fn set_clipboard(&mut self, text: &[u8]) -> io::Result<()> {
+        if text.len() >= 4096 {
+            return Err(failure());
+        }
+        let mut offered = Vec::new();
+        for &b in text {
+            offered.push(b);
+        }
+        self.offered = offered;
+        self.owns = true;
+        let mut out = Vec::new();
+        wire::set_selection_owner(&mut out, self.id, self.clipboard[0]);
+        self.stream.write_all(out.as_slice())?;
+        self.sync()
+    }
+
+    /// Asks for the clipboard. The answer shows in `take_paste` after some polls; very large ones
+    /// (incremental transfers) are not supported.
+    #[partial]
+    #[unconfined]
+    pub fn request_paste(&mut self) -> io::Result<()> {
+        self.pasted = None;
+        let mut out = Vec::new();
+        wire::convert_selection(&mut out, self.id, self.clipboard[0], self.clipboard[1], self.clipboard[3]);
+        self.stream.write_all(out.as_slice())?;
+        self.sync()
+    }
+
+    /// The pasted bytes, once; empty where there was no text.
+    pub fn take_paste(&mut self) -> Option<Vec<u8>> {
+        core::mem::replace(&mut self.pasted, None)
+    }
+
+    /// Sets the pointer's shape: 0 the arrow, 1 a hand, 2 the text bar, 3 a sideways arrow. Not while the
+    /// pointer is captured.
+    #[partial]
+    #[unconfined]
+    pub fn set_cursor_shape(&mut self, shape: u8) -> io::Result<()> {
+        if self.captured {
+            return Ok(());
+        }
+        let k = (shape & 3) as usize;
+        let mut out = Vec::new();
+        if self.shapes[k & 3] == 0 {
+            let glyphs: [u16; 4] = [68, 60, 152, 108];
+            let font = self.gc.wrapping_add(4);
+            let cursor = self.gc.wrapping_add(5).wrapping_add((k & 3) as u32);
+            let first = self.shapes[0] == 0 && self.shapes[1] == 0 && self.shapes[2] == 0 && self.shapes[3] == 0;
+            if first {
+                wire::open_font(&mut out, font, b"cursor");
+            }
+            wire::glyph_cursor(&mut out, cursor, font, glyphs[k & 3]);
+            self.shapes[k & 3] = cursor;
+        }
+        wire::set_cursor(&mut out, self.id, self.shapes[k & 3]);
+        self.stream.write_all(out.as_slice())?;
+        self.sync()
+    }
+
+    /// Shows a frame of `0x00RRGGBB` pixels by rows, and waits until the server has it.
+    #[partial]
+    #[unconfined]
+    pub fn present(&mut self, frame: &[u32], width: u16, height: u16) -> io::Result<()> {
+        let pixels = (width as u32).saturating_mul(height as u32);
+        if frame.len() != pixels as usize || pixels.saturating_add(7) > self.max_words {
+            return Err(failure());
+        }
+        let size = frame.len().saturating_mul(4);
+        if self.staging.len() != size {
+            self.staging = vec![0u8; size];
+        }
+        pack(frame, self.staging.as_mut_slice());
+        let mut out = Vec::new();
+        wire::put_image_head(&mut out, self.id, self.gc, width, height, self.depth, pixels);
+        self.stream.write_all(out.as_slice())?;
+        self.stream.write_all(self.staging.as_slice())?;
+        self.sync()
+    }
+}
+
+/// Little-endian bytes, 8 pixels at a time. The last `len % 8` pixels go one by one.
+fn pack(frame: &[u32], out: &mut [u8]) {
+    use core::simd::ToBytes;
+    use core::simd::prelude::*;
+
+    let mut at: usize = 0;
+    while at.saturating_add(8) <= frame.len() {
+        if let Some(eight) = frame.get(at..at.saturating_add(8)) {
+            if let Some(rest) = out.get_mut(at.saturating_mul(4)..) {
+                if rest.len() >= 32 {
+                    u32x8::from_slice(eight).to_le_bytes().copy_to_slice(rest);
+                }
+            }
+        }
+        at = at.saturating_add(8);
+    }
+    while at < frame.len() {
+        let b = match frame.get(at) {
+            Some(&pixel) => pixel.to_le_bytes(),
+            None => [0; 4],
+        };
+        let mut k: usize = 0;
+        while k < 4 {
+            if let Some(slot) = out.get_mut(at.saturating_mul(4).saturating_add(k)) {
+                *slot = b[k & 3];
+            }
+            k = k.saturating_add(1);
+        }
+        at = at.saturating_add(1);
+    }
+}

@@ -1,0 +1,54 @@
+//! Input buffering for combat: a press that comes a little early is kept until the fighter can act on it.
+
+pub const SLOTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Press {
+    action: u16,
+    frame: u32,
+    live: bool,
+}
+
+/// The last eight presses, in a ring.
+#[derive(Clone, Copy)]
+pub struct PressBuffer {
+    presses: [Press; 8],
+    next: usize,
+}
+
+/// The slot after `at`.
+pub fn next_slot(at: usize) -> usize
+    ensures { result < 8 }
+{
+    at.wrapping_add(1) % SLOTS
+}
+
+impl PressBuffer {
+    pub fn new() -> PressBuffer {
+        PressBuffer { presses: [Press { action: 0, frame: 0, live: false }; 8], next: 0 }
+    }
+
+    pub fn push(&mut self, action: u16, frame: u32) {
+        self.presses[self.next % SLOTS] = Press { action, frame, live: true };
+        self.next = next_slot(self.next);
+    }
+
+    /// Uses up the oldest press of `action` that is at most `window` frames old, if there is one.
+    pub fn take(&mut self, action: u16, now: u32, window: u32) -> bool {
+        let mut k: usize = 0;
+        while k < 8 {
+            let at = (self.next % SLOTS + k) % SLOTS;
+            let p = self.presses[at];
+            if p.live && p.action == action && now.wrapping_sub(p.frame) <= window {
+                self.presses[at] = Press { live: false, ..p };
+                return true;
+            }
+            k = k + 1;
+        }
+        false
+    }
+
+    pub fn clear(&mut self) {
+        *self = PressBuffer::new();
+    }
+}

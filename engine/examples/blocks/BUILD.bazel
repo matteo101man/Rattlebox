@@ -1,0 +1,45 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# The game's rules and drawing, without IO, so that a test can play it.
+rattle_library(
+    name = "blocks_game",
+    deps = [
+        "//rb_app",
+        "//rb_ecs",
+        "//rb_input",
+        "//rb_math",
+        "//rb_physics2d",
+        "//rb_render",
+        "//rb_sprite",
+        "//rb_text",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "blocks_test",
+    size = "medium",
+    o3 = True,
+    crate = ":blocks_game",
+)
+
+rattle_binary(
+    name = "lantern_blocks",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        ":blocks_game",
+        "//rb_asset",
+        "//rb_audio",
+        "//rb_audio_device",
+        "//rb_gpu",
+        "//rb_input",
+        "//rb_platform",
+        "//rb_post",
+        "//rb_render",
+        "//rb_sprite",
+        "//rb_text",
+        "@rattle//library/std",
+    ],
+)

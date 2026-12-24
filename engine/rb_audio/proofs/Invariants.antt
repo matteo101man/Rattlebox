@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_audio.crate.given use limit-push_limited-given, mixer-impl-Mixer-render-given
+from Rattle.rb_audio.specs use AllInRange
+
+abbrev pub limit-push_limited {𝓁} : limit-push_limited-given {𝓁, _}
+limit-push_limited = record {
+  loop-s = λ now. AllInRange now.args.out.old → AllInRange now.out.old;
+}
+
+abbrev pub mixer-impl-Mixer-render {𝓁} : mixer-impl-Mixer-render-given {𝓁, _}
+mixer-impl-Mixer-render = record {
+  loop-n = λ now. AllInRange now.args.out.old → AllInRange now.out.old;
+  loop-g = λ now. AllInRange now.args.out.old → AllInRange now.out.old;
+}

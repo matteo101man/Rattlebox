@@ -1,0 +1,56 @@
+use crate::graph::{Pass, plan};
+use crate::math::{Aabb, Frustum};
+use crate::sort::Order;
+use rb_data::Bounds;
+use rb_math::{Mat4, Vec3};
+
+#[test]
+fn culls_what_is_behind()
+    panics_only_if { ⊤ }
+{
+    let view = Mat4::look_at_rh(Vec3::zero(), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0));
+    let frustum = Frustum::new(Mat4::perspective_rh(1.0, 1.5, 0.1, 100.0) * view);
+    let ahead = Aabb::from_bounds(Bounds { low: [-1.0, -1.0, -6.0], high: [1.0, 1.0, -4.0] });
+    let behind = Aabb::from_bounds(Bounds { low: [-1.0, -1.0, 4.0], high: [1.0, 1.0, 6.0] });
+    let aside = Aabb::from_bounds(Bounds { low: [50.0, -1.0, -6.0], high: [51.0, 1.0, -4.0] });
+    assert!(frustum.sees(ahead));
+    assert!(!frustum.sees(behind));
+    assert!(!frustum.sees(aside));
+    assert!(ahead.touches_ball(Vec3::new(0.0, 0.0, -3.0), 1.5));
+    assert!(!ahead.touches_ball(Vec3::new(0.0, 0.0, -1.0), 1.5));
+}
+
+#[test]
+fn groups_equal_keys()
+    panics_only_if { ⊤ }
+{
+    let mut order = Order::new();
+    order.push(7, 0);
+    order.push(2, 1);
+    order.push(7, 2);
+    order.push(2, 3);
+    order.sort();
+    assert!(order.get(0) == Some((2, 1)));
+    assert!(order.get(1) == Some((2, 3)));
+    assert!(order.get(2) == Some((7, 0)));
+    assert!(order.get(3) == Some((7, 2)));
+    assert!(order.get(4) == None);
+}
+
+#[test]
+fn drops_passes_that_feed_nothing()
+    panics_only_if { ⊤ }
+{
+    // 1: makes a. 2: makes b from a. 3: makes c. 4: makes the screen from c.
+    let passes = [
+        Pass { tag: 1, reads: 0, writes: 1 },
+        Pass { tag: 2, reads: 1, writes: 2 },
+        Pass { tag: 3, reads: 0, writes: 4 },
+        Pass { tag: 4, reads: 4, writes: 8 },
+    ];
+    let needed = plan(&passes, 8);
+    assert!(needed.as_slice().get(0) == Some(&false));
+    assert!(needed.as_slice().get(1) == Some(&false));
+    assert!(needed.as_slice().get(2) == Some(&true));
+    assert!(needed.as_slice().get(3) == Some(&true));
+}

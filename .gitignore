@@ -1,0 +1,13 @@
+# Toolchain, clones and build output
+/.wsl/
+/third_party/
+/build/
+bazel-*
+# Private assets: extracted from commercial games. Never commit.
+/assets_private/
+__pycache__/
+*.blend1
+/docs_private/
+_build/
+/play_now*.bat
+/.rattlebox_play.sh

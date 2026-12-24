@@ -1,0 +1,99 @@
+//! Sparse accessors, node matrices, cubic splines, morph targets, cameras, lights and extras, in one small
+//! file made by a script.
+
+use std::vec::Vec;
+
+use crate::scene::{LightKind, Projection, load_scene, morph};
+use crate::tests::glb;
+
+const JSON: &str = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":176}],\"bufferViews\":[{\"buffer\":0,\"\
+    byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":2},{\"buffer\":0,\"\
+    byteOffset\":40,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":52,\"byteLength\":8},{\"buffer\":0,\"\
+    byteOffset\":60,\"byteLength\":72},{\"buffer\":0,\"byteOffset\":132,\"byteLength\":36},{\"buffer\":0\
+    ,\"byteOffset\":168,\"byteLength\":8}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"cou\
+    nt\":3,\"type\":\"VEC3\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":1,\"componentType\":512\
+    3},\"values\":{\"bufferView\":2}}},{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"S\
+    CALAR\"},{\"bufferView\":4,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},{\"bufferView\":5,\"\
+    componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":6,\"componentType\":5126,\"count\
+    \":2,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"targets\"\
+    :[{\"POSITION\":3}]}],\"weights\":[0.25]}],\"cameras\":[{\"perspective\":{\"yfov\":0.5,\"znear\":0.2\
+    5}}],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"type\":\"spot\",\"color\":[1,0.5,0],\"i\
+    ntensity\":3,\"spot\":{\"outerConeAngle\":0.5}}]}},\"nodes\":[{\"mesh\":0,\"matrix\":[0,2,0,0,-2,0,0\
+    ,0,0,0,2,0,1,2,3,1]},{\"camera\":0,\"extensions\":{\"KHR_lights_punctual\":{\"light\":0}},\"extras\"\
+    :{\"tag\":\"door\"}}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\
+    \"translation\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"weights\"}}],\"samplers\":[{\"inp\
+    ut\":1,\"output\":2,\"interpolation\":\"CUBICSPLINE\"},{\"input\":1,\"output\":4}]}]}";
+
+const BIN: [u8; 176] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 160, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 128, 63,
+];
+
+fn near(a: f32, b: f32) -> bool {
+    (rb_math::scalar::sub(a, b)).abs() < 0.0001
+}
+
+#[test]
+fn the_rest_of_gltf()
+    panics_only_if { ⊤ }
+{
+    let file = glb(JSON, &BIN);
+    let Ok(scene) = load_scene(&file) else { panic!("load") };
+    let Some(mesh) = scene.model.meshes.as_slice().get(0) else { panic!("mesh") };
+    // The sparse accessor replaced vertex 1.
+    assert!(matches!(mesh.vertices.as_slice().get(1), Some(v) if v.position[0] == 5.0));
+    assert!(matches!(mesh.vertices.as_slice().get(2), Some(v) if v.position[1] == 1.0));
+    // The matrix: a quarter turn about Z, twice the size, moved.
+    let Some(node) = scene.model.nodes.as_slice().get(0) else { panic!("node") };
+    let pose = node.local;
+    assert!(near(pose.translation[0], 1.0) && near(pose.translation[2], 3.0));
+    assert!(near(pose.scale[0], 2.0) && near(pose.scale[1], 2.0) && near(pose.scale[2], 2.0));
+    assert!(near(pose.rotation[2], 0.70710677) && near(pose.rotation[3], 0.70710677));
+    // The spline: eight pieces, on the Hermite curve.
+    let Some(clip) = scene.model.clips.as_slice().get(0) else { panic!("clip") };
+    let Some(track) = clip.tracks.as_slice().get(0) else { panic!("track") };
+    assert!(track.times.len() == 9 && track.values.len() == 27 && clip.duration == 1.0);
+    assert!(matches!(track.values.as_slice().get(6), Some(&v) if near(v, 1.25)));
+    assert!(matches!(track.values.as_slice().get(12), Some(&v) if near(v, 4.0)));
+    assert!(matches!(track.values.as_slice().get(24), Some(&v) if v == 8.0));
+    // Morph target and its weights.
+    let Some(morphs) = scene.morphs.as_slice().get(0) else { panic!("morphs") };
+    assert!(morphs.mesh == 0 && morphs.targets.len() == 1 && morphs.weights.as_slice() == [0.25].as_slice());
+    let mut out = Vec::new();
+    morph(mesh, morphs, &[0.5], &mut out);
+    assert!(matches!(out.as_slice().get(0), Some(v) if v.position[2] == 1.0));
+    let Some(weights) = scene.weight_tracks.as_slice().get(0) else { panic!("weights") };
+    assert!(weights.node == 0 && weights.values.len() == 2);
+    // Camera, light and extras on the second node.
+    let Some(camera) = scene.cameras.as_slice().get(0) else { panic!("camera") };
+    assert!(camera.node == 1);
+    assert!(matches!(camera.projection, Projection::Perspective { fov_y, near, far: None, .. }
+        if fov_y == 0.5 && near == 0.25));
+    let Some(light) = scene.lights.as_slice().get(0) else { panic!("light") };
+    assert!(light.node == 1 && light.intensity == 3.0 && light.color[1] == 0.5);
+    assert!(matches!(light.kind, LightKind::Spot { outer, .. } if outer == 0.5));
+    let tag = scene.extras(1).and_then(|e| e.get("tag")).and_then(|t| t.as_bytes());
+    assert!(tag == Some(b"door"));
+    assert!(scene.extras(0).is_none());
+}
+
+/// Any one byte of the file changed: a result or an error, never a panic.
+#[test]
+fn damaged_scene()
+    panics_only_if { ⊤ }
+{
+    let file = glb(JSON, &BIN);
+    let mut state = 3u32;
+    for at in 0..file.len() {
+        let mut bad: Vec<u8> = Vec::new();
+        bad.extend_from_slice(&file);
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        if let Some(b) = bad.get_mut(at) {
+            *b = (state >> 24) as u8;
+        }
+        let _ = load_scene(&bad);
+    }
+}

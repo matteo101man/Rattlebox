@@ -1,0 +1,77 @@
+//! Two-bone inverse kinematics: a leg to the floor, the left arm to the hilt.
+
+use crate::pose::{Model, Skeleton, Transform};
+use rb_math::scalar::{add, div, mul, sub};
+use rb_math::{Quat, Vec3};
+
+fn parent_rotation(skeleton: &Skeleton, models: &[Model], joint: usize) -> Quat {
+    match skeleton.parents.get(joint) {
+        Some(&Some(p)) => match models.get(p as usize) {
+            Some(m) => m.rotation,
+            None => Quat::identity(),
+        },
+        _ => Quat::identity(),
+    }
+}
+
+/// Turns `upper` and `middle` so that `end` reaches `target` (model space), bending toward `pole` (a
+/// direction). `models` is the model space of `pose` as it is now; compute it again afterwards.
+pub fn two_bone(
+    skeleton: &Skeleton,
+    models: &[Model],
+    pose: &mut [Transform],
+    upper: usize,
+    middle: usize,
+    end: usize,
+    target: Vec3,
+    pole: Vec3,
+    weight: f32,
+) {
+    let (a, b, c) = match (models.get(upper), models.get(middle), models.get(end)) {
+        (Some(&a), Some(&b), Some(&c)) => (a, b, c),
+        _ => return,
+    };
+    let first = (b.position - a.position).length();
+    let second = (c.position - b.position).length();
+    let goal = c.position.lerp(target, weight.max(0.0).min(1.0));
+    let to = goal - a.position;
+    let reach = to.length();
+    if first < 0.0001 || second < 0.0001 || reach < 0.0001 {
+        return;
+    }
+    let low = add(sub(first, second).abs(), 0.001);
+    let high = sub(add(first, second), 0.001);
+    let distance = reach.max(low).min(high);
+    let along = to.scale(div(1.0, reach));
+    let mut bend = pole - along.scale(pole.dot(along));
+    if bend.length_squared() < 0.000001 {
+        bend = (b.position - a.position) - along.scale((b.position - a.position).dot(along));
+    }
+    if bend.length_squared() < 0.000001 {
+        bend = Vec3::new(0.0, 0.0, 1.0);
+    }
+    let bend = bend.normalize();
+    // The law of cosines at the upper joint.
+    let cos = div(
+        sub(add(mul(first, first), mul(distance, distance)), mul(second, second)),
+        mul(2.0, mul(first, distance)),
+    )
+    .max(-1.0)
+    .min(1.0);
+    let sin = sub(1.0, mul(cos, cos)).max(0.0).sqrt();
+    let elbow = a.position + along.scale(mul(first, cos)) + bend.scale(mul(first, sin));
+    let hand = a.position + along.scale(distance);
+    let turn_upper = Quat::between(b.position - a.position, elbow - a.position);
+    let turned = turn_upper.rotate(c.position - b.position);
+    let turn_middle = Quat::between(turned, hand - elbow);
+    let above_upper = parent_rotation(skeleton, models, upper);
+    let above_middle = turn_upper * parent_rotation(skeleton, models, middle);
+    match pose.get_mut(upper) {
+        Some(t) => t.rotation = (above_upper.conjugate() * (turn_upper * a.rotation)).normalize(),
+        None => {}
+    }
+    match pose.get_mut(middle) {
+        Some(t) => t.rotation = (above_middle.conjugate() * (turn_middle * (turn_upper * b.rotation))).normalize(),
+        None => {}
+    }
+}

@@ -1,0 +1,160 @@
+//! States. A state value lives in the world; a one-line driver function lets the app apply it.
+
+/// A state type: give each value its own number.
+pub trait StateValue: Copy + Drop {
+    fn code(self) -> u32;
+}
+
+/// What a transition did, as state codes. `from` is `None` for a first entry, `to` for a state that
+/// stops existing.
+#[derive(Clone, Copy, Drop)]
+pub struct Transition {
+    pub from: Option<u32>,
+    pub to: Option<u32>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct State<S: StateValue> {
+    current: S,
+    next: Option<S>,
+    entered: bool,
+}
+
+impl<S: StateValue> State<S> {
+    pub fn new(initial: S) -> State<S> {
+        State { current: initial, next: None, entered: false }
+    }
+
+    pub fn get(&self) -> S {
+        self.current
+    }
+
+    /// Asks for a transition. Setting the current value exits and enters it again, as Bevy's `set` does.
+    pub fn set(&mut self, to: S) {
+        self.next = Some(to);
+    }
+
+    /// Asks for a transition only if `to` differs from the current value.
+    pub fn set_if_neq(&mut self, to: S) {
+        if to.code() != self.current.code() {
+            self.next = Some(to);
+        }
+    }
+
+    pub fn is(&self, value: S) -> bool {
+        self.current.code() == value.code()
+    }
+
+    /// Applies what was asked for. The app calls this once a frame.
+    pub fn apply(&mut self) -> Option<Transition> {
+        if !self.entered {
+            self.entered = true;
+            return Some(Transition { from: None, to: Some(self.current.code()) });
+        }
+        match self.next {
+            Some(to) => {
+                self.next = None;
+                let from = self.current.code();
+                self.current = to;
+                Some(Transition { from: Some(from), to: Some(to.code()) })
+            }
+            None => None,
+        }
+    }
+}
+
+/// A state whose value follows from other state: it exists while the program gives it a value
+/// (Bevy's computed states). The driver passes the value it works out each frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Computed<S: StateValue> {
+    current: Option<S>,
+}
+
+impl<S: StateValue> Computed<S> {
+    pub fn new() -> Computed<S> {
+        Computed { current: None }
+    }
+
+    pub fn get(&self) -> Option<S> {
+        self.current
+    }
+
+    pub fn is(&self, value: S) -> bool {
+        match self.current {
+            Some(current) => current.code() == value.code(),
+            None => false,
+        }
+    }
+
+    /// Moves to `next`. `None` as a result means that nothing changed.
+    pub fn apply(&mut self, next: Option<S>) -> Option<Transition> {
+        let from = match self.current {
+            Some(state) => Some(state.code()),
+            None => None,
+        };
+        let to = match next {
+            Some(state) => Some(state.code()),
+            None => None,
+        };
+        let same = match (from, to) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return None;
+        }
+        self.current = next;
+        Some(Transition { from, to })
+    }
+}
+
+/// A state that exists only while its parent state allows it (Bevy's sub states), and can be set
+/// while it does. It starts again at `initial` each time it appears.
+#[derive(Clone, Copy, Drop)]
+pub struct SubState<S: StateValue> {
+    current: Option<S>,
+    next: Option<S>,
+}
+
+impl<S: StateValue> SubState<S> {
+    pub fn new() -> SubState<S> {
+        SubState { current: None, next: None }
+    }
+
+    pub fn get(&self) -> Option<S> {
+        self.current
+    }
+
+    pub fn set(&mut self, to: S) {
+        self.next = Some(to);
+    }
+
+    /// The driver passes whether the parent is in the right state.
+    pub fn apply(&mut self, exists: bool, initial: S) -> Option<Transition> {
+        let from = match self.current {
+            Some(state) => Some(state.code()),
+            None => None,
+        };
+        let asked = self.next;
+        self.next = None;
+        let next = if !exists {
+            None
+        } else {
+            match (self.current, asked) {
+                (None, _) => Some(initial),
+                (Some(_), Some(to)) => Some(to),
+                (Some(_), None) => return None,
+            }
+        };
+        if from.is_none() && next.is_none() {
+            return None;
+        }
+        self.current = next;
+        let to = match next {
+            Some(state) => Some(state.code()),
+            None => None,
+        };
+        Some(Transition { from, to })
+    }
+}

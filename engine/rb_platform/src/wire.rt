@@ -1,0 +1,437 @@
+//! The requests of the X11 protocol, as bytes. No IO. Each contract gives the length.
+
+use std::vec::Vec;
+
+pub fn put_u8(out: &mut Vec<u8>, value: u8)
+    ensures { length out.new ≡ length out.old + 1 }
+{
+    out.push(value);
+}
+
+pub fn put_u16(out: &mut Vec<u8>, value: u16)
+    ensures { length out.new ≡ length out.old + 2 }
+{
+    let b = value.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+}
+
+pub fn put_u32(out: &mut Vec<u8>, value: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let b = value.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+pub fn put_bytes(out: &mut Vec<u8>, s: &[u8])
+    ensures { length out.new ≡ length out.old + length s.now }
+{
+    for &b in s {
+        out.push(b);
+    }
+}
+
+/// Zeros up to a multiple of 4 after `n` bytes.
+pub fn put_pad(out: &mut Vec<u8>, n: usize)
+    ensures { length out.new ≡ length out.old + (4 - n % 4) % 4 }
+{
+    let pad = (4 - n % 4) % 4;
+    if pad >= 1 {
+        out.push(0);
+    }
+    if pad >= 2 {
+        out.push(0);
+    }
+    if pad >= 3 {
+        out.push(0);
+    }
+}
+
+/// The length of a request in words: `fixed` words and then `n` bytes, padded.
+fn words(fixed: u16, n: usize) -> u16
+    requires { n < 4096 }
+{
+    fixed.wrapping_add((((n + 3) / 4) & 0xffff) as u16)
+}
+
+pub fn setup(out: &mut Vec<u8>)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    put_u8(out, 0x6c);
+    put_u8(out, 0);
+    put_u16(out, 11);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 0);
+}
+
+/// An input and output window with only an event mask.
+pub fn create_window(out: &mut Vec<u8>, depth: u8, id: u32, root: u32, width: u16, height: u16, visual: u32, events: u32)
+    ensures { length out.new ≡ length out.old + 36 }
+{
+    put_u8(out, 1);
+    put_u8(out, depth);
+    put_u16(out, 9);
+    put_u32(out, id);
+    put_u32(out, root);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, width);
+    put_u16(out, height);
+    put_u16(out, 0);
+    put_u16(out, 1);
+    put_u32(out, visual);
+    put_u32(out, 0x800);
+    put_u32(out, events);
+}
+
+pub fn map_window(out: &mut Vec<u8>, id: u32)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    put_u8(out, 8);
+    put_u8(out, 0);
+    put_u16(out, 2);
+    put_u32(out, id);
+}
+
+pub fn create_gc(out: &mut Vec<u8>, gc: u32, drawable: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    put_u8(out, 55);
+    put_u8(out, 0);
+    put_u16(out, 4);
+    put_u32(out, gc);
+    put_u32(out, drawable);
+    put_u32(out, 0);
+}
+
+/// `InternAtom` (16) and `QueryExtension` (98) have the same shape.
+pub fn named(out: &mut Vec<u8>, opcode: u8, name: &[u8])
+    requires { length name.now < 4096 }
+    ensures { length out.new ≡ length out.old + 8 + length name.now + (4 - length name.now % 4) % 4 }
+{
+    let n = name.len();
+    put_u8(out, opcode);
+    put_u8(out, 0);
+    put_u16(out, words(2, n));
+    put_u16(out, (n & 0xffff) as u16);
+    put_u16(out, 0);
+    put_bytes(out, name);
+    put_pad(out, n);
+}
+
+/// `ChangeProperty` with 8-bit items.
+pub fn change_property_bytes(out: &mut Vec<u8>, window: u32, property: u32, kind: u32, data: &[u8])
+    requires { length data.now < 4096 }
+    ensures { length out.new ≡ length out.old + 24 + length data.now + (4 - length data.now % 4) % 4 }
+{
+    let n = data.len();
+    put_u8(out, 18);
+    put_u8(out, 0);
+    put_u16(out, words(6, n));
+    put_u32(out, window);
+    put_u32(out, property);
+    put_u32(out, kind);
+    put_u32(out, 8);
+    put_u32(out, (n & 0xffff_ffff) as u32);
+    put_bytes(out, data);
+    put_pad(out, n);
+}
+
+/// `ChangeProperty` with one 32-bit item.
+pub fn change_property_u32(out: &mut Vec<u8>, window: u32, property: u32, kind: u32, value: u32)
+    ensures { length out.new ≡ length out.old + 28 }
+{
+    put_u8(out, 18);
+    put_u8(out, 0);
+    put_u16(out, 7);
+    put_u32(out, window);
+    put_u32(out, property);
+    put_u32(out, kind);
+    put_u32(out, 32);
+    put_u32(out, 1);
+    put_u32(out, value);
+}
+
+pub fn enable_big_requests(out: &mut Vec<u8>, opcode: u8)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    put_u8(out, opcode);
+    put_u8(out, 0);
+    put_u16(out, 1);
+}
+
+pub fn get_keyboard_mapping(out: &mut Vec<u8>, first: u8, count: u8)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    put_u8(out, 101);
+    put_u8(out, 0);
+    put_u16(out, 2);
+    put_u8(out, first);
+    put_u8(out, count);
+    put_u16(out, 0);
+}
+
+/// Asks for a reply, to know that the server has done what came before.
+pub fn get_input_focus(out: &mut Vec<u8>)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    put_u8(out, 43);
+    put_u8(out, 0);
+    put_u16(out, 1);
+}
+
+/// The head of a `PutImage` in the BIG-REQUESTS form. `4 * pixels` bytes follow.
+pub fn put_image_head(out: &mut Vec<u8>, drawable: u32, gc: u32, width: u16, height: u16, depth: u8, pixels: u32)
+    ensures { length out.new ≡ length out.old + 28 }
+{
+    put_u8(out, 72);
+    put_u8(out, 2);
+    put_u16(out, 0);
+    put_u32(out, pixels.saturating_add(7));
+    put_u32(out, drawable);
+    put_u32(out, gc);
+    put_u16(out, width);
+    put_u16(out, height);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u8(out, 0);
+    put_u8(out, depth);
+    put_u16(out, 0);
+}
+
+/// `WarpPointer` to a place in a window.
+pub fn warp_pointer(out: &mut Vec<u8>, window: u32, x: u16, y: u16)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    put_u8(out, 41);
+    put_u8(out, 0);
+    put_u16(out, 6);
+    put_u32(out, 0);
+    put_u32(out, window);
+    put_u32(out, 0);
+    put_u32(out, 0);
+    put_u16(out, x);
+    put_u16(out, y);
+}
+
+/// Makes an empty 1x1 pixmap and a cursor of it, which shows nothing.
+pub fn hidden_cursor(out: &mut Vec<u8>, window: u32, pixmap: u32, gc: u32, cursor: u32)
+    ensures { length out.new ≡ length out.old + 88 }
+{
+    // CreatePixmap of depth 1.
+    put_u8(out, 53);
+    put_u8(out, 1);
+    put_u16(out, 4);
+    put_u32(out, pixmap);
+    put_u32(out, window);
+    put_u16(out, 1);
+    put_u16(out, 1);
+    // CreateGC with foreground 0.
+    put_u8(out, 55);
+    put_u8(out, 0);
+    put_u16(out, 5);
+    put_u32(out, gc);
+    put_u32(out, pixmap);
+    put_u32(out, 4);
+    put_u32(out, 0);
+    // PolyFillRectangle.
+    put_u8(out, 70);
+    put_u8(out, 0);
+    put_u16(out, 5);
+    put_u32(out, pixmap);
+    put_u32(out, gc);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 1);
+    put_u16(out, 1);
+    // CreateCursor with that pixmap as source and mask.
+    put_u8(out, 93);
+    put_u8(out, 0);
+    put_u16(out, 8);
+    put_u32(out, cursor);
+    put_u32(out, pixmap);
+    put_u32(out, pixmap);
+    put_u32(out, 0);
+    put_u32(out, 0);
+    put_u32(out, 0);
+    put_u32(out, 0);
+}
+
+/// `ChangeWindowAttributes` of only the cursor. 0 gives the parent's cursor.
+pub fn set_cursor(out: &mut Vec<u8>, window: u32, cursor: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    put_u8(out, 2);
+    put_u8(out, 0);
+    put_u16(out, 4);
+    put_u32(out, window);
+    put_u32(out, 0x4000);
+    put_u32(out, cursor);
+}
+
+/// `GrabPointer` confined to the window, with button and motion events.
+pub fn grab_pointer(out: &mut Vec<u8>, window: u32, cursor: u32)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    put_u8(out, 26);
+    put_u8(out, 0);
+    put_u16(out, 6);
+    put_u32(out, window);
+    put_u16(out, 0x4c);
+    put_u8(out, 1);
+    put_u8(out, 1);
+    put_u32(out, window);
+    put_u32(out, cursor);
+    put_u32(out, 0);
+}
+
+pub fn ungrab_pointer(out: &mut Vec<u8>)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    put_u8(out, 27);
+    put_u8(out, 0);
+    put_u16(out, 2);
+    put_u32(out, 0);
+}
+
+/// `SendEvent` to the root of a `_NET_WM_STATE` client message that adds or removes one state.
+pub fn net_wm_state(out: &mut Vec<u8>, root: u32, window: u32, kind: u32, add: bool, state: u32)
+    ensures { length out.new ≡ length out.old + 44 }
+{
+    put_u8(out, 25);
+    put_u8(out, 0);
+    put_u16(out, 11);
+    put_u32(out, root);
+    put_u32(out, 0x18_0000);
+    put_u8(out, 33);
+    put_u8(out, 32);
+    put_u16(out, 0);
+    put_u32(out, window);
+    put_u32(out, kind);
+    put_u32(out, if add { 1 } else { 0 });
+    put_u32(out, state);
+    put_u32(out, 0);
+    put_u32(out, 1);
+    put_u32(out, 0);
+}
+
+/// `ChangeProperty` of an icon: width, height, then the pixels.
+pub fn change_property_icon(out: &mut Vec<u8>, window: u32, property: u32, kind: u32, width: u16, height: u16, pixels: &[u32])
+    requires { length pixels.now ≤ 16384 }
+{
+    let n = pixels.len();
+    put_u8(out, 18);
+    put_u8(out, 0);
+    put_u16(out, ((n.wrapping_add(8)) & 0xffff) as u16);
+    put_u32(out, window);
+    put_u32(out, property);
+    put_u32(out, kind);
+    put_u32(out, 32);
+    put_u32(out, ((n.wrapping_add(2)) & 0xffff_ffff) as u32);
+    put_u32(out, width as u32);
+    put_u32(out, height as u32);
+    for &p in pixels {
+        put_u32(out, p);
+    }
+}
+
+/// Opens a font by name (opcode 45).
+pub fn open_font(out: &mut Vec<u8>, font: u32, name: &[u8])
+    requires { length name.now < 4096 }
+    ensures { length out.new ≡ length out.old + 12 + length name.now + (4 - length name.now % 4) % 4 }
+{
+    let n = name.len();
+    put_u8(out, 45);
+    put_u8(out, 0);
+    put_u16(out, words(3, n));
+    put_u32(out, font);
+    put_u16(out, (n & 0xffff) as u16);
+    put_u16(out, 0);
+    put_bytes(out, name);
+    put_pad(out, n);
+}
+
+/// A cursor from a glyph of the cursor font and its mask, the next glyph (opcode 94): black on white.
+pub fn glyph_cursor(out: &mut Vec<u8>, cursor: u32, font: u32, glyph: u16)
+    ensures { length out.new ≡ length out.old + 32 }
+{
+    put_u8(out, 94);
+    put_u8(out, 0);
+    put_u16(out, 8);
+    put_u32(out, cursor);
+    put_u32(out, font);
+    put_u32(out, font);
+    put_u16(out, glyph);
+    put_u16(out, glyph.wrapping_add(1));
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 65535);
+    put_u16(out, 65535);
+    put_u16(out, 65535);
+}
+
+pub fn set_selection_owner(out: &mut Vec<u8>, window: u32, selection: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    put_u8(out, 22);
+    put_u8(out, 0);
+    put_u16(out, 4);
+    put_u32(out, window);
+    put_u32(out, selection);
+    put_u32(out, 0);
+}
+
+pub fn convert_selection(out: &mut Vec<u8>, window: u32, selection: u32, target: u32, property: u32)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    put_u8(out, 24);
+    put_u8(out, 0);
+    put_u16(out, 6);
+    put_u32(out, window);
+    put_u32(out, selection);
+    put_u32(out, target);
+    put_u32(out, property);
+    put_u32(out, 0);
+}
+
+/// Reads and removes a property, of any type, up to 64 KiB (opcode 20).
+pub fn take_property(out: &mut Vec<u8>, window: u32, property: u32)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    put_u8(out, 20);
+    put_u8(out, 1);
+    put_u16(out, 6);
+    put_u32(out, window);
+    put_u32(out, property);
+    put_u32(out, 0);
+    put_u32(out, 0);
+    put_u32(out, 16384);
+}
+
+/// Tells `requestor` that its selection is in `property`, or with 0 that there is none (a sent
+/// SelectionNotify).
+pub fn selection_notify(out: &mut Vec<u8>, requestor: u32, selection: u32, target: u32, property: u32, time: u32)
+    ensures { length out.new ≡ length out.old + 44 }
+{
+    put_u8(out, 25);
+    put_u8(out, 0);
+    put_u16(out, 11);
+    put_u32(out, requestor);
+    put_u32(out, 0);
+    put_u8(out, 31);
+    put_u8(out, 0);
+    put_u16(out, 0);
+    put_u32(out, time);
+    put_u32(out, requestor);
+    put_u32(out, selection);
+    put_u32(out, target);
+    put_u32(out, property);
+    put_u32(out, 0);
+    put_u32(out, 0);
+}

@@ -1,0 +1,41 @@
+//! A small deterministic hash (FNV-1a) for comparing simulation states.
+
+#[derive(Clone, Copy)]
+pub struct Hasher {
+    pub value: u64,
+}
+
+impl Hasher {
+    pub fn new() -> Hasher {
+        Hasher { value: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    pub fn write_u64(&mut self, x: u64) {
+        let mut shift: u32 = 0;
+        while shift < 64 {
+            self.value = (self.value ^ ((x >> shift) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3);
+            shift = shift.saturating_add(8);
+        }
+    }
+
+    pub fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+
+    pub fn write_bool(&mut self, x: bool) {
+        self.write_u64(if x { 1 } else { 0 });
+    }
+
+    pub fn write_f32(&mut self, x: f32) {
+        self.write_u64(x.to_bits() as u64);
+    }
+
+    pub fn finish(self) -> u64 {
+        self.value
+    }
+}
+
+/// A component or resource that takes part in `state_hash`.
+pub trait StateHash {
+    fn hash_state(&self, hasher: &mut Hasher);
+}

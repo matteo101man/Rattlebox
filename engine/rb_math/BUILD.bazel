@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_math",
+    deps = ["//rb_lanes"],
+)
+
+rattle_test(
+    name = "rb_math_test",
+    size = "small",
+    crate = ":rb_math",
+)

@@ -1,0 +1,265 @@
+//! The state the screens show, and the rules that move between screens.
+
+use rb_input::ActionMap;
+use rb_input::event;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Title,
+    Settings,
+    Loading,
+    Duel,
+    Paused,
+    Victory,
+    Defeat,
+    /// The list of moves.
+    Moves,
+}
+
+/// What the player asked for. The game acts on it; the screen has already changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Load the house and start a match.
+    Begin,
+    OpenSettings,
+    /// Leave the settings.
+    Back,
+    Pause,
+    Resume,
+    /// The match again, from the first round.
+    Restart,
+    ToTitle,
+    Quit,
+    /// Something in `Model::settings` is new: a volume, a switch or a key.
+    SettingsChanged,
+    /// Load the house and practise: the rival does what `Model::drill` says.
+    Train,
+    OpenMoves,
+}
+
+/// The screen after a command. `from` is where the settings or the moves were opened.
+pub fn next_screen(screen: Screen, from: Screen, command: Command) -> Screen
+    ensures to_title { command ≡ types.model-Command.ToTitle → result ≡ types.model-Screen.Title }
+    ensures settings_opens { command ≡ types.model-Command.OpenSettings → result ≡ types.model-Screen.Settings }
+    ensures back_returns { command ≡ types.model-Command.Back → result ≡ from }
+    ensures changes_stay { command ≡ types.model-Command.SettingsChanged → result ≡ screen }
+{
+    match command {
+        Command::Begin => Screen::Loading,
+        Command::OpenSettings => Screen::Settings,
+        Command::Back => from,
+        Command::Pause => Screen::Paused,
+        Command::Resume => Screen::Duel,
+        Command::Restart => Screen::Duel,
+        Command::ToTitle => Screen::Title,
+        Command::Quit => screen,
+        Command::SettingsChanged => screen,
+        Command::Train => Screen::Loading,
+        Command::OpenMoves => Screen::Moves,
+    }
+}
+
+/// The actions whose keys can be changed. An action's number is its place here.
+pub const ACTIONS: [&str; 12] = [
+    "Forward", "Back", "Left", "Right", "Run", "Cut", "Heavy cut", "Thrust", "Kick", "Guard", "Step away", "Draw",
+];
+
+pub const FORWARD: u16 = 0;
+pub const BACKWARD: u16 = 1;
+pub const LEFT: u16 = 2;
+pub const RIGHT: u16 = 3;
+pub const RUN: u16 = 4;
+pub const CUT: u16 = 5;
+pub const HEAVY: u16 = 6;
+pub const THRUST: u16 = 7;
+pub const KICK: u16 = 8;
+pub const GUARD: u16 = 9;
+pub const DODGE: u16 = 10;
+pub const DRAW: u16 = 11;
+
+pub fn default_keys() -> ActionMap {
+    let mut map = ActionMap::new();
+    let codes: [u32; 12] = [
+        0x77, 0x73, 0x61, 0x64, event::SHIFT, event::MOUSE_LEFT, event::MOUSE_MIDDLE, 0x65, 0x66, event::MOUSE_RIGHT, event::SPACE,
+        0x72,
+    ];
+    let mut action: u16 = 0;
+    for code in codes {
+        map.bind(action, code);
+        action = action.saturating_add(1);
+    }
+    map
+}
+
+pub const DIFFICULTIES: [&str; 3] = ["Novice", "Adept", "Master"];
+pub const QUALITIES: [&str; 4] = ["Low", "Medium", "High", "Auto"];
+/// What the rival does in training.
+pub const DRILLS: [&str; 3] = ["Stands", "Guards", "Attacks"];
+
+#[derive(Drop)]
+pub struct Settings {
+    /// Volumes and look speed, from 0 to 1000.
+    pub master: u32,
+    pub music: u32,
+    pub effects: u32,
+    pub sensitivity: u32,
+    /// An index into `DIFFICULTIES`.
+    pub difficulty: u32,
+    pub blood: bool,
+    pub fullscreen: bool,
+    /// An index into `QUALITIES`.
+    pub quality: u32,
+    pub keys: ActionMap,
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings {
+            master: 800,
+            music: 600,
+            effects: 900,
+            sensitivity: 500,
+            difficulty: 1,
+            blood: false,
+            fullscreen: false,
+            quality: 3,
+            keys: default_keys(),
+        }
+    }
+}
+
+/// A word over the fight, shown for a moment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Callout {
+    Nothing,
+    Round,
+    Fight,
+    Parry,
+    GuardBroken,
+    Cut,
+    FinalBlow,
+}
+
+/// How long a word stays, in milliseconds.
+pub const CALLOUT_MILLIS: u32 = 1400;
+
+/// The word's opacity, of 1000, at an age in milliseconds: in at once, out over the last 400.
+pub fn callout_alpha(age: u32) -> u32
+    ensures { result ≤ 1000 }
+{
+    if age >= CALLOUT_MILLIS {
+        0
+    } else if age < 80 {
+        age.saturating_mul(12).min(1000)
+    } else {
+        (CALLOUT_MILLIS - age).min(400).saturating_mul(1000) / 400
+    }
+}
+
+/// The hints' opacity, of 1000, this long into a match: full for 7 seconds, gone after 9.
+pub fn hint_alpha(age: u32) -> u32
+    ensures { result ≤ 1000 }
+{
+    if age < 7000 {
+        1000
+    } else {
+        9000u32.saturating_sub(age).min(2000) / 2
+    }
+}
+
+/// What the duel's HUD shows. Health and posture are `rb_combat`'s, from 0 to 100.
+#[derive(Clone, Copy)]
+pub struct Hud {
+    pub health: u32,
+    pub rival_health: u32,
+    pub posture: u32,
+    pub rival_posture: u32,
+    pub wins: u32,
+    pub rival_wins: u32,
+    pub rounds_to_win: u32,
+    pub round: u32,
+    /// Blades are locked; `lock_share` is the player's side of the struggle, from 0 to 1000.
+    pub locked: bool,
+    pub lock_share: u32,
+    pub callout: Callout,
+    pub callout_age: u32,
+    /// Since the match began.
+    pub age: u32,
+}
+
+impl Hud {
+    pub fn new() -> Hud {
+        Hud {
+            health: 100,
+            rival_health: 100,
+            posture: 0,
+            rival_posture: 0,
+            wins: 0,
+            rival_wins: 0,
+            rounds_to_win: 2,
+            round: 1,
+            locked: false,
+            lock_share: 500,
+            callout: Callout::Nothing,
+            callout_age: 0,
+            age: 0,
+        }
+    }
+
+    pub fn call(&mut self, callout: Callout) {
+        self.callout = callout;
+        self.callout_age = 0;
+    }
+}
+
+#[derive(Drop)]
+pub struct Model {
+    pub screen: Screen,
+    /// Where the settings were opened from.
+    pub from: Screen,
+    pub settings: Settings,
+    pub hud: Hud,
+    /// Loading, from 0 to 1000.
+    pub loading: u32,
+    /// Black over everything, from 0 to 1000, for the game's own fades.
+    pub fade: u32,
+    /// The match is practice.
+    pub training: bool,
+    /// An index into `DRILLS`.
+    pub drill: u32,
+    pub player_name: &'static str,
+    pub rival_name: &'static str,
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model {
+            screen: Screen::Title,
+            from: Screen::Title,
+            settings: Settings::new(),
+            hud: Hud::new(),
+            loading: 0,
+            fade: 0,
+            training: false,
+            drill: 0,
+            player_name: "Ren",
+            rival_name: "Kurogane",
+        }
+    }
+
+    /// Takes a command: notes where the settings were opened from, and changes the screen.
+    pub fn apply(&mut self, command: Command) {
+        if command == Command::OpenSettings || command == Command::OpenMoves {
+            self.from = self.screen;
+        }
+        if command == Command::Restart || command == Command::Begin || command == Command::Train {
+            self.hud = Hud::new();
+        }
+        if command == Command::Begin {
+            self.training = false;
+        } else if command == Command::Train {
+            self.training = true;
+        }
+        self.screen = next_screen(self.screen, self.from, command);
+    }
+}

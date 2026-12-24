@@ -1,0 +1,340 @@
+//! What a glTF file holds beyond `rb_data::Model`: cameras, punctual lights (KHR_lights_punctual), the
+//! application data in `extras`, and morph targets with their weight animations.
+
+use std::vec::Vec;
+
+use rb_codec::json::{self, Value};
+use rb_data::{Mesh, Model, Vertex};
+use rb_math::Vec3;
+
+use crate::accessor::{access, item, number};
+use crate::{Error, glb, model};
+
+#[derive(Clone, Copy)]
+pub enum Projection {
+    /// Vertical field of view in radians; `aspect` is width over height if the file fixes it, `far` is absent
+    /// for an infinite one.
+    Perspective { fov_y: f32, aspect: Option<f32>, near: f32, far: Option<f32> },
+    /// Half the width and half the height of the view.
+    Orthographic { x_mag: f32, y_mag: f32, near: f32, far: f32 },
+}
+
+/// A camera on a node: it looks along the node's -Z, with +Y up.
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub node: u32,
+    pub projection: Projection,
+}
+
+#[derive(Clone, Copy)]
+pub enum LightKind {
+    Directional,
+    Point,
+    /// Angles from the axis, in radians.
+    Spot { inner: f32, outer: f32 },
+}
+
+/// A light on a node: it shines along the node's -Z. Intensity is in candela, or lux for a directional one.
+#[derive(Clone, Copy)]
+pub struct Light {
+    pub node: u32,
+    pub kind: LightKind,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: Option<f32>,
+}
+
+/// One morph target: what it adds to each vertex of the mesh at weight 1. Both are as long as the mesh.
+#[derive(Drop)]
+pub struct Target {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+}
+
+#[derive(Drop)]
+pub struct Morphs {
+    pub mesh: u32,
+    pub targets: Vec<Target>,
+    /// The weights when nothing animates them.
+    pub weights: Vec<f32>,
+}
+
+/// The animation of the morph weights of a node's mesh in clip `clip`: for each time, one weight a target.
+#[derive(Drop)]
+pub struct WeightTrack {
+    pub clip: u32,
+    pub node: u32,
+    pub times: Vec<f32>,
+    pub values: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct Scene {
+    pub model: Model,
+    pub cameras: Vec<Camera>,
+    pub lights: Vec<Light>,
+    pub morphs: Vec<Morphs>,
+    pub weight_tracks: Vec<WeightTrack>,
+    root: Value,
+    /// For each node of the model, its number in the file.
+    source: Vec<u32>,
+}
+
+impl Scene {
+    /// The `extras` of a node of the model, as the file has them.
+    pub fn extras(&self, node: u32) -> Option<&Value> {
+        let &old = self.source.as_slice().get(node as usize)?;
+        self.root.get("nodes")?.at(old as usize)?.get("extras")
+    }
+}
+
+fn float_or(v: &Value, key: &str, default: f32) -> f32 {
+    match v.get(key).and_then(|x: &Value| -> Option<f32> { x.as_f32() }) {
+        Some(f) => f,
+        None => default,
+    }
+}
+
+fn maybe(v: &Value, key: &str) -> Option<f32> {
+    v.get(key)?.as_f32()
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.get(key) {
+        Some(x) => x.items(),
+        None => &[],
+    }
+}
+
+fn camera(root: &Value, i: usize, node: u32) -> Result<Camera, Error> {
+    let c = item(root, "cameras", i)?;
+    let projection = if let Some(p) = c.get("perspective") {
+        Projection::Perspective {
+            fov_y: float_or(p, "yfov", 1.0),
+            aspect: maybe(p, "aspectRatio"),
+            near: float_or(p, "znear", 0.1),
+            far: maybe(p, "zfar"),
+        }
+    } else if let Some(p) = c.get("orthographic") {
+        Projection::Orthographic {
+            x_mag: float_or(p, "xmag", 1.0),
+            y_mag: float_or(p, "ymag", 1.0),
+            near: float_or(p, "znear", 0.1),
+            far: float_or(p, "zfar", 1000.0),
+        }
+    } else {
+        return Err(Error::Invalid("a camera without a projection"));
+    };
+    Ok(Camera { node, projection })
+}
+
+fn light(root: &Value, i: usize, node: u32) -> Result<Light, Error> {
+    let Some(table) = root.get("extensions").and_then(|e: &Value| -> Option<&Value> { e.get("KHR_lights_punctual") })
+    else {
+        return Err(Error::Invalid("a light without the lights table"))
+    };
+    let l = item(table, "lights", i)?;
+    let kind = match l.get("type").and_then(|t: &Value| -> Option<&[u8]> { t.as_bytes() }) {
+        Some(t) => {
+            if t == b"directional" {
+                LightKind::Directional
+            } else if t == b"point" {
+                LightKind::Point
+            } else if t == b"spot" {
+                match l.get("spot") {
+                    Some(s) => LightKind::Spot {
+                        inner: float_or(s, "innerConeAngle", 0.0),
+                        outer: float_or(s, "outerConeAngle", 0.7853982),
+                    },
+                    None => LightKind::Spot { inner: 0.0, outer: 0.7853982 },
+                }
+            } else {
+                return Err(Error::Invalid("a light of unknown type"));
+            }
+        }
+        None => return Err(Error::Invalid("a light without a type")),
+    };
+    let mut color = [1.0f32; 3];
+    for (o, v) in color.iter_mut().zip(list(l, "color")) {
+        if let Some(f) = v.as_f32() {
+            *o = f;
+        }
+    }
+    Ok(Light { node, kind, color, intensity: float_or(l, "intensity", 1.0), range: maybe(l, "range") })
+}
+
+/// Appends the deltas of attribute `name` of target `t`, `count` of them; zeros if the primitive lacks it.
+fn deltas(root: &Value, bin: &[u8], t: Option<&Value>, name: &str, count: usize, out: &mut Vec<[f32; 3]>)
+    -> Result<(), Error>
+{
+    let index = match t {
+        Some(t) => number(t, name),
+        None => None,
+    };
+    match index {
+        Some(i) => {
+            let a = access(root, bin, i)?;
+            if a.count != count || a.components != 3 {
+                return Err(Error::Invalid("morph target of the wrong size"));
+            }
+            for v in 0..count {
+                out.push(a.get::<3>(v));
+            }
+        }
+        None => {
+            for _ in 0..count {
+                out.push([0.0; 3]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The most morph deltas of a file together.
+const MAX_DELTAS: usize = 1 << 24;
+
+fn morphs(root: &Value, bin: &[u8], meshes: &[Mesh]) -> Result<Vec<Morphs>, Error> {
+    let mut out: Vec<Morphs> = Vec::new();
+    let mut total = 0usize;
+    for (i, m) in list(root, "meshes").iter().enumerate() {
+        let primitives = list(m, "primitives");
+        let mut count = 0usize;
+        for p in primitives {
+            count = count.max(list(p, "targets").len());
+        }
+        if count == 0 {
+            continue;
+        }
+        let Some(mesh) = meshes.get(i) else { return Err(Error::Invalid("mesh index")) };
+        total = total.saturating_add(count.saturating_mul(mesh.vertices.len()));
+        if count > 256 || total > MAX_DELTAS {
+            return Err(Error::Invalid("too many morph targets"));
+        }
+        let mut targets: Vec<Target> = Vec::new();
+        for t in 0..count {
+            let mut positions: Vec<[f32; 3]> = Vec::new();
+            let mut normals: Vec<[f32; 3]> = Vec::new();
+            for p in primitives {
+                let Some(position) = p.get("attributes").and_then(|a: &Value| -> Option<&Value> { a.get("POSITION") })
+                else {
+                    return Err(Error::Invalid("primitive without positions"))
+                };
+                let Some(position) = position.as_u32() else { return Err(Error::Invalid("positions")) };
+                let n = access(root, bin, position as usize)?.count;
+                let target = list(p, "targets").get(t);
+                deltas(root, bin, target, "POSITION", n, &mut positions)?;
+                deltas(root, bin, target, "NORMAL", n, &mut normals)?;
+            }
+            targets.push(Target { positions, normals });
+        }
+        let mut weights: Vec<f32> = Vec::new();
+        let given = list(m, "weights");
+        for t in 0..count {
+            weights.push(match given.get(t).and_then(|w: &Value| -> Option<f32> { w.as_f32() }) {
+                Some(w) => w,
+                None => 0.0,
+            });
+        }
+        out.push(Morphs { mesh: (i & 0xffff_ffff) as u32, targets, weights });
+    }
+    Ok(out)
+}
+
+/// The "weights" channels, which `Model`'s clips do not carry. A cubic spline keeps its values only.
+fn weight_tracks(root: &Value, bin: &[u8], place: &[u32]) -> Result<Vec<WeightTrack>, Error> {
+    let mut out: Vec<WeightTrack> = Vec::new();
+    let mut total = 0usize;
+    for (c, a) in list(root, "animations").iter().enumerate() {
+        for channel in list(a, "channels") {
+            let Some(target) = channel.get("target") else { continue };
+            if target.get("path").and_then(|p: &Value| -> Option<&[u8]> { p.as_bytes() }) != Some(b"weights") {
+                continue;
+            }
+            let (Some(node), Some(s)) = (number(target, "node"), number(channel, "sampler")) else {
+                return Err(Error::Invalid("weights channel"))
+            };
+            let sampler = item(a, "samplers", s)?;
+            let (Some(input), Some(output)) = (number(sampler, "input"), number(sampler, "output")) else {
+                return Err(Error::Invalid("sampler"))
+            };
+            let cubic = sampler.get("interpolation").and_then(|m: &Value| -> Option<&[u8]> { m.as_bytes() })
+                == Some(b"CUBICSPLINE");
+            let input = access(root, bin, input)?;
+            let output = access(root, bin, output)?;
+            let groups = if cubic { 3usize } else { 1 };
+            let per = output.count / input.count.saturating_mul(groups).max(1);
+            if per == 0 || per.saturating_mul(input.count).saturating_mul(groups) != output.count {
+                return Err(Error::Invalid("weights and times differ in number"));
+            }
+            total = total.saturating_add(output.count);
+            if total > MAX_DELTAS {
+                return Err(Error::Invalid("too many keys"));
+            }
+            let all = output.floats(1)?;
+            let mut values: Vec<f32> = Vec::new();
+            let skip = if cubic { per } else { 0 };
+            for k in 0..input.count {
+                let start = k.saturating_mul(per).saturating_mul(groups).saturating_add(skip);
+                if let Some(v) = all.as_slice().get(start..start.saturating_add(per)) {
+                    values.extend_from_slice(v);
+                }
+            }
+            let Some(&node) = place.get(node) else { return Err(Error::Invalid("node index")) };
+            out.push(WeightTrack { clip: (c & 0xffff_ffff) as u32, node, times: input.floats(1)?, values });
+        }
+    }
+    Ok(out)
+}
+
+/// The vertices of `mesh` with each target of `morphs` added by its weight. Normals are made unit again.
+pub fn morph(mesh: &Mesh, morphs: &Morphs, weights: &[f32], out: &mut Vec<Vertex>) {
+    out.clear();
+    for &v in mesh.vertices.as_slice() {
+        out.push(v);
+    }
+    for (target, &w) in morphs.targets.as_slice().iter().zip(weights) {
+        if w == 0.0 {
+            continue;
+        }
+        for ((v, p), n) in out.iter_mut().zip(target.positions.as_slice()).zip(target.normals.as_slice()) {
+            v.position = (Vec3::from_array(v.position) + Vec3::from_array(*p).scale(w)).to_array();
+            v.normal = (Vec3::from_array(v.normal) + Vec3::from_array(*n).scale(w)).to_array();
+        }
+    }
+    for v in out.iter_mut() {
+        v.normal = Vec3::from_array(v.normal).normalize().to_array();
+    }
+}
+
+/// A GLB file's bytes as `load_glb` reads them, with what `Model` has no room for.
+pub fn load_scene(data: &[u8]) -> Result<Scene, Error> {
+    let loaded = model::load_glb(data)?;
+    let parts = glb::split(data)?;
+    let root = json::parse(parts.json)?;
+    let bin = parts.bin;
+    let model::Tree { place, .. } = model::tree(&root)?;
+    let mut source: Vec<u32> = Vec::new();
+    for _ in 0..place.len() {
+        source.push(0);
+    }
+    for (old, &new) in place.as_slice().iter().enumerate() {
+        if let Some(slot) = source.as_mut_slice().get_mut(new as usize) {
+            *slot = (old & 0xffff_ffff) as u32;
+        }
+    }
+    let mut cameras: Vec<Camera> = Vec::new();
+    let mut lights: Vec<Light> = Vec::new();
+    for (old, n) in list(&root, "nodes").iter().enumerate() {
+        let Some(&node) = place.as_slice().get(old) else { return Err(Error::Invalid("node index")) };
+        if let Some(c) = number(n, "camera") {
+            cameras.push(camera(&root, c, node)?);
+        }
+        let on_node = n.get("extensions").and_then(|e: &Value| -> Option<&Value> { e.get("KHR_lights_punctual") });
+        if let Some(l) = on_node.and_then(|e: &Value| -> Option<usize> { number(e, "light") }) {
+            lights.push(light(&root, l, node)?);
+        }
+    }
+    let morphs = morphs(&root, bin, loaded.meshes.as_slice())?;
+    let weight_tracks = weight_tracks(&root, bin, place.as_slice())?;
+    Ok(Scene { model: loaded, cameras, lights, morphs, weight_tracks, root, source })
+}

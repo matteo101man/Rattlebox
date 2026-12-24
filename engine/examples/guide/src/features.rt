@@ -1,0 +1,272 @@
+//! The features of rb_ecs, rb_app, rb_transform and rb_tasks that the first guide world does not use.
+
+// [f_imports]
+use rb_app::diagnostics::{Level, Log, Store};
+use rb_app::{App, Computed, Label, Stage, StateValue, SubState, TimedWorld, Time, system, timed_world};
+use rb_ecs::{ChildOf, Entity, Observers, StateHash, Hasher, entity_event, par_query, query, trigger_at, world};
+use rb_math::{Quat, Vec3};
+use rb_tasks::{Job, Pool, Task, spawn};
+use rb_transform::{GlobalTransform, Transform, global_of, propagate_changed};
+// [end]
+
+// [f_types]
+#[derive(Clone, Copy, Drop)]
+pub struct Speed(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Armor(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Fighter(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frozen;
+
+/// A global event. You can also queue it as a command.
+#[derive(Clone, Copy, Drop)]
+pub struct Heal(pub Entity);
+
+/// An entity event. It moves up the parents while `going` is true.
+#[derive(Clone, Copy, Drop)]
+pub struct Blow {
+    pub going: bool,
+    pub force: u32,
+}
+// [end]
+
+impl StateHash for Fighter {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_u32(self.0);
+    }
+}
+
+// [f_hooks]
+fn light_armor() -> Armor {
+    Armor(1)
+}
+
+fn health_replaced(world: &mut World, _entity: Entity) {
+    world.replaced = world.replaced.saturating_add(1);
+}
+
+fn fighter_despawned(world: &mut World, _entity: Entity) {
+    world.lost = world.lost.saturating_add(1);
+}
+
+fn heal(world: &mut World, event: &Heal) {
+    if let Some(fighter) = world.fighter.get_mut(event.0) {
+        fighter.0 = fighter.0.saturating_add(10);
+    }
+}
+// [end]
+
+// [f_world]
+world! {
+    pub struct World {
+        components {
+            fighter: Fighter [require: light_armor, on_replace: health_replaced, on_despawn: fighter_despawned],
+            armor: Armor,
+            speed: Speed,
+            frozen: Frozen,
+            transform: Transform,
+            global: GlobalTransform,
+        }
+        resources {
+            time: Time,
+            blows: Observers<World, Blow>,
+            replaced: u32,
+            lost: u32,
+        }
+        messages { }
+        events { Heal => [heal], }
+        hashed { fighter, }
+    }
+}
+
+timed_world!(World, time);
+entity_event!(World, Blow, blows, |blow| blow.going);
+// [end]
+
+pub fn new_world() -> World {
+    World::new(Time::new(), Observers::new(), 0, 0)
+}
+
+// [f_queries]
+/// The sum of the speeds. An entity without a speed counts as 1.
+pub fn total_speed(world: &mut World) -> u32 {
+    let mut total: u32 = 0;
+    query!(world, (entity, f: ref fighter, s: opt_ref speed) {
+        total = total.saturating_add(match s {
+            Some(speed) => speed.0,
+            None => 1,
+        });
+    });
+    total
+}
+
+/// Counts the fighters that are slow or cannot move.
+pub fn held_back(world: &mut World) -> u32 {
+    let mut count: u32 = 0;
+    query!(world, (entity, f: ref fighter) filter(or(with speed, with frozen)) {
+        count = count.saturating_add(1);
+    });
+    count
+}
+// [end]
+
+// [f_par_query]
+/// Writes one column and reads one column, on four threads.
+pub fn run_speeds(world: &mut World) {
+    par_query!(world, 4, (entity, f: mut fighter, s: ref speed) {
+        f.0 = f.0.saturating_add(s.0);
+    });
+}
+// [end]
+
+// [f_observers]
+fn soak(world: &mut World, target: Entity, blow: &mut Blow) {
+    let armor = match world.armor.get(target) {
+        Some(armor) => armor.0,
+        None => 0,
+    };
+    blow.force = blow.force.saturating_sub(armor);
+}
+
+fn wound(world: &mut World, target: Entity, blow: &mut Blow) {
+    if let Some(fighter) = world.fighter.get_mut(target) {
+        fighter.0 = fighter.0.saturating_sub(blow.force);
+        blow.going = false;
+    }
+}
+
+/// The blow starts on the shield. Its parent is the fighter.
+pub fn strike(world: &mut World, fighter: Entity, shield: Entity, force: u32) {
+    world.blows.add(shield, soak);
+    world.blows.add(fighter, wound);
+    trigger_at(world, shield, Blow { going: true, force });
+}
+// [end]
+
+// [f_commands]
+/// A queued event is a custom command. It runs when the queue is applied.
+pub fn ask_heal(world: &mut World, entity: Entity) {
+    world.commands.trigger(Heal(entity));
+}
+// [end]
+
+// [f_order]
+const INPUT: Label = Label(10);
+const MOVEMENT: Label = Label(11);
+const SPEED_DATA: u32 = 1;
+
+fn read_keys(_world: &mut World) {}
+fn choose(_world: &mut World) {}
+fn walk(_world: &mut World) {}
+fn animate(_world: &mut World) {}
+
+fn alive(world: &World) -> bool {
+    world.lost < 3
+}
+
+pub fn order(app: &mut App<World>) {
+    let mut first = Vec::new();
+    first.push(system(read_keys).label(INPUT));
+    first.push(system(choose).label(INPUT).writes(SPEED_DATA));
+    app.chain(Stage::Update, first);
+    app.add(Stage::Update, system(walk).label(MOVEMENT).reads(SPEED_DATA));
+    app.add(Stage::Update, system(animate).reads(SPEED_DATA));
+    app.set_before(Stage::Update, INPUT, MOVEMENT);
+    app.set_run_if(Stage::Update, MOVEMENT, alive);
+}
+// [end]
+
+// [f_states]
+#[derive(Clone, Copy, Drop)]
+pub enum Mode {
+    Calm,
+    Danger,
+}
+
+impl StateValue for Mode {
+    fn code(self) -> u32 {
+        match self {
+            Mode::Calm => 0,
+            Mode::Danger => 1,
+        }
+    }
+}
+
+/// A computed state follows the data. A sub state exists only while its parent state permits it.
+pub fn update_modes(mode: &mut Computed<Mode>, aim: &mut SubState<Mode>, health: u32) {
+    let next = if health < 30 { Mode::Danger } else { Mode::Calm };
+    let _ = mode.apply(Some(next));
+    let _ = aim.apply(mode.is(Mode::Danger), Mode::Calm);
+}
+// [end]
+
+// [f_diagnostics]
+const FRAME_NS: u32 = 1;
+
+pub fn record(log: &mut Log, store: &mut Store, frame: u64, frame_ns: u64) {
+    store.record(FRAME_NS, frame_ns);
+    if frame_ns > 33_000_000 {
+        log.write(Level::Warn, frame, "slow frame");
+    }
+}
+// [end]
+
+// [f_transform]
+pub fn transforms(world: &mut World) {
+    propagate_changed(&world.child_of, &world.children, &world.transform, &mut world.global, world.last_run);
+}
+
+/// Moves `child` below `parent` and keeps its place in the world.
+pub fn keep_place(world: &mut World, child: Entity, parent: Entity) {
+    let child_now = global_of(&world.child_of, &world.transform, child);
+    let parent_now = global_of(&world.child_of, &world.transform, parent);
+    if let (Some(c), Some(p)) = (child_now, parent_now) {
+        let local = Transform::relative_to(c.compute_transform(), p.compute_transform());
+        if world.set_parent(child, parent) {
+            let _ = world.insert(child, local);
+        }
+    }
+}
+
+pub fn orbit(transform: &mut Transform, center: Vec3, angle: f32) {
+    transform.rotate_around(center, Quat::from_yaw(angle));
+    transform.rotate_local_x(0.1);
+}
+// [end]
+
+// [f_pool]
+/// A job owns its data. It moves to a worker and comes back.
+#[derive(Drop)]
+pub struct Sum {
+    pub values: Vec<u32>,
+    pub total: u32,
+}
+
+impl Job for Sum {
+    fn run(&mut self) {
+        let mut total: u32 = 0;
+        for &value in self.values.as_slice() {
+            total = total.saturating_add(value);
+        }
+        self.total = total;
+    }
+}
+
+/// Keep the pool between frames. Call `shutdown` when you do not need it.
+pub fn sum_all(pool: &mut Pool<Sum>, jobs: Vec<Sum>) -> Vec<Sum> {
+    pool.run(jobs)
+}
+
+fn slow_answer() -> u32 {
+    42
+}
+
+/// Starts work that the game loop polls with `is_finished` and `take`.
+pub fn start_loading() -> Task<u32> {
+    spawn(slow_answer)
+}
+// [end]

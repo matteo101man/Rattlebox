@@ -1,0 +1,540 @@
+//! The UI gallery.
+//!
+//! `ui_gallery shots DIR` draws each screen at 1920x1080 without a GPU and writes PNG files.
+//! `run.sh window` shows the screens on the GPU at 1920x1080: keys 1 to 4 choose, arrows, Enter and the mouse
+//! work, F11 is fullscreen, Escape leaves. `run.sh tour` cycles them and prints frame times. `run.sh compare`
+//! draws each screen on the GPU and in software and says how far apart the pictures are.
+
+#![targets("x86_64-linux")]
+
+mod gpu;
+mod screens;
+mod world;
+
+use rb_input::event::{self, from_event};
+use rb_input::InputState;
+use rb_platform::{Clock, Event, Window};
+use rb_duel_ui::{Callout, Command, Front, Model, Screen, backdrop};
+use rb_render::UiList;
+use rb_text::Text;
+use rb_ui::soft::{self, Texture};
+use rb_ui::{Ui, UiEvent};
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut args = std::env::args();
+    let _program = args.next();
+    let word = match args.next() {
+        Some(m) => m,
+        None => std::string::String::new(),
+    };
+    let mode = word.as_bytes();
+    let first = args.next();
+    let second = args.next();
+    let third = args.next();
+    let result = if mode == b"check" {
+        check()
+    } else if mode == b"shots" {
+        match first {
+            Some(dir) => shots(dir.as_str()),
+            None => usage(),
+        }
+    } else if mode == b"window" || mode == b"tour" {
+        let seconds = match second {
+            Some(t) => number(t.as_bytes()),
+            None => 3600,
+        };
+        match first {
+            Some(socket) => window(socket.as_str(), seconds, mode == b"tour"),
+            None => usage(),
+        }
+    } else if mode == b"compare" {
+        match first {
+            Some(socket) => match second {
+                Some(dir) => compare(socket.as_str(), dir.as_str()),
+                None => usage(),
+            },
+            None => usage(),
+        }
+    } else {
+        usage()
+    };
+    let _ = third;
+    if let Err(e) = result {
+        println!("error: {}", e);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn usage() -> std::io::Result<()> {
+    println!("usage: ui_gallery shots DIR | check | window SOCKET [SECONDS] | tour SOCKET [SECONDS] | compare SOCKET DIR");
+    println!("run.sh starts the GPU host and passes SOCKET");
+    Ok(())
+}
+
+fn number(text: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
+        }
+    }
+    n
+}
+
+
+#[unconfined]
+#[partial]
+fn save(dir: &str, name: &str, frame: &soft::Frame) -> std::io::Result<()> {
+    let rgba = frame.rgba();
+    match rb_codec::png::encode_rgba8(frame.width, frame.height, rgba.as_slice(), 3) {
+        Ok(png) => std::fs::write(format!("{}/{}.png", dir, name), png),
+        Err(_) => {
+            println!("could not encode {}", name);
+            Ok(())
+        }
+    }
+}
+
+
+fn nothing() -> Texture {
+    Texture { width: 1, height: 1, pixels: vec![0; 4] }
+}
+
+/// Moves the focus to the `steps`-th choice and lets the highlight finish.
+#[unconfined]
+#[partial]
+fn choose(ui: &mut Ui, text: &mut Text, steps: u32) {
+    ui.layout(text, 1920, 1080);
+    ui.animate(1000);
+    ui.animate(1000);
+    let mut input = InputState::new();
+    let mut k: u32 = 0;
+    while k < steps {
+        input.begin_frame();
+        input.feed(rb_input::Input::Up(event::DOWN));
+        input.feed(rb_input::Input::Down(event::DOWN));
+        let _events = ui.update(&input, 16);
+        k = k + 1;
+    }
+    ui.animate(1000);
+}
+
+/// What the game looks like at a moment, for the pictures.
+fn posed(number: u32) -> (Model, &'static str) {
+    let mut model = Model::new();
+    let name = if number == 0 {
+        "title"
+    } else if number == 1 {
+        model.screen = Screen::Settings;
+        "settings"
+    } else if number == 2 {
+        model.screen = Screen::Loading;
+        model.loading = 640;
+        "loading"
+    } else if number == 3 {
+        model.screen = Screen::Duel;
+        model.hud.health = 72;
+        model.hud.rival_health = 64;
+        model.hud.posture = 38;
+        model.hud.rival_posture = 86;
+        model.hud.wins = 1;
+        model.hud.call(Callout::Parry);
+        model.hud.callout_age = 500;
+        model.hud.age = 1000;
+        "hud"
+    } else if number == 4 {
+        model.screen = Screen::Duel;
+        model.hud.locked = true;
+        model.hud.lock_share = 620;
+        model.hud.age = 20000;
+        "lock"
+    } else if number == 5 {
+        model.screen = Screen::Paused;
+        "pause"
+    } else if number == 6 {
+        model.screen = Screen::Victory;
+        model.hud.wins = 2;
+        model.hud.rival_wins = 1;
+        "victory"
+    } else {
+        model.screen = Screen::Defeat;
+        model.hud.rival_wins = 2;
+        "defeat"
+    };
+    (model, name)
+}
+
+const POSES: u32 = 8;
+
+/// The title and the menus have the painted night behind them, the duel the painted room.
+fn backdrop_of(model: &Model) -> bool {
+    match model.screen {
+        Screen::Title | Screen::Settings | Screen::Loading | Screen::Moves => false,
+        Screen::Duel | Screen::Paused | Screen::Victory | Screen::Defeat => true,
+    }
+}
+
+/// Settles a posed screen (entrances, fades, a focused choice) and fills the list, with the backdrop as
+/// texture 2.
+#[unconfined]
+#[partial]
+fn compose(number: u32, text: &mut Text, list: &mut UiList) -> (&'static str, bool) {
+    let (mut model, name) = posed(number);
+    let mut front = Front::new();
+    front.draw(&model, text, list, 1920, 1080, Some(gpu::BACKDROP));
+    let mut input = InputState::new();
+    if model.screen != Screen::Duel {
+        input.begin_frame();
+        input.feed(rb_input::Input::Down(event::DOWN));
+        let _commands = front.frame(&mut model, &mut input, 16);
+    }
+    front.ui.animate(1000);
+    front.ui.animate(1000);
+    front.draw(&model, text, list, 1920, 1080, Some(gpu::BACKDROP));
+    (name, backdrop_of(&model))
+}
+
+/// Draws a list in software with these backdrops, and saves it.
+#[unconfined]
+#[partial]
+fn picture(dir: &str, name: &str, text: &Text, list: &UiList, backdrop: Texture) -> std::io::Result<()> {
+    let mut textures = Vec::new();
+    textures.push(Texture { width: text.atlas.width, height: text.atlas.height, pixels: rb_ui::atlas_rgba(text) });
+    textures.push(backdrop);
+    let mut frame = soft::Frame::new(1920, 1080);
+    let clock = Clock::start();
+    soft::draw(&mut frame, list, textures.as_slice());
+    println!("{}: {} quads, {} us in software", name, list.len(), clock.micros());
+    save(dir, name, &frame)
+}
+
+/// The toolkit's own pages.
+#[unconfined]
+#[partial]
+fn page(number: u32, text: &mut Text, list: &mut UiList) -> &'static str {
+    let (mut ui, name) = if number == 0 {
+        let (mut ui, hurt) = screens::widgets();
+        choose(&mut ui, text, 2);
+        ui.set_value(hurt, 850);
+        ui.animate(1000);
+        ui.set_value(hurt, 520);
+        (ui, "widgets")
+    } else if number == 1 {
+        (screens::font_sheet(), "font")
+    } else {
+        (screens::kanji_sheet(), "kanji")
+    };
+    ui.layout(text, 1920, 1080);
+    list.clear();
+    ui.draw(text, list);
+    name
+}
+
+#[unconfined]
+#[partial]
+fn shots(dir: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut text = Text::new(2048, 2048);
+    let mut list = UiList::new();
+    for number in 0..POSES {
+        let (name, room) = compose(number, &mut text, &mut list);
+        picture(dir, name, &text, &list, if room { backdrop::room() } else { backdrop::gate_at_night() })?;
+    }
+    for number in 0..3 {
+        let name = page(number, &mut text, &mut list);
+        picture(dir, name, &text, &list, nothing())?;
+    }
+    list.clear();
+    world::scene(&mut text, &mut list);
+    picture(dir, "gizmos", &text, &list, nothing())
+}
+
+/// The game's screens at 1920x1080 on the GPU. With `tour` they follow each other and the HUD's bars
+/// move, and the frame times are printed.
+#[unconfined]
+#[partial]
+fn window(socket: &str, seconds: u32, tour: bool) -> std::io::Result<()> {
+    let (width, height): (u32, u32) = (1920, 1080);
+    let mut window = Window::open(1920, 1080, b"Rattlebox UI gallery")?;
+    let mut screen = match gpu::Screen::open(socket, window.id(), width, height) {
+        Some(s) => s,
+        None => {
+            println!("no GPU host at {}", socket);
+            return Ok(());
+        }
+    };
+    let mut text = Text::new(2048, 2048);
+    let night = backdrop::gate_at_night();
+    let room = backdrop::room();
+    // Both backdrops are uploaded once, so that changing screens costs nothing.
+    screen.texture(gpu::BACKDROP, &night);
+    screen.texture(gpu::BACKDROP + 1, &room);
+    let mut front = Front::new();
+    let mut model = Model::new();
+    let mut list = UiList::new();
+    let mut input = InputState::new();
+    let clock = Clock::start();
+    let mut last = clock.micros();
+    let start = last;
+    let mut frames: u64 = 0;
+    let mut worst: u64 = 0;
+    let mut work: u64 = 0;
+    let mut slow: u64 = 0;
+    let mut loading_since = start;
+    let mut part: u32 = 99;
+    let mut open = true;
+    while open && screen.gpu.alive && clock.micros().saturating_sub(start) < (seconds as u64).saturating_mul(1_000_000) {
+        input.begin_frame();
+        for &e in window.poll().as_slice() {
+            match e {
+                Event::Close => open = false,
+                _ => {}
+            }
+            if let Some(i) = from_event(e) {
+                input.feed(i);
+            }
+        }
+        let now = clock.micros();
+        let millis = (now.saturating_sub(last) / 1000).min(100) as u32;
+        last = now;
+        if tour {
+            let next = ((now.saturating_sub(start) / 1_500_000) % (POSES as u64)) as u32;
+            if next != part {
+                part = next;
+                let (posed_model, _name) = posed(part);
+                model = posed_model;
+            }
+            let beat = ((frames / 40) & 7) as u32;
+            if part == 3 {
+                model.hud.health = 100u32.saturating_sub(beat.saturating_mul(11));
+                model.hud.posture = beat.saturating_mul(14);
+            }
+        }
+        for &command in front.frame(&mut model, &mut input, millis).as_slice() {
+            match command {
+                Command::Begin => loading_since = now,
+                Command::Quit => open = false,
+                Command::SettingsChanged => window.set_fullscreen(model.settings.fullscreen)?,
+                _ => {}
+            }
+        }
+        // There is nothing to load here: the bar fills in a second and the duel begins.
+        if !tour && model.screen == Screen::Loading {
+            model.loading = (now.saturating_sub(loading_since) / 1000).min(1000) as u32;
+            if model.loading >= 1000 {
+                model.screen = Screen::Duel;
+                model.hud.call(Callout::Fight);
+            }
+        }
+        let behind = if backdrop_of(&model) { gpu::BACKDROP + 1 } else { gpu::BACKDROP };
+        front.draw(&model, &mut text, &mut list, width, height, Some(behind));
+        screen.draw(&mut text, &list);
+        work = work.saturating_add(clock.micros().saturating_sub(now));
+        screen.gpu.present();
+        let spent = clock.micros().saturating_sub(now);
+        if frames > 30 {
+            if spent > worst {
+                worst = spent;
+            }
+            if spent > 16_700 {
+                slow = slow.saturating_add(1);
+            }
+        }
+        frames = frames.saturating_add(1);
+    }
+    let total = clock.micros().saturating_sub(start).max(1);
+    let tenths = frames.saturating_mul(10_000_000) / total;
+    println!("frames {}  fps {}.{}  worst {} us  over 16.7 ms {}", frames, tenths / 10, tenths % 10, worst, slow);
+    println!("CPU mean per frame {} us", work / frames.max(1));
+    screen.gpu.finish();
+    if screen.gpu.errors > 0 {
+        println!("{} errors from the host", screen.gpu.errors);
+    }
+    Ok(())
+}
+
+/// One list through the GPU and through the software compositor: both pictures, and how far apart they are.
+#[unconfined]
+#[partial]
+fn compare_one(dir: &str, name: &str, text: &mut Text, list: &UiList, screen: &mut gpu::Screen, backdrop: Texture)
+    -> std::io::Result<bool>
+{
+    screen.texture(gpu::BACKDROP, &backdrop);
+    screen.draw(text, list);
+    screen.gpu.present();
+    screen.draw(text, list);
+    let capture = screen.gpu.present_and_capture();
+    let rgba = gpu::upright(capture.as_slice(), screen.width, screen.height);
+    if let Ok(png) = rb_codec::png::encode_rgba8(screen.width, screen.height, rgba.as_slice(), 3) {
+        std::fs::write(format!("{}/{}_gpu.png", dir, name), png)?;
+    }
+    let mut textures = Vec::new();
+    textures.push(Texture { width: text.atlas.width, height: text.atlas.height, pixels: rb_ui::atlas_rgba(text) });
+    textures.push(backdrop);
+    let mut frame = soft::Frame::new(screen.width, screen.height);
+    soft::draw(&mut frame, list, textures.as_slice());
+    save(dir, name, &frame)?;
+    let (mean, far) = gpu::difference(capture.as_slice(), frame.pixels.as_slice(), screen.width, screen.height);
+    let good = mean <= 1500 && far <= 5;
+    println!("{}: mean difference {}/1000 of a step, {}/1000 of pixels differ by more than 16: {}", name, mean, far,
+        if good { "same" } else { "DIFFERENT" });
+    Ok(good)
+}
+
+#[unconfined]
+#[partial]
+fn compare(socket: &str, dir: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let window = Window::open(1920, 1080, b"Rattlebox UI compare")?;
+    let mut screen = match gpu::Screen::open(socket, window.id(), 1920, 1080) {
+        Some(s) => s,
+        None => {
+            println!("no GPU host at {}", socket);
+            std::process::exit(2);
+        }
+    };
+    let mut text = Text::new(2048, 2048);
+    let mut list = UiList::new();
+    let mut good = true;
+    for number in 0..POSES {
+        let (name, room) = compose(number, &mut text, &mut list);
+        let behind = if room { backdrop::room() } else { backdrop::gate_at_night() };
+        good = compare_one(dir, name, &mut text, &list, &mut screen, behind)? && good;
+    }
+    for number in 0..3 {
+        let name = page(number, &mut text, &mut list);
+        good = compare_one(dir, name, &mut text, &list, &mut screen, nothing())? && good;
+    }
+    screen.gpu.finish();
+    println!("host errors {}", screen.gpu.errors);
+    if !good || screen.gpu.errors > 0 {
+        std::process::exit(1);
+    }
+    println!("compare: ok");
+    Ok(())
+}
+
+/// Shows the icon, then tries fullscreen, back, and pointer capture, and prints what the server sends.
+#[unconfined]
+#[partial]
+fn check() -> std::io::Result<()> {
+    let mut window = Window::open(640, 360, b"Rattlebox window check")?;
+    match std::fs::read("assets/icon/rattlebox-64.png") {
+        Ok(bytes) => match rb_codec::png::decode(bytes.as_slice()) {
+            Ok(png) => {
+                let mut argb: Vec<u32> = Vec::new();
+                let mut i: usize = 0;
+                while i < png.pixels.len().min(65536) {
+                    let r = match png.pixels.get(i.saturating_add(0)) { Some(&v) => v as u32, None => 0 };
+                    let g = match png.pixels.get(i.saturating_add(1)) { Some(&v) => v as u32, None => 0 };
+                    let b = match png.pixels.get(i.saturating_add(2)) { Some(&v) => v as u32, None => 0 };
+                    let a = match png.pixels.get(i.saturating_add(3)) { Some(&v) => v as u32, None => 0 };
+                    argb.push((a << 24) | (r << 16) | (g << 8) | b);
+                    i = i.saturating_add(4);
+                }
+                window.set_icon(png.width.min(128) as u16, png.height.min(128) as u16, argb.as_slice())?;
+                println!("icon {}x{} sent", png.width, png.height);
+            }
+            Err(_) => println!("icon: bad png"),
+        },
+        Err(e) => println!("icon: {}", e),
+    }
+    settle(&mut window, "opened")?;
+    window.set_fullscreen(true)?;
+    settle(&mut window, "fullscreen on")?;
+    window.set_fullscreen(false)?;
+    settle(&mut window, "fullscreen off")?;
+    let held = window.capture_pointer(true)?;
+    println!("pointer captured {}", held);
+    settle(&mut window, "captured")?;
+    let held = window.capture_pointer(false)?;
+    println!("pointer captured {} after release", held);
+    settle(&mut window, "released")?;
+    clipboard_check(&mut window)?;
+    for shape in [1u8, 2, 3, 0] {
+        window.set_cursor_shape(shape)?;
+    }
+    println!("four cursor shapes set");
+    // Time for a script to send synthetic input.
+    for _round in [0u8, 1, 2, 3] {
+        settle(&mut window, "listening")?;
+    }
+    Ok(())
+}
+
+/// One window offers a text and a second one pastes it, through the server.
+#[unconfined]
+#[partial]
+fn clipboard_check(window: &mut Window) -> std::io::Result<()> {
+    let mut other = Window::open(320, 200, b"Rattlebox paste check")?;
+    let offered: &[u8] = "a duel at night \u{4f8d}".as_bytes();
+    window.set_clipboard(offered)?;
+    other.request_paste()?;
+    let clock = Clock::start();
+    while clock.micros() < 3_000_000 {
+        for &e in window.poll().as_slice() {
+            report(e);
+        }
+        for &e in other.poll().as_slice() {
+            report(e);
+        }
+        if let Some(got) = other.take_paste() {
+            println!("pasted {} bytes, the same as offered: {}", got.len(), got.as_slice() == offered);
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!("no paste came");
+    Ok(())
+}
+
+/// Server errors matter to the check; other events don't.
+#[unconfined]
+fn report(e: Event) {
+    if let Event::Error(code, opcode) = e {
+        println!("X error {} for request {}", code, opcode);
+    }
+}
+
+/// Presents grey frames for 0.7 s and prints the events that arrive.
+#[unconfined]
+#[partial]
+fn settle(window: &mut Window, what: &str) -> std::io::Result<()> {
+    println!("-- {}", what);
+    let mut size: (u16, u16) = (640, 360);
+    let mut frame = vec![0x0030_2820u32; 640 * 360];
+    let mut k: u32 = 0;
+    while k < 35 {
+        for &e in window.poll().as_slice() {
+            match e {
+                Event::Resize(w, h) => {
+                    println!("resize {}x{}", w, h);
+                    size = (w, h);
+                    frame = vec![0x0030_2820u32; (w as usize).saturating_mul(h as usize)];
+                }
+                Event::Focus(f) => println!("focus {}", f),
+                Event::MouseDelta(x, y) => println!("mouse delta {} {}", x, y),
+                Event::Close => println!("close"),
+                Event::KeyDown(k) => println!("key down {}", k),
+                Event::KeyUp(k) => println!("key up {}", k),
+                Event::Text(c) => println!("text {}", c),
+                Event::Wheel(x, y) => println!("wheel {} {}", x, y),
+                Event::ButtonDown(b, x, y) => println!("button {} down at {} {}", b, x, y),
+                Event::ButtonUp(b, _, _) => println!("button {} up", b),
+                Event::Motion(x, y) => println!("motion {} {}", x, y),
+                Event::Error(a, b) => println!("x11 error {} of request {}", a, b),
+            }
+        }
+        window.present(frame.as_slice(), size.0, size.1)?;
+        thread::sleep(Duration::from_millis(20));
+        k = k.saturating_add(1);
+    }
+    Ok(())
+}
+

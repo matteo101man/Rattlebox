@@ -1,0 +1,578 @@
+//! Audio packets: floor curves, residues, coupling, the inverse MDCT and the overlap of neighbouring blocks.
+
+use std::vec::Vec;
+
+use super::bits::{Bits, ilog};
+use super::codebook::{Book, R, r};
+use super::imdct::Plan;
+use super::setup::{Floor, Residue, Setup};
+use crate::Error;
+
+/// The curve's points, or `None` when the channel is silent in this block.
+fn floor_values(bits: &mut Bits<'_>, floor: &Floor, books: &[Book]) -> Result<Option<Vec<i32>>, Error> {
+    if !bits.bit()? {
+        return Ok(None);
+    }
+    let range: u32 = match floor.multiplier {
+        1 => 256,
+        2 => 128,
+        3 => 86,
+        _ => 64,
+    };
+    let width = ilog(range.wrapping_sub(1));
+    let mut ys: Vec<i32> = Vec::new();
+    for _ in 0..2 {
+        ys.push((bits.read(width)? & 0xff) as i32);
+    }
+    for &c in &floor.partitions {
+        let Some(class) = floor.classes.get(c) else { return Err(Error::Invalid) };
+        let mask = (1usize << (class.subclass_bits & 3)).wrapping_sub(1);
+        let mut value = 0usize;
+        if class.subclass_bits > 0 {
+            let Some(master) = books.get(class.master) else { return Err(Error::Invalid) };
+            value = master.decode(bits)?;
+        }
+        for _ in 0..class.dimensions {
+            let book = match class.books.get(value & mask) {
+                Some(&b) => b,
+                None => -1,
+            };
+            value >>= class.subclass_bits & 3;
+            let y = if book >= 0 {
+                let Some(book) = books.get((book & 0xffff) as usize) else { return Err(Error::Invalid) };
+                (book.decode(bits)? & 0xffff) as i32
+            } else {
+                0
+            };
+            ys.push(y);
+        }
+    }
+    Ok(Some(ys))
+}
+
+fn at(values: &[i32], i: usize) -> i32 {
+    match values.get(i) {
+        Some(&v) => v,
+        None => 0,
+    }
+}
+
+fn position(xs: &[u32], i: usize) -> i32 {
+    match xs.get(i) {
+        Some(&x) => (x & 0x1_ffff) as i32,
+        None => 0,
+    }
+}
+
+fn put(values: &mut [i32], i: usize, v: i32) {
+    if let Some(slot) = values.get_mut(i) {
+        *slot = v;
+    }
+}
+
+fn mark(flags: &mut [bool], i: usize) {
+    if let Some(slot) = flags.get_mut(i) {
+        *slot = true;
+    }
+}
+
+/// Multiplies `spectrum` by the line from (`x0`, `y0`) to (`x1`, `y1`), drawn in decibel steps.
+fn line(spectrum: &mut [R], db: &[R], x0: i32, y0: i32, x1: i32, y1: i32) {
+    let across = x1.wrapping_sub(x0);
+    if across <= 0 || x0 < 0 {
+        return;
+    }
+    let up = y1.wrapping_sub(y0);
+    let base = up.checked_div(across).unwrap_or(0);
+    let step = if up < 0 { base.wrapping_sub(1) } else { base.wrapping_add(1) };
+    let rest = up.wrapping_abs().wrapping_sub(base.wrapping_abs().wrapping_mul(across));
+    let (mut y, mut error) = (y0, 0i32);
+    let start = (x0 & 0x7fff_ffff) as usize;
+    let end = (x1 & 0x7fff_ffff) as usize;
+    let Some(part) = spectrum.get_mut(start.min(end)..) else { return };
+    let mut first = true;
+    for v in part.iter_mut().take(end.saturating_sub(start)) {
+        if !first {
+            error = error.wrapping_add(rest);
+            if error >= across {
+                error = error.wrapping_sub(across);
+                y = y.wrapping_add(step);
+            } else {
+                y = y.wrapping_add(base);
+            }
+        }
+        first = false;
+        let gain = match db.get((y.max(0).min(255) & 0xff) as usize) {
+            Some(&g) => g,
+            None => r(0.0),
+        };
+        *v = *v * gain;
+    }
+}
+
+/// Builds the curve from the coded values and multiplies the residue by it.
+fn apply_floor(floor: &Floor, coded: &[i32], db: &[R], spectrum: &mut [R]) {
+    let range: i32 = match floor.multiplier {
+        1 => 256,
+        2 => 128,
+        3 => 86,
+        _ => 64,
+    };
+    let count = floor.xs.len();
+    let mut ys = Vec::zeroed(count.min(65));
+    let mut used: Vec<bool> = Vec::with_capacity(count.min(65));
+    for _ in 0..count {
+        used.push(false);
+    }
+    put(&mut ys, 0, at(coded, 0));
+    put(&mut ys, 1, at(coded, 1));
+    mark(&mut used, 0);
+    mark(&mut used, 1);
+    for i in 2..count {
+        let low = match floor.below.get(i) {
+            Some(&v) => v,
+            None => 0,
+        };
+        let high = match floor.above.get(i) {
+            Some(&v) => v,
+            None => 1,
+        };
+        let (x0, x1, x) = (position(&floor.xs, low), position(&floor.xs, high), position(&floor.xs, i));
+        let (y0, y1) = (at(&ys, low), at(&ys, high));
+        let up = y1.wrapping_sub(y0);
+        let off = up.wrapping_abs().wrapping_mul(x.wrapping_sub(x0)).checked_div(x1.wrapping_sub(x0)).unwrap_or(0);
+        let predicted = if up < 0 { y0.wrapping_sub(off) } else { y0.wrapping_add(off) };
+        let value = at(coded, i);
+        let above = range.wrapping_sub(predicted);
+        let under = predicted;
+        let room = if above < under { above.wrapping_mul(2) } else { under.wrapping_mul(2) };
+        let y = if value != 0 {
+            mark(&mut used, low);
+            mark(&mut used, high);
+            mark(&mut used, i);
+            if value >= room {
+                if above > under {
+                    value.wrapping_sub(under).wrapping_add(predicted)
+                } else {
+                    predicted.wrapping_sub(value).wrapping_add(above).wrapping_sub(1)
+                }
+            } else if value & 1 == 1 {
+                predicted.wrapping_sub(value.wrapping_add(1) >> 1)
+            } else {
+                predicted.wrapping_add(value >> 1)
+            }
+        } else {
+            predicted
+        };
+        put(&mut ys, i, y);
+    }
+    let multiplier = (floor.multiplier & 7) as i32;
+    let height = |i: usize| -> i32 { at(&ys, i).max(0).min(range.wrapping_sub(1)).wrapping_mul(multiplier) };
+    let limit = (spectrum.len() & 0xffff) as i32;
+    let (mut lx, mut ly) = (0i32, 0i32);
+    let mut first = true;
+    for &i in &floor.order {
+        if first {
+            ly = height(i);
+            first = false;
+        } else if used.get(i) == Some(&true) {
+            let (hx, hy) = (position(&floor.xs, i), height(i));
+            line(spectrum, db, lx, ly, hx, hy);
+            lx = hx;
+            ly = hy;
+        }
+    }
+    if lx < limit {
+        line(spectrum, db, lx, ly, limit, ly);
+    }
+}
+
+fn add(v: &mut [R], i: usize, x: R) {
+    if let Some(slot) = v.get_mut(i) {
+        *slot = *slot + x;
+    }
+}
+
+/// Decodes the partitions of the vectors that are wanted. The end of the packet stops it.
+fn residue_vectors(
+    bits: &mut Bits<'_>,
+    res: &Residue,
+    books: &[Book],
+    wanted: &[bool],
+    vectors: &mut [Vec<R>],
+    size: usize,
+) -> Result<(), Error> {
+    let begin = res.begin.min(size);
+    let end = res.end.min(size);
+    let total = end.saturating_sub(begin);
+    let partitions = total / res.partition.max(1);
+    if partitions == 0 {
+        return Ok(());
+    }
+    let Some(classbook) = books.get(res.classbook) else { return Err(Error::Invalid) };
+    let words = classbook.dimensions.max(1);
+    let count = vectors.len().min(wanted.len());
+    let row = partitions.saturating_add(words);
+    let mut classes = Vec::zeroed(row.saturating_mul(count).min(1 << 22));
+    for pass in 0..8usize {
+        let mut done = 0usize;
+        while done < partitions {
+            if pass == 0 {
+                for j in 0..count {
+                    if wanted.get(j) != Some(&true) {
+                        continue;
+                    }
+                    let mut temp = classbook.decode(bits)?;
+                    let mut i = words;
+                    while i > 0 {
+                        i = i.saturating_sub(1);
+                        let slot = j.saturating_mul(row).saturating_add(done).saturating_add(i);
+                        if let Some(c) = classes.get_mut(slot) {
+                            *c = ((temp % res.classifications.max(1)) & 0xff) as u8;
+                        }
+                        temp /= res.classifications.max(1);
+                    }
+                }
+            }
+            for _ in 0..words {
+                if done >= partitions {
+                    break;
+                }
+                for j in 0..count {
+                    if wanted.get(j) != Some(&true) {
+                        continue;
+                    }
+                    let class = match classes.get(j.saturating_mul(row).saturating_add(done)) {
+                        Some(&c) => c as usize,
+                        None => 0,
+                    };
+                    let chosen = match res.books.get(class.saturating_mul(8).saturating_add(pass)) {
+                        Some(&b) => b,
+                        None => -1,
+                    };
+                    if chosen < 0 {
+                        continue;
+                    }
+                    let Some(book) = books.get((chosen & 0xffff) as usize) else { return Err(Error::Invalid) };
+                    let Some(vector) = vectors.get_mut(j) else { continue };
+                    let offset = begin.saturating_add(done.saturating_mul(res.partition));
+                    partition(bits, res, book, vector, offset)?;
+                }
+                done = done.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn partition(bits: &mut Bits<'_>, res: &Residue, book: &Book, v: &mut [R], offset: usize) -> Result<(), Error> {
+    let dimensions = book.dimensions.max(1);
+    // A partition longer than the vector writes nothing past its end.
+    let size = res.partition.min(v.len());
+    if res.kind == 0 {
+        let step = size / dimensions;
+        for i in 0..step {
+            let entry = book.decode(bits)?;
+            let mut at = offset.saturating_add(i);
+            for &x in book.vector(entry)? {
+                add(v, at, x);
+                at = at.saturating_add(step);
+            }
+        }
+    } else {
+        let mut at = offset;
+        for _ in 0..size.saturating_add(dimensions).saturating_sub(1) / dimensions {
+            let entry = book.decode(bits)?;
+            for &x in book.vector(entry)? {
+                add(v, at, x);
+                at = at.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn zeros(n: usize) -> Vec<R> {
+    let mut out: Vec<R> = Vec::with_capacity(n.min(1 << 17));
+    for _ in 0..n.min(1 << 17) {
+        out.push(r(0.0));
+    }
+    out
+}
+
+/// The residue of the channels of one submap, `half` values for each.
+fn residue(
+    bits: &mut Bits<'_>,
+    res: &Residue,
+    books: &[Book],
+    wanted: &[bool],
+    half: usize,
+) -> Result<Vec<Vec<R>>, Error> {
+    let channels = wanted.len();
+    let mut vectors: Vec<Vec<R>> = Vec::new();
+    for _ in 0..channels {
+        vectors.push(zeros(half));
+    }
+    if res.kind != 2 {
+        match residue_vectors(bits, res, books, wanted, &mut vectors, half) {
+            Ok(()) | Err(Error::Truncated) => return Ok(vectors),
+            Err(e) => return Err(e),
+        }
+    }
+    // Kind 2: one vector with the channels interleaved.
+    let mut any = false;
+    for &w in wanted {
+        any = any || w;
+    }
+    if !any {
+        return Ok(vectors);
+    }
+    let size = half.saturating_mul(channels);
+    let mut joined: Vec<Vec<R>> = Vec::new();
+    joined.push(zeros(size));
+    match residue_vectors(bits, res, books, &[true], &mut joined, size) {
+        Ok(()) | Err(Error::Truncated) => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(all) = joined.get(0) {
+        for (j, v) in vectors.iter_mut().enumerate() {
+            let mut at = j;
+            for slot in v.iter_mut() {
+                if let Some(&x) = all.get(at) {
+                    *slot = x;
+                }
+                at = at.saturating_add(channels);
+            }
+        }
+    }
+    Ok(vectors)
+}
+
+/// Undoes the magnitude and angle coding of a pair of channels.
+fn uncouple(magnitude: &mut [R], angle: &mut [R]) {
+    let zero = r(0.0).to_bits();
+    let zero = f32::from_bits(zero);
+    for (m, a) in magnitude.iter_mut().zip(angle.iter_mut()) {
+        let (x, y) = (*m, *a);
+        let big = f32::from_bits(x.to_bits()) > zero;
+        let side = f32::from_bits(y.to_bits()) > zero;
+        if big {
+            if side {
+                *a = x - y;
+            } else {
+                *a = x;
+                *m = x + y;
+            }
+        } else if side {
+            *a = x + y;
+        } else {
+            *a = x;
+            *m = x - y;
+        }
+    }
+}
+
+/// What the next block needs of the last one.
+#[derive(Drop)]
+pub struct Overlap {
+    /// The windowed second half of the last block of each channel.
+    tails: Vec<Vec<R>>,
+    size: usize,
+}
+
+impl Overlap {
+    pub fn new() -> Overlap {
+        Overlap { tails: Vec::new(), size: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Decoder<'a> {
+    pub setup: &'a Setup,
+    pub short: &'a Plan,
+    pub long: &'a Plan,
+    /// Amplitude for each step of the floor curve.
+    pub db: &'a [R],
+    pub channels: usize,
+}
+
+impl<'a> Decoder<'a> {
+    /// The window of a block: the slopes are as long as the smaller of the two blocks that overlap.
+    fn window(&self, block: &mut [R], long: bool, long_before: bool, long_after: bool) {
+        let n = block.len();
+        let quarter = self.short.size / 4;
+        let (left, left_plan) = if long && !long_before {
+            ((n / 4).saturating_sub(quarter), self.short)
+        } else {
+            (0, if long { self.long } else { self.short })
+        };
+        let (right, right_plan) = if long && !long_after {
+            ((n / 4).saturating_mul(3).saturating_sub(quarter), self.short)
+        } else {
+            (n / 2, if long { self.long } else { self.short })
+        };
+        for v in block.iter_mut().take(left) {
+            *v = r(0.0);
+        }
+        if let Some(rising) = block.get_mut(left..) {
+            for (v, &w) in rising.iter_mut().zip(left_plan.slope.as_slice()) {
+                *v = *v * w;
+            }
+        }
+        if let Some(falling) = block.get_mut(right..) {
+            let length = right_plan.slope.len();
+            let mut i = 0usize;
+            for v in falling.iter_mut() {
+                let w = if i < length {
+                    match right_plan.slope.get(length.saturating_sub(1).saturating_sub(i)) {
+                        Some(&w) => w,
+                        None => r(0.0),
+                    }
+                } else {
+                    r(0.0)
+                };
+                *v = *v * w;
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    /// Decodes one audio packet and appends the finished samples of each channel to `out`.
+    pub fn packet(&self, packet: &[u8], overlap: &mut Overlap, out: &mut [Vec<R>]) -> Result<(), Error> {
+        let mut bits = Bits::new(packet);
+        if bits.bit()? {
+            return Ok(());
+        }
+        let modes = self.setup.modes.len();
+        let index = bits.count(ilog((modes.saturating_sub(1) & 0xff) as u32))?;
+        let Some(&mode) = self.setup.modes.get(index) else { return Err(Error::Invalid) };
+        let plan = if mode.long { self.long } else { self.short };
+        let (mut before, mut after) = (false, false);
+        if mode.long {
+            before = bits.bit()?;
+            after = bits.bit()?;
+        }
+        let half = plan.size / 2;
+        let Some(mapping) = self.setup.mappings.get(mode.mapping) else { return Err(Error::Invalid) };
+
+        let mut floors: Vec<Option<Vec<i32>>> = Vec::new();
+        let mut live: Vec<bool> = Vec::new();
+        for ch in 0..self.channels {
+            let submap = match mapping.mux.get(ch) {
+                Some(&m) => m,
+                None => 0,
+            };
+            let Some(&sub) = mapping.submaps.get(submap) else { return Err(Error::Invalid) };
+            let Some(floor) = self.setup.floors.get(sub.floor) else { return Err(Error::Invalid) };
+            let values = match floor_values(&mut bits, floor, &self.setup.books) {
+                Ok(v) => v,
+                Err(Error::Truncated) => None,
+                Err(e) => return Err(e),
+            };
+            live.push(values.is_some());
+            floors.push(values);
+        }
+        for c in &mapping.couplings {
+            if live.get(c.magnitude) == Some(&true) || live.get(c.angle) == Some(&true) {
+                for i in [c.magnitude, c.angle] {
+                    if let Some(slot) = live.get_mut(i) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+
+        let mut spectra: Vec<Vec<R>> = Vec::new();
+        for _ in 0..self.channels {
+            spectra.push(zeros(half));
+        }
+        for (s, &sub) in mapping.submaps.iter().enumerate() {
+            let mut members: Vec<usize> = Vec::new();
+            let mut wanted: Vec<bool> = Vec::new();
+            for (ch, &m) in mapping.mux.iter().enumerate() {
+                if m == s {
+                    members.push(ch);
+                    wanted.push(live.get(ch) == Some(&true));
+                }
+            }
+            let Some(res) = self.setup.residues.get(sub.residue) else { return Err(Error::Invalid) };
+            let vectors = residue(&mut bits, res, &self.setup.books, &wanted, half)?;
+            for (&ch, v) in members.iter().zip(vectors.as_slice()) {
+                if let Some(target) = spectra.get_mut(ch) {
+                    for (t, &x) in target.iter_mut().zip(v.as_slice()) {
+                        *t = x;
+                    }
+                }
+            }
+        }
+
+        for c in mapping.couplings.iter().rev() {
+            // Two different channels, checked when the mapping was read.
+            let (low, high) = (c.magnitude.min(c.angle), c.magnitude.max(c.angle));
+            let Some((front, back)) = spectra.split_at_mut_checked(high) else { continue };
+            let (Some(a), Some(b)) = (front.get_mut(low), back.get_mut(0)) else { continue };
+            if c.magnitude < c.angle {
+                uncouple(a, b);
+            } else {
+                uncouple(b, a);
+            }
+        }
+
+        let first = overlap.tails.len() == 0;
+        let previous = overlap.size;
+        let mut tails: Vec<Vec<R>> = Vec::new();
+        let total = if first { 0 } else { (previous / 4).saturating_add(plan.size / 4) };
+        for (ch, (spectrum, target)) in spectra.iter_mut().zip(out.iter_mut()).enumerate() {
+            let submap = match mapping.mux.get(ch) {
+                Some(&m) => m,
+                None => 0,
+            };
+            let coded = match floors.get(ch) {
+                Some(Some(values)) => Some(values),
+                _ => None,
+            };
+            let floor = match mapping.submaps.get(submap) {
+                Some(&sub) => self.setup.floors.get(sub.floor),
+                None => None,
+            };
+            match (coded, floor) {
+                (Some(values), Some(floor)) => apply_floor(floor, values, self.db, spectrum),
+                _ => {
+                    for v in spectrum.iter_mut() {
+                        *v = r(0.0);
+                    }
+                }
+            }
+            let mut block = plan.inverse(spectrum);
+            self.window(&mut block, mode.long, before, after);
+            if !first {
+                // The output runs from the middle of the last block to the middle of this one.
+                let mut mixed = zeros(total);
+                if let Some(tail) = overlap.tails.get(ch) {
+                    for (m, &x) in mixed.iter_mut().zip(tail.as_slice()) {
+                        *m = x;
+                    }
+                }
+                let (skip, lead) = if previous >= plan.size {
+                    (0, (previous / 4).saturating_sub(plan.size / 4))
+                } else {
+                    ((plan.size / 4).saturating_sub(previous / 4), 0)
+                };
+                if let (Some(into), Some(from)) = (mixed.get_mut(lead..), block.get(skip..half)) {
+                    for (m, &x) in into.iter_mut().zip(from) {
+                        *m = *m + x;
+                    }
+                }
+                target.extend_from_slice(&mixed);
+            }
+            let mut tail: Vec<R> = Vec::new();
+            if let Some(second) = block.get(half..) {
+                tail.extend_from_slice(second);
+            }
+            tails.push(tail);
+        }
+        overlap.tails = tails;
+        overlap.size = plan.size;
+        Ok(())
+    }
+}

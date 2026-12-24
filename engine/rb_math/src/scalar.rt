@@ -1,0 +1,83 @@
+//! Float arithmetic that owes no proof. An operator on a bare `f32` must show that no NaN comes out;
+//! these go through `Real`, where a NaN is allowed.
+
+use core::num::casts::FloatCast;
+use rb_lanes::{Real, plain, real};
+
+#[inline]
+pub fn add(a: f32, b: f32) -> f32 {
+    plain(real(a) + real(b))
+}
+
+#[inline]
+pub fn sub(a: f32, b: f32) -> f32 {
+    plain(real(a) - real(b))
+}
+
+#[inline]
+pub fn mul(a: f32, b: f32) -> f32 {
+    plain(real(a) * real(b))
+}
+
+#[inline]
+pub fn div(a: f32, b: f32) -> f32 {
+    plain(real(a) / real(b))
+}
+
+#[inline]
+pub fn neg(a: f32) -> f32 {
+    plain(real(0.0) - real(a))
+}
+
+/// `low` for a NaN.
+#[inline]
+pub fn clamp(x: f32, low: f32, high: f32) -> f32 {
+    if x > high {
+        high
+    } else if x > low {
+        x
+    } else {
+        low
+    }
+}
+
+#[inline]
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    add(a, mul(sub(b, a), t))
+}
+
+#[inline]
+pub fn abs(a: f32) -> f32 {
+    if a < 0.0 { neg(a) } else { a }
+}
+
+#[inline]
+pub fn less(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+pub fn more(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// A count as a float.
+#[inline]
+pub fn of_u32(n: u32) -> f32 {
+    let r: Real = n.cast();
+    plain(r)
+}
+
+/// The whole part, 0 for a negative number or a NaN.
+#[inline]
+pub fn to_u32(x: f32) -> u32 {
+    let n: u32 = real(x).cast();
+    n
+}
+
+/// The whole part toward zero, 0 for a NaN.
+#[inline]
+pub fn to_i32(x: f32) -> i32 {
+    let n: i32 = real(x).cast();
+    n
+}

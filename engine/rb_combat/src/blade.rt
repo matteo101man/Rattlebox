@@ -1,0 +1,95 @@
+//! Where the blade is, when no animation says: a hand and a direction for each moment of each attack.
+//! A game that drives skeletons gives `Duel` the joint's segment instead.
+
+use crate::fighter::{Action, Fighter};
+use crate::moves::Move;
+use rb_math::scalar::{add, clamp, div, lerp, of_u32};
+use rb_math::{Vec3, sin_cos};
+
+/// From the guard of the sword to its point.
+pub const BLADE_LENGTH: f32 = 0.7;
+
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub base: Vec3,
+    pub tip: Vec3,
+}
+
+/// A hand in the fighter's space (right, up, forward) and the blade's azimuth (to the right) and
+/// elevation.
+#[derive(Clone, Copy)]
+struct Pose {
+    right: f32,
+    up: f32,
+    forward: f32,
+    azimuth: f32,
+    elevation: f32,
+}
+
+fn pose(right: f32, up: f32, forward: f32, azimuth: f32, elevation: f32) -> Pose {
+    Pose { right, up, forward, azimuth, elevation }
+}
+
+fn blend(a: Pose, b: Pose, t: f32) -> Pose {
+    pose(
+        lerp(a.right, b.right, t),
+        lerp(a.up, b.up, t),
+        lerp(a.forward, b.forward, t),
+        lerp(a.azimuth, b.azimuth, t),
+        lerp(a.elevation, b.elevation, t),
+    )
+}
+
+fn stance() -> Pose {
+    pose(0.05, 1.0, 0.3, 0.0, 0.5)
+}
+
+fn ends(attack: Move) -> (Pose, Pose) {
+    match attack {
+        // Down from the right shoulder to the left hip.
+        Move::Slash1 => (pose(0.3, 1.5, 0.15, 1.3, 0.9), pose(-0.25, 0.9, 0.4, -1.1, -0.5)),
+        // Flat, from the left to the right.
+        Move::Slash2 => (pose(-0.3, 1.15, 0.2, -1.6, 0.0), pose(0.3, 1.15, 0.35, 1.3, 0.0)),
+        Move::Slash3 => (pose(0.0, 1.75, 0.1, 0.0, 1.7), pose(0.0, 0.95, 0.5, 0.0, -0.5)),
+        Move::Heavy => (pose(0.1, 1.8, 0.0, 0.2, 2.2), pose(-0.05, 0.85, 0.55, -0.1, -0.7)),
+        Move::Thrust => (pose(0.15, 1.15, 0.0, 0.0, 0.0), pose(0.05, 1.2, 0.75, 0.0, 0.0)),
+        Move::Kick => (pose(-0.1, 0.45, 0.1, 0.0, 0.2), pose(-0.1, 0.9, 0.55, 0.0, 0.1)),
+    }
+}
+
+fn place(fighter: Fighter, p: Pose, length: f32) -> Segment {
+    let forward = fighter.forward();
+    let right = fighter.right();
+    let base = fighter.body.position + right.scale(p.right) + Vec3::new(0.0, p.up, 0.0) + forward.scale(p.forward);
+    let (sa, ca) = sin_cos(p.azimuth);
+    let (se, ce) = sin_cos(p.elevation);
+    let flat = forward.scale(ca) + right.scale(sa);
+    let direction = flat.scale(ce) + Vec3::new(0.0, se, 0.0);
+    Segment { base, tip: base + direction.scale(length) }
+}
+
+/// The blade, or for a kick the shin and foot.
+pub fn segment(fighter: Fighter) -> Segment {
+    match fighter.action {
+        Action::Attack(attack) => {
+            let t = fighter.table.timing(attack);
+            let (from, to) = ends(attack);
+            let length = if attack == Move::Kick { 0.3 } else { BLADE_LENGTH };
+            let p = if fighter.ticks < t.hit_from {
+                blend(stance(), from, clamp(div(of_u32(fighter.ticks), of_u32(t.hit_from.max(1))), 0.0, 1.0))
+            } else if fighter.ticks <= t.hit_to {
+                let window = t.hit_to.saturating_sub(t.hit_from).max(1);
+                blend(from, to, div(of_u32(fighter.ticks.saturating_sub(t.hit_from)), of_u32(window)))
+            } else {
+                let rest = t.duration.saturating_sub(t.hit_to).max(1);
+                blend(to, stance(), clamp(div(of_u32(fighter.ticks.saturating_sub(t.hit_to)), of_u32(rest)), 0.0, 1.0))
+            };
+            place(fighter, p, length)
+        }
+        Action::Guard | Action::GuardHit | Action::Parry | Action::Lock => {
+            place(fighter, pose(0.2, 1.25, 0.4, -1.1, 0.75), BLADE_LENGTH)
+        }
+        Action::Sheathed | Action::Draw | Action::Sheathe => place(fighter, pose(add(-0.2, 0.0), 0.95, 0.1, 3.1415927, -0.4), BLADE_LENGTH),
+        _ => place(fighter, stance(), BLADE_LENGTH),
+    }
+}

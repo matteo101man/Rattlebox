@@ -1,0 +1,13 @@
+//! Easing functions, cubic segments (Bezier, Hermite, Catmull-Rom, B-spline) and open or cyclic splines.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod ease;
+pub mod spline;
+
+pub use ease::Ease;
+pub use spline::{Cubic, Spline, locate};
+
+#[cfg(test)]
+mod tests;

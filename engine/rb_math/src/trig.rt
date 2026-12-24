@@ -1,0 +1,74 @@
+//! Sine and cosine by polynomials, for angles up to some thousands of radians.
+//! All steps are float steps on lanes, since casts between floats and integers go lane by lane.
+
+use core::simd::StdFloat;
+use crate::scalar::{add, mul, neg, sub};
+use core::simd::prelude::*;
+
+macro_rules! sin_cos_lanes {
+    ($name:ident, $V:ident) => {
+        /// The sine and the cosine of each lane. The error is near 1e-7 for small angles.
+        #[inline]
+        pub fn $name(x: $V) -> ($V, $V) {
+            // k is the nearest number of quarter turns.
+            let k = (x * $V::splat(0.6366197723675814)).round();
+            // π/2 in three parts, so that k times the first two is exact.
+            let r = x - k * $V::splat(1.5703125);
+            let r = r - k * $V::splat(0.0004837512969970703);
+            let r = r - k * $V::splat(0.0000000754978995489188);
+            let r2 = r * r;
+            let s = $V::splat(-0.00019515295891) * r2 + $V::splat(0.0083321608736);
+            let s = s * r2 + $V::splat(-0.16666654611);
+            let s = s * r2 * r + r;
+            let c = $V::splat(0.00002443315711809948) * r2 + $V::splat(-0.001388731625493765);
+            let c = c * r2 + $V::splat(0.04166664568298827);
+            let c = c * r2 * r2 - r2 * $V::splat(0.5) + $V::splat(1.0);
+            // The quadrant, 0 to 3.
+            let q = k - (k * $V::splat(0.25)).floor() * $V::splat(4.0);
+            let one = q.simd_eq($V::splat(1.0));
+            let two = q.simd_eq($V::splat(2.0));
+            let three = q.simd_eq($V::splat(3.0));
+            let swap = one | three;
+            let sin = swap.select(c, s);
+            let cos = swap.select(s, c);
+            let sin = (two | three).select(-sin, sin);
+            let cos = (one | two).select(-cos, cos);
+            (sin, cos)
+        }
+    };
+}
+
+sin_cos_lanes!(sin_cos_x4, f32x4);
+sin_cos_lanes!(sin_cos_x8, f32x8);
+
+#[inline]
+pub fn sin_cos(x: f32) -> (f32, f32) {
+    let (s, c) = sin_cos_x4(f32x4::splat(x));
+    let (s, c) = (s.to_array(), c.to_array());
+    (s[0], c[0])
+}
+
+/// The angle of the direction (x, z) from +Z toward +X: a character's yaw. Error below 0.0001.
+pub fn yaw_of(x: f32, z: f32) -> f32 {
+    let ax = x.abs();
+    let az = z.abs();
+    let large = ax.max(az);
+    if !(large > 0.0) {
+        return 0.0;
+    }
+    let t = crate::scalar::div(ax.min(az), large);
+    let t2 = mul(t, t);
+    let mut p = add(mul(-0.0117212, t2), 0.05265332);
+    p = sub(mul(p, t2), 0.11643287);
+    p = add(mul(p, t2), 0.19354346);
+    p = sub(mul(p, t2), 0.33262347);
+    p = add(mul(p, t2), 0.99997726);
+    let mut a = mul(p, t);
+    if ax > az {
+        a = sub(1.5707964, a);
+    }
+    if z < 0.0 {
+        a = sub(3.1415927, a);
+    }
+    if x < 0.0 { neg(a) } else { a }
+}

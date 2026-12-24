@@ -1,0 +1,113 @@
+//! Clips by logical name. The game asks for "slash_1"; a character set may call it anything, and may lack
+//! some, in which case a near one plays.
+
+use crate::pose::same_name;
+use rb_data::Clip;
+
+/// Every name the game asks for, with the one that stands in for it, or "" for none.
+pub const LOGICAL: [(&str, &str); 29] = [
+    ("idle_ready", ""),
+    ("idle_sheathed", "idle_ready"),
+    ("walk_f", "idle_ready"),
+    ("walk_b", "walk_f"),
+    ("strafe_l", "walk_f"),
+    ("strafe_r", "walk_f"),
+    ("run_f", "walk_f"),
+    ("draw", "idle_ready"),
+    ("sheathe", "idle_ready"),
+    ("slash_1", "idle_ready"),
+    ("slash_2", "slash_1"),
+    ("slash_3", "slash_1"),
+    ("heavy_slash", "slash_3"),
+    ("thrust", "slash_1"),
+    ("guard_loop", "idle_ready"),
+    ("guard_start", "guard_loop"),
+    ("guard_hit", "guard_loop"),
+    ("parry", "guard_hit"),
+    ("parried", "stagger"),
+    ("hit_front", "idle_ready"),
+    ("hit_back", "hit_front"),
+    ("stagger", "hit_front"),
+    ("dodge_b", "walk_b"),
+    ("dodge_l", "dodge_b"),
+    ("dodge_r", "dodge_b"),
+    ("death_front", "hit_front"),
+    ("death_back", "death_front"),
+    ("victory", "idle_ready"),
+    ("kick", "idle_ready"),
+];
+
+#[derive(Drop)]
+pub struct Manifest {
+    /// For each entry of `LOGICAL`, the clip's index.
+    slots: Vec<Option<u32>>,
+}
+
+fn named(clips: &[Clip], name: &[u8]) -> Option<u32> {
+    for (i, clip) in clips.iter().enumerate() {
+        if same_name(clip.name.as_slice(), name) {
+            return match u32::try_from(i) {
+                Ok(i) => Some(i),
+                Err(_) => None,
+            };
+        }
+    }
+    None
+}
+
+fn row(name: &[u8]) -> Option<usize> {
+    for (i, pair) in LOGICAL.iter().enumerate() {
+        if same_name(pair.0.as_bytes(), name) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl Manifest {
+    /// `renames` gives a set's own name for a logical one: (logical, actual).
+    pub fn new(clips: &[Clip], renames: &[(&str, &str)]) -> Manifest {
+        let mut slots: Vec<Option<u32>> = Vec::new();
+        for pair in LOGICAL.iter() {
+            let mut actual: &str = pair.0;
+            for &(logical, other) in renames {
+                if same_name(logical.as_bytes(), pair.0.as_bytes()) {
+                    actual = other;
+                }
+            }
+            slots.push(named(clips, actual.as_bytes()));
+        }
+        Manifest { slots }
+    }
+
+    /// The clip for a logical name, going down the stand-ins.
+    pub fn clip(&self, logical: &str) -> Option<u32> {
+        let mut at = row(logical.as_bytes());
+        for _ in 0..6u32 {
+            let i = match at {
+                Some(i) => i,
+                None => return None,
+            };
+            match self.slots.get(i) {
+                Some(&Some(clip)) => return Some(clip),
+                _ => {}
+            }
+            at = match LOGICAL.get(i) {
+                Some(pair) => row(pair.1.as_bytes()),
+                None => None,
+            };
+        }
+        None
+    }
+
+    /// The logical names that this set has no clip of its own for.
+    pub fn missing(&self, out: &mut Vec<&'static str>) {
+        out.clear();
+        for (pair, slot) in LOGICAL.iter().zip(self.slots.iter()) {
+            match *slot {
+                Some(_) => {}
+                None => out.push(pair.0),
+            }
+        }
+    }
+}

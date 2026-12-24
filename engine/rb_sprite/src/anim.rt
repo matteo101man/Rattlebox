@@ -1,0 +1,60 @@
+use crate::canvas::below;
+
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Loop,
+    /// Stays on the last frame.
+    Once,
+    /// Forward, then back, without showing the end frames twice.
+    PingPong,
+}
+
+/// The frame, 0 to `count` - 1, at the `tick`-th frame time.
+pub fn step(tick: u64, count: u32, mode: Mode) -> u32
+    ensures inside { 0 < count → result < count }
+{
+    let n = count as u64;
+    let at = match mode {
+        Mode::Loop => match tick.checked_rem(n) {
+            Some(r) => r,
+            None => 0,
+        },
+        Mode::Once => tick.min(n.saturating_sub(1)),
+        Mode::PingPong => {
+            let period = n.saturating_sub(1).saturating_mul(2);
+            match tick.checked_rem(period) {
+                Some(r) => {
+                    if r < n { r } else { period.saturating_sub(r) }
+                }
+                None => 0,
+            }
+        }
+    };
+    below((at & 0xffff_ffff) as u32, count)
+}
+
+/// A run of atlas cells shown one after another.
+#[derive(Clone, Copy)]
+pub struct Animation {
+    /// The atlas cell of the first frame.
+    pub first: u32,
+    pub count: u32,
+    pub frame_ms: u32,
+    pub mode: Mode,
+}
+
+impl Animation {
+    /// The atlas cell to show `time_ms` after the start.
+    pub fn at(&self, time_ms: u64) -> u32 {
+        let tick = match time_ms.checked_div(self.frame_ms as u64) {
+            Some(t) => t,
+            None => 0,
+        };
+        self.first.saturating_add(step(tick, self.count, self.mode))
+    }
+
+    /// Whether a `Once` animation has shown its last frame for its full time.
+    pub fn finished(&self, time_ms: u64) -> bool {
+        matches!(self.mode, Mode::Once) && time_ms >= (self.count as u64).saturating_mul(self.frame_ms as u64)
+    }
+}

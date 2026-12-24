@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_duel",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_anim",
+        "//rb_asset",
+        "//rb_combat",
+        "//rb_data",
+        "//rb_destruct",
+        "//rb_math",
+        "//rb_physics",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_duel_test",
+    size = "small",
+    crate = ":rb_duel",
+)

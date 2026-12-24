@@ -1,0 +1,68 @@
+//! What stands between the camera and the fighters is left out of the picture: a door panel or a flying
+//! piece close to the lens would otherwise hide the fight.
+
+use crate::num::{abs, add, div, mul};
+use rb_math::{Quat, Vec3};
+
+/// The camera and the places it must see: the rival's head and chest and the player's chest.
+#[derive(Clone, Copy)]
+pub struct Sight {
+    pub on: bool,
+    pub eye: Vec3,
+    pub marks: [Vec3; 3],
+}
+
+impl Sight {
+    pub fn new(eye: Vec3, me: Vec3, them: Vec3, on: bool) -> Sight {
+        let marks = [them + Vec3::new(0.0, 1.55, 0.0), them + Vec3::new(0.0, 0.9, 0.0), me + Vec3::new(0.0, 1.15, 0.0)];
+        Sight { on, eye, marks }
+    }
+
+    /// Whether something of this `radius` at `center` is in the way.
+    pub fn hides(self, center: Vec3, radius: f32) -> bool {
+        if !self.on {
+            return false;
+        }
+        if (center - self.eye).length() < add(radius, 0.55) {
+            return true;
+        }
+        for &mark in self.marks.iter() {
+            let line = mark - self.eye;
+            let t = div((center - self.eye).dot(line), line.length_squared().max(0.001));
+            if t > 0.0 && t < 0.82 {
+                let off = (center - (self.eye + line.scale(t))).length();
+                if off < radius {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a box standing at `foot`, turned by `yaw`, is in the way: the line of sight goes through it.
+    pub fn blocked(self, foot: Vec3, yaw: f32, half: Vec3) -> bool {
+        if !self.on {
+            return false;
+        }
+        let back = Quat::from_yaw(yaw).conjugate();
+        let middle = foot + Vec3::new(0.0, half.y(), 0.0);
+        let from = back.rotate(self.eye - middle);
+        let wide = Vec3::new(add(half.x(), 0.15), add(half.y(), 0.05), add(half.z(), 0.15));
+        for &mark in self.marks.iter() {
+            let to = back.rotate(mark - middle);
+            let mut inside: u32 = 0;
+            // Sampled points along the line, short of the fighter.
+            for k in 1..24u32 {
+                let t = mul(crate::num::of_u32(k), 0.035);
+                let p = from + (to - from).scale(t);
+                if abs(p.x()) <= wide.x() && abs(p.y()) <= wide.y() && abs(p.z()) <= wide.z() {
+                    inside = inside.saturating_add(1);
+                }
+            }
+            if inside > 0 {
+                return true;
+            }
+        }
+        false
+    }
+}

@@ -1,0 +1,252 @@
+//! The third-person camera: behind the player and to one side, so that both fighters are seen, free with
+//! the mouse when not locked, never through a wall; and the camera that shows the two at a round's start and
+//! circles them at its end.
+
+use crate::num::{abs, add, clamp, mix, mul, neg, sub, wrap};
+use rb_duel::house::Bounds;
+use rb_math::{Vec3, sin_cos, yaw_of};
+use rb_physics::World;
+
+#[derive(Clone, Copy)]
+pub struct View {
+    pub eye: Vec3,
+    pub target: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub struct Rig {
+    pub yaw: f32,
+    /// Positive looks down.
+    pub pitch: f32,
+    /// What the mouse has added to the locked view.
+    offset: f32,
+    length: f32,
+    /// The angle of the locked view to the line through the two (positive: one shoulder, negative: the
+    /// other), on its way to `want`.
+    side: f32,
+    want: f32,
+    wait: u32,
+    pub now: View,
+    pub before: View,
+}
+
+pub fn blend(a: View, b: View, t: f32) -> View {
+    View { eye: mix(a.eye, b.eye, t), target: mix(a.target, b.target, t) }
+}
+
+/// How far the locked view is turned from the line through the two.
+const ANGLE: f32 = 0.52;
+
+fn ahead(yaw: f32, pitch: f32) -> Vec3 {
+    let (s, c) = sin_cos(yaw);
+    let (ps, pc) = sin_cos(pitch);
+    Vec3::new(mul(s, pc), neg(ps), mul(c, pc))
+}
+
+/// How far a ball of the camera's size gets from `pivot` along `along`.
+fn room(world: &World, pivot: Vec3, along: Vec3, length: f32) -> f32 {
+    match world.sphere_cast(pivot, along, length, 0.2) {
+        Some(hit) => clamp(sub(hit.t, 0.03), 0.45, length),
+        None => length,
+    }
+}
+
+fn held(rooms: &[Bounds], p: Vec3) -> bool {
+    for r in rooms.iter() {
+        if p.x() >= r.low.x() && p.x() <= r.high.x() && p.z() >= r.low.z() && p.z() <= r.high.z() {
+            return true;
+        }
+    }
+    false
+}
+
+/// As `room`, and no further than the rooms go, though never pulled closer than 2 m for that: nearer, the
+/// player would leave the picture. Out in the garden only the walls count.
+fn free_room(world: &World, rooms: &[Bounds], pivot: Vec3, along: Vec3, length: f32) -> f32 {
+    let mut free = room(world, pivot, along, length);
+    if !held(rooms, pivot) {
+        return free;
+    }
+    for _ in 0..16u32 {
+        if free <= 2.0 || held(rooms, pivot + along.scale(free)) {
+            break;
+        }
+        free = sub(free, 0.2);
+    }
+    free
+}
+
+impl Rig {
+    pub fn new() -> Rig {
+        let view = View { eye: Vec3::new(0.0, 1.9, 5.0), target: Vec3::new(0.0, 1.0, 0.0) };
+        Rig { yaw: 0.0, pitch: 0.27, offset: 0.0, length: 3.6, side: ANGLE, want: ANGLE, wait: 0, now: view, before: view }
+    }
+
+    /// The angle to the line through the two with the best view, and how far the camera gets there: over
+    /// whichever shoulder has more room.
+    fn roomiest(world: &World, rooms: &[Bounds], pivot: Vec3, toward: f32, pitch: f32, first: f32) -> (f32, f32) {
+        let mut best = first;
+        let mut most = free_room(world, rooms, pivot, ahead(wrap(add(toward, first)), pitch).scale(-1.0), 4.2);
+        if most >= 2.8 {
+            return (best, most);
+        }
+        for &angle in [neg(first)].iter() {
+            let free = free_room(world, rooms, pivot, ahead(wrap(add(toward, angle)), pitch).scale(-1.0), 4.2);
+            if free > add(most, 0.3) {
+                best = angle;
+                most = free;
+            }
+        }
+        (best, most)
+    }
+
+    /// Behind `me` at once, over the shoulder with more room.
+    pub fn snap(&mut self, world: &World, rooms: &[Bounds], me: Vec3, them: Vec3) {
+        let d = them - me;
+        let toward = yaw_of(d.x(), d.z());
+        self.pitch = 0.27;
+        self.offset = 0.0;
+        self.length = 3.6;
+        self.wait = 0;
+        let (angle, _) = Rig::roomiest(world, rooms, me + Vec3::new(0.0, 1.45, 0.0), toward, self.pitch, ANGLE);
+        self.want = angle;
+        self.side = angle;
+        self.yaw = wrap(add(toward, angle));
+    }
+
+    /// Mouse movement in pixels; `sensitivity` is radians for one pixel.
+    pub fn look(&mut self, dx: f32, dy: f32, sensitivity: f32, locked: bool) {
+        if locked {
+            self.offset = clamp(sub(self.offset, mul(dx, sensitivity)), -2.6, 2.6);
+        } else {
+            self.yaw = wrap(sub(self.yaw, mul(dx, sensitivity)));
+        }
+        self.pitch = clamp(add(self.pitch, mul(dy, sensitivity)), -0.2, 0.8);
+    }
+
+    /// One tick behind the player.
+    pub fn follow(&mut self, world: &World, rooms: &[Bounds], me: Vec3, them: Vec3, locked: bool) {
+        self.before = self.now;
+        let d = them - me;
+        let flat = Vec3::new(d.x(), 0.0, d.z());
+        let apart = flat.length();
+        let near = locked && apart < 7.0;
+        if locked && apart > 0.4 {
+            let toward = yaw_of(d.x(), d.z());
+            // Change the view when a wall crowds this one and another is clear.
+            self.wait = self.wait.saturating_sub(1);
+            if self.wait == 0 {
+                let chest = me + Vec3::new(0.0, 1.45, 0.0);
+                let this = free_room(world, rooms, chest, ahead(wrap(add(toward, self.want)), self.pitch).scale(-1.0), 4.2);
+                if this < 2.8 {
+                    let (angle, that) = Rig::roomiest(world, rooms, chest, toward, self.pitch, self.want);
+                    if that > add(this, 0.8) {
+                        self.want = angle;
+                        self.wait = 100;
+                    }
+                }
+            }
+            self.side = add(self.side, clamp(sub(self.want, self.side), -0.025, 0.025));
+            let goal = wrap(add(add(toward, self.offset), self.side));
+            self.yaw = wrap(add(self.yaw, mul(wrap(sub(goal, self.yaw)), 0.09)));
+            self.offset = mul(self.offset, 0.985);
+        }
+        let forward = ahead(self.yaw, self.pitch);
+        let across = Vec3::new(neg(forward.z()), 0.0, forward.x()).normalize();
+        let chest = me + Vec3::new(0.0, 1.45, 0.0);
+        // Turn about a point between the two, nearer the player.
+        let pivot = if near { chest + flat.scale(clamp(sub(self.length, 1.6), 0.0, 0.3)) } else { chest };
+        let shift = if locked { Vec3::zero() } else { across.scale(0.55) };
+        let back: f32 = if near { add(3.1, mul(clamp(apart, 0.0, 5.0), 0.28)) } else { 3.4 };
+        let wanted = pivot - forward.scale(back) + shift;
+        let line = wanted - pivot;
+        let length = line.length();
+        let along = line.normalize();
+        let free = free_room(world, rooms, pivot, along, length);
+        // In at once, out slowly.
+        self.length = if free < self.length { free } else { add(self.length, mul(sub(free, self.length), 0.08)) };
+        let mut eye = pivot + along.scale(self.length);
+        let mut height = eye.y();
+        if self.length < 2.4 {
+            // Backed against a wall, in a small room: look down over the head instead.
+            height = add(height, mul(sub(2.4, self.length), 0.5));
+        }
+        eye = Vec3::new(eye.x(), clamp(height, 0.3, 2.5), eye.z());
+        let target = if near {
+            mix(me, them, 0.55) + Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            chest + ahead(self.yaw, self.pitch).scale(3.0) + shift.scale(0.6)
+        };
+        self.now = View { eye: mix(self.now.eye, eye, 0.3), target: mix(self.now.target, target, 0.25) };
+    }
+
+    /// The start of a round: from the side, at the height of their faces, turning a little.
+    pub fn meet(&mut self, world: &World, rooms: &[Bounds], one: Vec3, two: Vec3, tick: u32) {
+        self.before = self.now;
+        let about = (one + two).scale(0.5) + Vec3::new(0.0, 1.3, 0.0);
+        let line = two - one;
+        let yaw = yaw_of(line.x(), line.z());
+        let quarter: f32 = 1.5707964;
+        let right = ahead(wrap(add(yaw, quarter)), 0.0);
+        let side = if free_room(world, rooms, about, right, 3.4) >= free_room(world, rooms, about, right.scale(-1.0), 3.4) { 1.0 } else { -1.0 };
+        let swing = mul(sub(mul(crate::num::of_u32(tick.min(200)), 0.0067), 0.5), 0.7);
+        let along = ahead(wrap(add(add(yaw, mul(side, quarter)), swing)), -0.05);
+        let free = free_room(world, rooms, about, along, 3.3);
+        let eye = about + along.scale(free);
+        let view = View { eye, target: about + Vec3::new(0.0, -0.1, 0.0) };
+        if tick <= 1 {
+            self.now = view;
+            self.before = view;
+        } else {
+            self.now = View { eye: mix(self.now.eye, view.eye, 0.2), target: mix(self.now.target, view.target, 0.2) };
+        }
+    }
+
+    /// A slow circle round a point: the title, and the end of a round.
+    pub fn circle(&mut self, world: &World, rooms: &[Bounds], about: Vec3, radius: f32, height: f32, turn: f32) {
+        self.before = self.now;
+        self.yaw = wrap(add(self.yaw, turn));
+        let (s, c) = sin_cos(self.yaw);
+        let pivot = about + Vec3::new(0.0, 1.1, 0.0);
+        let wanted = about + Vec3::new(mul(s, neg(radius)), height, mul(c, neg(radius)));
+        let d = wanted - pivot;
+        let length = d.length();
+        let along = d.normalize();
+        let free = free_room(world, rooms, pivot, along, length);
+        let eye = pivot + along.scale(free);
+        self.now = View { eye: mix(self.now.eye, eye, 0.12), target: mix(self.now.target, pivot, 0.12) };
+    }
+
+    /// The turn of the circle that sees two fighters best: clear of walls and from their side.
+    pub fn choose_side(&mut self, world: &World, one: Vec3, two: Vec3, radius: f32) {
+        let about = (one + two).scale(0.5);
+        let pivot = about + Vec3::new(0.0, 1.1, 0.0);
+        let line = two - one;
+        let line = Vec3::new(line.x(), 0.0, line.z()).normalize();
+        let mut best = self.yaw;
+        let mut score: f32 = -1.0;
+        let mut yaw = self.yaw;
+        for _ in 0..16u32 {
+            let (s, c) = sin_cos(yaw);
+            let along = Vec3::new(neg(s), 0.25, neg(c)).normalize();
+            let free = match world.sphere_cast(pivot, along, radius, 0.25) {
+                Some(hit) => clamp(hit.t, 0.0, radius),
+                None => radius,
+            };
+            // From the side both can be seen; along their line one hides the other.
+            let across = abs(sub(mul(s, line.z()), mul(c, line.x())));
+            let this = add(free, mul(across, 1.2));
+            if this > score {
+                score = this;
+                best = yaw;
+            }
+            yaw = wrap(add(yaw, 0.3927));
+        }
+        self.yaw = best;
+    }
+
+    /// Without easing, for a change of scene.
+    pub fn cut(&mut self) {
+        self.before = self.now;
+    }
+}

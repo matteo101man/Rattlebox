@@ -1,0 +1,70 @@
+//! Rattlebox in one crate: every engine crate under a short name, and [`DefaultPlugins`], which gives a
+//! game a window, input, time, assets, the renderer, sound and screen text.
+//!
+//! A game has a `world!` with a resource `engine: Engine`, implements [`HasEngine`], adds its systems,
+//! and calls [`run`]. See `engine/examples/hello`.
+//!
+//! The renderer talks to the `rb_gpu_host` program over a unix socket; `tools/run_game.sh` starts both.
+//! This crate does not depend on `rb_gl`.
+
+#![targets("x86_64-linux")]
+
+pub use rb_anim as anim;
+pub use rb_app as app;
+pub use rb_asset as asset;
+pub use rb_audio as audio;
+pub use rb_bounds as bounds;
+pub use rb_codec as codec;
+pub use rb_color as color;
+pub use rb_curve as curve;
+pub use rb_data as data;
+pub use rb_dev as dev;
+pub use rb_ecs as ecs;
+pub use rb_fuzzy as fuzzy;
+pub use rb_gizmos as gizmos;
+pub use rb_input as input;
+pub use rb_inspector as inspector;
+pub use rb_math as math;
+pub use rb_mesh as mesh;
+pub use rb_noise as noise;
+pub use rb_pbr as pbr;
+pub use rb_pick as pick;
+pub use rb_platform as platform;
+pub use rb_random as random;
+pub use rb_reflect as reflect;
+pub use rb_remote as remote;
+pub use rb_render as render;
+pub use rb_scene as scene;
+pub use rb_settings as settings;
+pub use rb_tasks as tasks;
+pub use rb_text as text;
+pub use rb_transform as transform;
+pub use rb_ui as ui;
+pub use rb_utils as utils;
+
+mod engine;
+mod ppm;
+
+pub use engine::{DefaultPlugins, Engine, HasEngine, Model, Sfx, run};
+
+// What almost every game names.
+pub use rb_app::{App, Plugin, Stage, Time, system, timed_world};
+pub use rb_ecs::{Entity, StateHash, Hasher, query, world};
+pub use rb_math::{Affine, Quat, Vec3};
+pub use rb_transform::{GlobalTransform, Transform};
+
+/// Implements [`HasEngine`] for a world whose engine is in the named resource:
+/// `rb::has_engine!(World, engine);`
+#[macro_export]
+macro_rules! has_engine {
+    ($World:ident, $field:ident) => {
+        impl $crate::HasEngine for $World {
+            fn engine(&mut self) -> &mut $crate::Engine {
+                &mut self.$field
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests;

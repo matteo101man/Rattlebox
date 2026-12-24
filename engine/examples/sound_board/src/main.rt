@@ -1,0 +1,323 @@
+//! The sound board.
+//!
+//! `sound_board window [SECONDS]` is the board with buttons and sliders; `sound_board picture FILE` draws it
+//! to a PNG.
+//! `sound_board write DIR` writes every effect, the score and a mixed scene as WAV files.
+//! `sound_board play` plays them on the sound server, listens to the sink's monitor, and reports the
+//! server's stream state.
+
+#![targets("x86_64-linux")]
+
+mod board;
+mod duel;
+mod wav;
+
+use rb_audio::clip::Bank;
+use rb_audio::effects::{self, Effects};
+use rb_audio::mixer::{Bus, Command, Mixer, Play};
+use rb_audio::music;
+use rb_audio::num::{plain, real};
+use core::num::casts::FloatCast;
+use rb_audio_device::Speaker;
+use rb_platform::Clock;
+use rb_platform::pulse::{Message, Pulse};
+use std::thread;
+use std::time::Duration;
+use std::string::String;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut args = std::env::args();
+    let _program = args.next();
+    let mode = args.next();
+    let target = args.next();
+    let result = match mode {
+        Some(m) => {
+            if m.as_bytes() == b"play" {
+                play()
+            } else if m.as_bytes() == b"window" {
+                let mut seconds: u32 = 0;
+                if let Some(t) = target {
+                    for &b in t.as_bytes() {
+                        if b >= b'0' && b <= b'9' {
+                            seconds = seconds.saturating_mul(10).saturating_add((b - b'0') as u32);
+                        }
+                    }
+                }
+                let (mixer, fx) = build_mixer();
+                board::run(mixer, &fx, if seconds == 0 { 3600 } else { seconds })
+            } else if m.as_bytes() == b"duel" {
+                match target {
+                    Some(dir) => {
+                        let folder = args.next();
+                        duel_files(dir.as_str(), folder)
+                    }
+                    None => Ok(()),
+                }
+            } else if m.as_bytes() == b"picture" {
+                let (_mixer, fx) = build_mixer();
+                match target {
+                    Some(path) => board::picture(&fx, path.as_str()),
+                    None => Ok(()),
+                }
+            } else {
+                match target {
+                    Some(dir) => write(dir.as_str()),
+                    None => {
+                        println!("usage: sound_board write DIR | play | window [SECONDS] | picture FILE | duel DIR [USER_SOUNDS]");
+                        Ok(())
+                    }
+                }
+            }
+        }
+        None => play(),
+    };
+    if let Err(e) = result {
+        println!("error: {}", e);
+    }
+}
+
+/// A level in thousandths, for printing.
+fn milli(level: f32) -> u32 {
+    let scaled: f32 = plain(real(level) * real(1000.0));
+    let n: u32 = scaled.cast();
+    n
+}
+
+/// The scripted duel as `DIR/duel.wav`, with its level second by second.
+#[unconfined]
+#[partial]
+fn duel_files(dir: &str, folder: Option<String>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let clock = Clock::start();
+    let (bits, replaced) = match folder {
+        Some(f) => duel::render(Some(f.as_str())),
+        None => duel::render(None),
+    };
+    println!("rendered 24 s in {} ms; {} sounds from the user's folder", clock.micros() / 1000, replaced);
+    let samples = floats(bits.as_slice());
+    let mut peak: f32 = 0.0;
+    let mut outside: u32 = 0;
+    let mut second: u32 = 0;
+    let mut loudest: f32 = 0.0;
+    let mut n: u32 = 0;
+    for &s in samples.as_slice() {
+        let a = s.abs();
+        if !(a <= 1.0) {
+            outside = outside.saturating_add(1);
+        }
+        if a > peak {
+            peak = a;
+        }
+        if a > loudest {
+            loudest = a;
+        }
+        n = n.saturating_add(1);
+        if n == 96000 {
+            println!("second {}: peak {} thousandths", second, milli(loudest));
+            second = second.saturating_add(1);
+            n = 0;
+            loudest = 0.0;
+        }
+    }
+    println!("peak {} thousandths, samples outside [-1, 1]: {}", milli(peak), outside);
+    save(dir, "duel", 2, samples.as_slice())
+}
+
+#[unconfined]
+#[partial]
+fn build_mixer() -> (Mixer, Effects) {
+    let clock = Clock::start();
+    let mut bank = Bank::new();
+    let fx = effects::make(&mut bank);
+    let score = music::compose(&mut bank);
+    println!("made {} clips in {} ms", bank.clips.len(), clock.micros() / 1000);
+    let mut mixer = Mixer::new(bank);
+    mixer.score = score;
+    (mixer, fx)
+}
+
+#[unconfined]
+#[partial]
+fn floats(bits: &[u32]) -> Vec<f32> {
+    let mut out = Vec::new();
+    for &b in bits {
+        out.push(f32::from_bits(b));
+    }
+    out
+}
+
+/// Renders `seconds` of the mixer and appends the samples.
+#[unconfined]
+#[partial]
+fn run(mixer: &mut Mixer, out: &mut Vec<u32>, millis: u32) {
+    mixer.render(out, millis.saturating_mul(48));
+}
+
+#[unconfined]
+#[partial]
+fn save(dir: &str, name: &str, channels: u16, samples: &[f32]) -> std::io::Result<()> {
+    std::fs::write(format!("{}/{}.wav", dir, name), wav::encode(channels, samples))
+}
+
+#[unconfined]
+#[partial]
+fn write(dir: &str) -> std::io::Result<()> {
+    let (mut mixer, fx) = build_mixer();
+    std::fs::create_dir_all(dir)?;
+    let named = fx.named();
+    for &(name, id) in named.as_slice() {
+        if let Some(clip) = mixer.bank.clips.get(id as usize) {
+            save(dir, name, 1, clip.samples.as_slice())?;
+        }
+    }
+
+    // The score: 20 s calm, then the battle layer comes in for 20 s.
+    let clock = Clock::start();
+    let mut out = Vec::new();
+    mixer.apply(Command::Score(true, 0.0));
+    run(&mut mixer, &mut out, 20000);
+    mixer.apply(Command::Score(true, 1.0));
+    run(&mut mixer, &mut out, 20000);
+    println!("rendered 40 s of score in {} ms", clock.micros() / 1000);
+    save(dir, "score", 2, floats(out.as_slice()).as_slice())?;
+
+    // A scene: night, steps, a duel.
+    mixer.apply(Command::Score(true, 0.6));
+    let mut out = Vec::new();
+    let mut wind = Play::new(fx.wind, Bus::Ambient);
+    wind.looping = true;
+    wind.gain = 0.35;
+    wind.fade_in = 1.0;
+    mixer.play(1, wind);
+    let mut insects = Play::new(fx.insects, Bus::Ambient);
+    insects.looping = true;
+    insects.gain = 0.3;
+    insects.pan = 0.4;
+    mixer.play(2, insects);
+    let mut bell = Play::new(fx.temple_bell, Bus::Sfx);
+    bell.gain = 0.5;
+    bell.reverb = 0.3;
+    mixer.play(3, bell);
+    run(&mut mixer, &mut out, 1500);
+    let mut k: u32 = 0;
+    while k < 4 {
+        let mut step = Play::new(fx.step_tatami[(k % 3) as usize], Bus::Sfx);
+        step.pan = if k % 2 == 0 { -0.2 } else { 0.2 };
+        step.gain = 0.7;
+        mixer.play(10, step);
+        run(&mut mixer, &mut out, 420);
+        k = k + 1;
+    }
+    let script: [(u32, f32, u32); 8] = [
+        (fx.door_slide, 0.0, 1100),
+        (fx.swing[0], -0.3, 220),
+        (fx.clash[0], 0.0, 600),
+        (fx.swing[1], 0.3, 200),
+        (fx.parry, 0.1, 900),
+        (fx.swing[2], -0.1, 260),
+        (fx.flesh[0], 0.1, 500),
+        (fx.break_wood, -0.5, 1500),
+    ];
+    for &(clip, pan, wait) in script.as_slice() {
+        let mut p = Play::new(clip, Bus::Sfx);
+        p.pan = pan;
+        p.reverb = 0.18;
+        p.ducks = 0.35;
+        mixer.play(11, p);
+        run(&mut mixer, &mut out, wait);
+    }
+    // Twelve of the loudest at once, to see the limiter.
+    let mut k: u32 = 0;
+    while k < 12 {
+        let mut p = Play::new(fx.clash[(k % 3) as usize], Bus::Sfx);
+        p.gain = 1.5;
+        mixer.play(100 + k, p);
+        k = k + 1;
+    }
+    run(&mut mixer, &mut out, 1500);
+    save(dir, "scene", 2, floats(out.as_slice()).as_slice())?;
+    println!("wrote {}", dir);
+    Ok(())
+}
+
+/// Listens to the sink's monitor for a time, and gives frames, non-silent frames and the peak.
+#[unconfined]
+#[partial]
+fn listen(recorder: &mut Pulse, channel: u32, frames: u32) -> std::io::Result<(u32, u32, f32)> {
+    let mut seen: u32 = 0;
+    let mut loud: u32 = 0;
+    let mut peak = 0.0f32;
+    while seen < frames {
+        match recorder.read()? {
+            Message::Data(c, data) => {
+                if c == channel {
+                    let mut at: usize = 0;
+                    while at.saturating_add(4) <= data.len() {
+                        let v = match data.get(at..at.saturating_add(4)) {
+                            Some(q) => match q.first_chunk::<4>() {
+                                Some(&four) => f32::from_le_bytes(four),
+                                None => 0.0,
+                            },
+                            None => 0.0,
+                        };
+                        if v.abs() > peak {
+                            peak = v.abs();
+                        }
+                        if v.abs() > 0.001 {
+                            loud = loud.saturating_add(1);
+                        }
+                        seen = seen.saturating_add(1);
+                        at = at.saturating_add(4);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((seen, loud, peak))
+}
+
+#[unconfined]
+#[partial]
+fn play() -> std::io::Result<()> {
+    let (mixer, fx) = build_mixer();
+    let capture = std::env::var_bytes(b"SOUND_BOARD_CAPTURE").is_some();
+    let mut recorder = Pulse::connect(b"sound board monitor")?;
+    let channel = if capture { recorder.open_record(b"@DEFAULT_MONITOR@", 48000, 1, 960)? } else { 0 };
+    let mut speaker = Speaker::start(mixer);
+    speaker.send(Command::Score(true, 0.3));
+    let mut wind = Play::new(fx.wind, Bus::Ambient);
+    wind.looping = true;
+    wind.gain = 0.3;
+    wind.fade_in = 1.0;
+    let _wind = speaker.play(wind);
+    let named = fx.named();
+    let clock = Clock::start();
+    for &(name, id) in named.as_slice() {
+        if id == fx.wind || id == fx.insects {
+            continue;
+        }
+        let mut p = Play::new(id, Bus::Sfx);
+        p.reverb = 0.15;
+        let _voice = speaker.play(p);
+        if capture {
+            let (frames, loud, peak) = listen(&mut recorder, channel, 19200)?;
+            println!("{}: monitor frames {} non-silent {} peak {}", name, frames, loud, peak);
+        } else {
+            println!("{}", name);
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+    let s = speaker.stats();
+    println!(
+        "after {} ms: connected {} failed {} playing {} frames {} requests {} underflows {} buffered_frames {} sink_us {}",
+        clock.micros() / 1000, s.connected, s.failed, s.playing, s.frames, s.requests, s.underflows, s.buffered_frames,
+        s.sink_micros
+    );
+    speaker.stop();
+    println!("stopped");
+    Ok(())
+}

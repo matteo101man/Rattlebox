@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# rb_inspect FILE..      counts and load time of each GLB, one after the other
+# rb_inspect --set DIR   loads the whole demo set under DIR (assets/) on threads, and times it
+rattle_binary(
+    name = "rb_inspect",
+    o3 = True,
+    processor = "x86-64-v3",
+    visibility = ["//visibility:public"],
+    whole_program = True,
+    deps = [
+        "//rb_asset",
+        "//rb_data",
+        "@rattle//library/std",
+    ],
+)

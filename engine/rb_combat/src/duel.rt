@@ -1,0 +1,456 @@
+//! Two fighters in a world: movement, blades, what each blow does, blade lock and hit-stop.
+
+use crate::blade::{self, Segment};
+use crate::fighter::{Action, Fighter, Intent};
+use crate::moves::{self, Move};
+use crate::vitals::{Blow, Outcome, land};
+use rb_math::scalar::mul;
+use rb_math::{Vec3, yaw_of};
+use rb_physics::World;
+use rb_physics::controller::separate;
+use rb_physics::geom::{Capsule, sweep_blade_capsule};
+
+/// Radius of a body for hits.
+const BODY_RADIUS: f32 = 0.24;
+/// From this damage a blow throws the target.
+const HEAVY: u32 = 24;
+/// How close in time and space two cuts must be to lock.
+const CLASH_EARLY: u32 = 5;
+const CLASH_REACH: f32 = 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Swing,
+    Wound,
+    Death,
+    Block,
+    Parry,
+    GuardBreak,
+    Lock,
+    LockBroken,
+    Draw,
+}
+
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: EventKind,
+    /// The fighter it is about: the one who swung, was hurt or blocked.
+    pub who: u32,
+    pub point: Vec3,
+}
+
+#[derive(Drop)]
+pub struct Duel {
+    pub one: Fighter,
+    pub two: Fighter,
+    pub tick: u32,
+    /// Ticks left of the freeze after a blow lands.
+    pub hit_stop: u32,
+    /// Blades from the game's animation, in place of the built-in arcs.
+    pub blade_one: Option<Segment>,
+    pub blade_two: Option<Segment>,
+    /// The bodies' capsules in the world, from the game's animation. Empty: one upright capsule.
+    pub hurt_one: Vec<Capsule>,
+    pub hurt_two: Vec<Capsule>,
+    /// What happened in the last tick.
+    pub events: Vec<Event>,
+    last_one: Segment,
+    last_two: Segment,
+    before_one: Segment,
+    before_two: Segment,
+    /// Presses made during a freeze, for the tick after it.
+    kept_one: Intent,
+    kept_two: Intent,
+}
+
+fn body(fighter: Fighter) -> Capsule {
+    let p = fighter.body.position;
+    Capsule { a: p + Vec3::new(0.0, 0.3, 0.0), b: p + Vec3::new(0.0, 1.55, 0.0), radius: BODY_RADIUS }
+}
+
+fn blow(attacker: Fighter, target: Fighter, attack: Move) -> Blow {
+    let timing = attacker.table.timing(attack);
+    let toward = (attacker.body.position - target.body.position).normalize();
+    Blow {
+        damage: timing.damage,
+        posture: timing.posture,
+        frontal: target.forward().dot(toward) > 0.3,
+        blockable: attack.blockable(),
+    }
+}
+
+/// The first point at which the swept blade meets one of the target's capsules.
+fn touch(from: Segment, to: Segment, target: Fighter, hurt: &[Capsule]) -> Option<Vec3> {
+    if hurt.is_empty() {
+        return match sweep_blade_capsule(from.base, from.tip, to.base, to.tip, body(target)) {
+            Some((_, point)) => Some(point),
+            None => None,
+        };
+    }
+    let mut first: Option<(f32, Vec3)> = None;
+    for &capsule in hurt {
+        match sweep_blade_capsule(from.base, from.tip, to.base, to.tip, capsule) {
+            Some((t, point)) => {
+                let earlier = match first {
+                    Some((best, _)) => t < best,
+                    None => true,
+                };
+                if earlier {
+                    first = Some((t, point));
+                }
+            }
+            None => {}
+        }
+    }
+    match first {
+        Some((_, point)) => Some(point),
+        None => None,
+    }
+}
+
+/// One fighter's swept blade against the other. Both are changed as the outcome says.
+fn strike(attacker: &mut Fighter, target: &mut Fighter, from: Segment, to: Segment, hurt: &[Capsule]) -> Option<(EventKind, Vec3)> {
+    if !attacker.striking() {
+        return None;
+    }
+    let attack = match attacker.action {
+        Action::Attack(attack) => attack,
+        _ => return None,
+    };
+    let point = match touch(from, to, *target, hurt) {
+        Some(point) => point,
+        None => return None,
+    };
+    let what = blow(*attacker, *target, attack);
+    let defence = target.defence();
+    let outcome = land(attacker.vitals, &mut attacker.swing, &mut target.vitals, defence, what);
+    let away = (target.body.position - attacker.body.position).normalize();
+    let heavy = what.damage >= HEAVY || attack == Move::Kick || match outcome {
+        Outcome::GuardBroken => true,
+        _ => false,
+    };
+    match outcome {
+        Outcome::Nothing => {}
+        Outcome::Killed => {
+            target.struck_back = !what.frontal;
+            target.knock = away.scale(if heavy { 6.5 } else { 2.5 });
+        }
+        Outcome::Wounded | Outcome::GuardBroken => {
+            target.struck_back = !what.frontal;
+            target.knock = away.scale(if heavy { 6.0 } else { 1.2 });
+        }
+        _ => {
+            target.struck_back = !what.frontal;
+            target.knock = away.scale(if heavy { 3.0 } else { 0.8 });
+        }
+    }
+    match outcome {
+        Outcome::Nothing => None,
+        Outcome::Wounded => {
+            target.enter(Action::Hit);
+                        Some((EventKind::Wound, point))
+        }
+        Outcome::Killed => {
+            target.enter(Action::Dead);
+            Some((EventKind::Death, point))
+        }
+        Outcome::Blocked => {
+            target.enter(Action::GuardHit);
+                        Some((EventKind::Block, point))
+        }
+        Outcome::Parried => {
+            target.enter(Action::Parry);
+            attacker.enter(Action::Parried);
+            let _ = attacker.vitals.strain(30);
+            Some((EventKind::Parry, point))
+        }
+        Outcome::GuardBroken => {
+            target.enter(Action::Stagger);
+            Some((EventKind::GuardBreak, point))
+        }
+    }
+}
+
+/// A cut that is falling now, or will within a few ticks.
+fn committed(f: Fighter) -> bool {
+    match f.action {
+        Action::Attack(attack) => {
+            let t = f.table.timing(attack);
+            attack != Move::Kick && !f.swing.done && f.ticks.saturating_add(CLASH_EARLY) >= t.hit_from && f.ticks <= t.hit_to
+        }
+        _ => false,
+    }
+}
+
+/// Two cuts that fall together, face to face and in reach, meet: the blades lock.
+fn clashes(one: Fighter, two: Fighter) -> bool {
+    (one.striking() || two.striking())
+        && committed(one)
+        && committed(two)
+        && one.forward().dot(two.forward()) < -0.8
+        && (one.body.position - two.body.position).length() < CLASH_REACH
+}
+
+fn steer(me: &mut Fighter, other: Vec3, intent: Intent) {
+    if intent.face {
+        let rate = me.turn_rate();
+        me.turn_toward(intent.face_yaw, rate);
+        return;
+    }
+    let d = other - me.body.position;
+    if d.length_squared() > 0.0001 {
+        let rate = me.turn_rate();
+        me.turn_toward(yaw_of(d.x(), d.z()), rate);
+    }
+}
+
+impl Duel {
+    /// The two face each other, `distance` apart along X, swords away.
+    pub fn new(distance: f32) -> Duel {
+        let half = mul(distance, 0.5);
+        let one = Fighter::new(Vec3::new(mul(half, -1.0), 0.0, 0.0), 1.5707964);
+        let two = Fighter::new(Vec3::new(half, 0.0, 0.0), -1.5707964);
+        Duel {
+            one,
+            two,
+            tick: 0,
+            hit_stop: 0,
+            blade_one: None,
+            blade_two: None,
+            hurt_one: Vec::new(),
+            hurt_two: Vec::new(),
+            events: Vec::new(),
+            last_one: blade::segment(one),
+            last_two: blade::segment(two),
+            before_one: blade::segment(one),
+            before_two: blade::segment(two),
+            kept_one: Intent::none(),
+            kept_two: Intent::none(),
+        }
+    }
+
+    /// The path of a live blade in the last tick, for things that are not fighters (doors, screens,
+    /// paper): where it was, where it is, and a swing number that no other attack of the duel has.
+    /// `who` is 1 or 2.
+    pub fn sweep(&self, who: u32) -> Option<(Segment, Segment, u32)> {
+        let (fighter, from, to) = if who == 1 {
+            (self.one, self.before_one, self.last_one)
+        } else {
+            (self.two, self.before_two, self.last_two)
+        };
+        let live = match fighter.action {
+            Action::Attack(attack) => {
+                let t = fighter.table.timing(attack);
+                fighter.vitals.alive() && fighter.ticks >= t.hit_from && fighter.ticks <= t.hit_to
+            }
+            _ => false,
+        };
+        if live {
+            Some((from, to, fighter.serial.wrapping_mul(2).wrapping_add(who)))
+        } else {
+            None
+        }
+    }
+
+    pub fn over(&self) -> bool {
+        !self.one.vitals.alive() || !self.two.vitals.alive()
+    }
+
+    /// 1 or 2 for the winner, 0 while both live or both fell.
+    pub fn winner(&self) -> u32 {
+        match (self.one.vitals.alive(), self.two.vitals.alive()) {
+            (true, false) => 1,
+            (false, true) => 2,
+            _ => 0,
+        }
+    }
+
+    fn note(&mut self, kind: EventKind, who: u32, point: Vec3) {
+        self.events.push(Event { kind, who, point });
+    }
+
+    /// One tick of 1/60 s.
+    pub fn step(&mut self, world: &World, first: Intent, second: Intent) {
+        self.events.clear();
+        self.tick = self.tick.wrapping_add(1);
+        if self.hit_stop > 0 {
+            self.hit_stop = self.hit_stop.saturating_sub(1);
+            self.kept_one = self.kept_one.then(first);
+            self.kept_two = self.kept_two.then(second);
+            return;
+        }
+        let first = self.kept_one.then(first);
+        let second = self.kept_two.then(second);
+        self.kept_one = Intent::none();
+        self.kept_two = Intent::none();
+        let sheathed_one = self.one.action == Action::Draw;
+        let sheathed_two = self.two.action == Action::Draw;
+        let e1 = self.one.step(first);
+        let e2 = self.two.step(second);
+        if !sheathed_one && self.one.action == Action::Draw {
+            let at = self.one.body.position;
+            self.note(EventKind::Draw, 1, at);
+        }
+        if !sheathed_two && self.two.action == Action::Draw {
+            let at = self.two.body.position;
+            self.note(EventKind::Draw, 2, at);
+        }
+        if e1.began {
+            let at = self.one.body.position;
+            self.note(EventKind::Swing, 1, at);
+        }
+        if e2.began {
+            let at = self.two.body.position;
+            self.note(EventKind::Swing, 2, at);
+        }
+        let other = self.two.body.position;
+        steer(&mut self.one, other, first);
+        let other = self.one.body.position;
+        steer(&mut self.two, other, second);
+        // A lunge stops short of the other body.
+        let gap = (self.two.body.position - self.one.body.position).length();
+        let mut m1 = e1.motion;
+        let mut m2 = e2.motion;
+        if gap < 0.95 {
+            match self.one.action {
+                Action::Attack(_) => m1 = Vec3::zero(),
+                _ => {}
+            }
+            match self.two.action {
+                Action::Attack(_) => m2 = Vec3::zero(),
+                _ => {}
+            }
+        }
+        let m1 = m1 + self.one.knock.scale(1.0 / 60.0);
+        let m2 = m2 + self.two.knock.scale(1.0 / 60.0);
+        self.one.knock = self.one.knock.scale(0.92);
+        self.two.knock = self.two.knock.scale(0.92);
+        self.one.drive = m1.scale(60.0);
+        self.two.drive = m2.scale(60.0);
+        self.one.body.advance(world, m1, 1.0 / 60.0);
+        self.two.body.advance(world, m2, 1.0 / 60.0);
+        if self.one.vitals.alive() && self.two.vitals.alive() {
+            separate(&mut self.one.body, &mut self.two.body);
+        }
+        let now_one = match self.blade_one {
+            Some(segment) => segment,
+            None => blade::segment(self.one),
+        };
+        let now_two = match self.blade_two {
+            Some(segment) => segment,
+            None => blade::segment(self.two),
+        };
+        if self.one.action == Action::Lock {
+            self.wrestle();
+        } else if clashes(self.one, self.two) {
+            self.one.enter(Action::Lock);
+            self.two.enter(Action::Lock);
+            self.note(EventKind::Lock, 0, (now_one.base + now_two.base).scale(0.5));
+            self.hit_stop = 4;
+        } else {
+            // The order swaps each tick, so that neither side wins the ties.
+            if self.tick % 2 == 0 {
+                let result = strike(&mut self.one, &mut self.two, self.last_one, now_one, self.hurt_two.as_slice());
+                self.after(result, 1);
+                let result = strike(&mut self.two, &mut self.one, self.last_two, now_two, self.hurt_one.as_slice());
+                self.after(result, 2);
+            } else {
+                let result = strike(&mut self.two, &mut self.one, self.last_two, now_two, self.hurt_one.as_slice());
+                self.after(result, 2);
+                let result = strike(&mut self.one, &mut self.two, self.last_one, now_one, self.hurt_two.as_slice());
+                self.after(result, 1);
+            }
+        }
+        self.before_one = self.last_one;
+        self.before_two = self.last_two;
+        self.last_one = now_one;
+        self.last_two = now_two;
+    }
+
+    fn after(&mut self, result: Option<(EventKind, Vec3)>, attacker: u32) {
+        let other = if attacker == 1 { 2 } else { 1 };
+        match result {
+            Some((kind, point)) => {
+                self.hit_stop = match kind {
+                    EventKind::Wound | EventKind::Death => 4,
+                    EventKind::Parry => 5,
+                    _ => 2,
+                };
+                self.note(kind, other, point);
+            }
+            None => {}
+        }
+    }
+
+    /// The blade lock: whoever presses more wins, and the loser staggers.
+    fn wrestle(&mut self) {
+        let lead = self.one.push >= self.two.push.saturating_add(4);
+        let trail = self.two.push >= self.one.push.saturating_add(4);
+        let time = self.one.ticks >= moves::LOCK_TICKS;
+        if !lead && !trail && !time {
+            return;
+        }
+        let at = (self.one.body.position + self.two.body.position).scale(0.5);
+        if lead || (time && self.one.push > self.two.push) {
+            self.one.enter(Action::Ready);
+            self.two.enter(Action::Stagger);
+            self.note(EventKind::LockBroken, 2, at);
+        } else if trail || (time && self.two.push > self.one.push) {
+            self.two.enter(Action::Ready);
+            self.one.enter(Action::Stagger);
+            self.note(EventKind::LockBroken, 1, at);
+        } else {
+            // Even: both are thrown back.
+            self.one.enter(Action::Parried);
+            self.two.enter(Action::Parried);
+            self.note(EventKind::LockBroken, 0, at);
+        }
+    }
+
+    /// A hash of everything that decides the future.
+    pub fn hash(&self, seed: u64) -> u64 {
+        let mut h = seed;
+        h = fold(h, self.tick);
+        h = fold_fighter(h, self.one);
+        fold_fighter(h, self.two)
+    }
+}
+
+pub fn fold(hash: u64, value: u32) -> u64 {
+    (hash ^ (value as u64)).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+fn action_code(action: Action) -> u32 {
+    match action {
+        Action::Sheathed => 0,
+        Action::Draw => 1,
+        Action::Sheathe => 2,
+        Action::Ready => 3,
+        Action::Attack(Move::Slash1) => 4,
+        Action::Attack(Move::Slash2) => 5,
+        Action::Attack(Move::Slash3) => 6,
+        Action::Attack(Move::Heavy) => 7,
+        Action::Attack(Move::Thrust) => 8,
+        Action::Attack(Move::Kick) => 9,
+        Action::Guard => 10,
+        Action::GuardHit => 11,
+        Action::Parry => 12,
+        Action::Parried => 13,
+        Action::Hit => 14,
+        Action::Stagger => 15,
+        Action::Dodge => 16,
+        Action::Lock => 17,
+        Action::Dead => 18,
+    }
+}
+
+fn fold_fighter(hash: u64, f: Fighter) -> u64 {
+    let mut h = fold(hash, f.vitals.health);
+    h = fold(h, f.vitals.posture);
+    h = fold(h, action_code(f.action));
+    h = fold(h, f.ticks);
+    h = fold(h, f.body.position.x().to_bits());
+    h = fold(h, f.body.position.y().to_bits());
+    h = fold(h, f.body.position.z().to_bits());
+    fold(h, f.yaw.to_bits())
+}

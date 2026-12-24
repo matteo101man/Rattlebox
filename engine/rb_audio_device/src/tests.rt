@@ -1,0 +1,23 @@
+use crate::Source;
+use rb_audio::clip::Bank;
+use rb_audio::mixer::{Command, Mixer};
+use rb_platform::audio::AudioSource;
+use std::sync::{Arc, Mutex};
+use std::vec::Vec;
+
+#[test]
+fn waiting_commands_are_taken_and_stereo_frames_come_out()
+    panics_only_if { ⊤ }
+{
+    let queue: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut guard = queue.lock();
+        guard.push(Command::Master(0.5));
+    }
+    let mut source = Source { mixer: Mixer::new(Bank::new()), queue: queue.clone() };
+    let mut out = Vec::new();
+    source.render(&mut out, 64);
+    assert_eq!(out.len(), 128);
+    let guard = queue.lock();
+    assert_eq!(guard.len(), 0);
+}

@@ -1,0 +1,217 @@
+//! Writes every `GlobalTransform`, parents before children.
+
+use crate::transform::{GlobalTransform, Transform};
+use core::simd::prelude::*;
+use rb_ecs::{ChildOf, Children, Cursor, Entity, SparseSet};
+
+/// A root is an entity with a `Transform` whose parent, if it has one, has none.
+fn is_root(child_of: &SparseSet<ChildOf>, transforms: &SparseSet<Transform>, entity: Entity) -> bool {
+    match child_of.get(entity) {
+        Some(link) => !transforms.contains(link.0),
+        None => true,
+    }
+}
+
+fn same(a: GlobalTransform, b: GlobalTransform) -> bool {
+    a.0.x.0.simd_eq(b.0.x.0).all()
+        && a.0.y.0.simd_eq(b.0.y.0).all()
+        && a.0.z.0.simd_eq(b.0.z.0).all()
+        && a.0.translation.0.simd_eq(b.0.translation.0).all()
+}
+
+/// Writes only a value that differs, so that change detection stays meaningful.
+fn store(globals: &mut SparseSet<GlobalTransform>, entity: Entity, value: GlobalTransform) {
+    match globals.get(entity) {
+        Some(&old) => {
+            if same(old, value) {
+                return;
+            }
+        }
+        None => {
+            let _ = globals.insert(entity, value);
+            return;
+        }
+    }
+    if let Some(slot) = globals.get_mut(entity) {
+        *slot = value;
+    }
+}
+
+/// The world transform of one entity, computed now from the locals, without waiting for `propagate`
+/// (Bevy's `TransformHelper`). `None` if it has no `Transform`.
+pub fn global_of(
+    child_of: &SparseSet<ChildOf>,
+    transforms: &SparseSet<Transform>,
+    entity: Entity,
+) -> Option<GlobalTransform> {
+    let mut affine = match transforms.get(entity) {
+        Some(local) => local.to_affine(),
+        None => return None,
+    };
+    let mut at = entity;
+    let mut steps: usize = 0;
+    'up: while steps < child_of.len() {
+        let parent = match child_of.get(at) {
+            Some(link) => link.0,
+            None => break,
+        };
+        match transforms.get(parent) {
+            Some(local) => affine = local.to_affine() * affine,
+            None => break,
+        }
+        at = parent;
+        steps = steps.saturating_add(1);
+    }
+    Some(GlobalTransform(affine))
+}
+
+/// What has to be known to skip unchanged subtrees: the tick of the previous propagation, and the
+/// entities that have lost a parent since then.
+#[derive(Drop)]
+struct Since {
+    last_run: u64,
+    orphaned: Vec<Entity>,
+}
+
+impl Since {
+    fn touched(&self, child_of: &SparseSet<ChildOf>, transforms: &SparseSet<Transform>, entity: Entity) -> bool {
+        if transforms.changed_tick(entity) > self.last_run || child_of.changed_tick(entity) > self.last_run {
+            return true;
+        }
+        for &each in self.orphaned.as_slice() {
+            if each.same(entity) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// `propagate`, but an entity is only recomputed if its `Transform` or parent link changed since
+/// `last_run`, it has no global yet, or an ancestor's global moved. `last_run` is the world's `last_run`
+/// inside the system that calls this; `0` recomputes everything. A write made outside any system, after
+/// this one ran, carries the same tick and is not seen.
+pub fn propagate_changed(
+    child_of: &SparseSet<ChildOf>,
+    children: &SparseSet<Children>,
+    transforms: &SparseSet<Transform>,
+    globals: &mut SparseSet<GlobalTransform>,
+    last_run: u64,
+) {
+    let mut since = Since { last_run, orphaned: Vec::new() };
+    let mut cursor = Cursor::new();
+    let removed = child_of.removed();
+    while let Some(&entity) = removed.next(&mut cursor) {
+        since.orphaned.push(entity);
+    }
+    // The flag says that the parent's global moved, so this one must be recomputed.
+    let mut stack: Vec<(Entity, GlobalTransform, bool)> = Vec::new();
+    let mut i: usize = 0;
+    while i < transforms.len() {
+        if let Some(entity) = transforms.entity_at(i) {
+            if is_root(child_of, transforms, entity) {
+                // A root whose parent lost its `Transform` cannot be seen from change ticks.
+                let forced = child_of.contains(entity);
+                visit(child_of, children, transforms, globals, &since, entity, None, forced, &mut stack);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    while let Some((entity, parent, moved)) = stack.pop() {
+        visit(child_of, children, transforms, globals, &since, entity, Some(parent), moved, &mut stack);
+    }
+}
+
+fn visit(
+    child_of: &SparseSet<ChildOf>,
+    children: &SparseSet<Children>,
+    transforms: &SparseSet<Transform>,
+    globals: &mut SparseSet<GlobalTransform>,
+    since: &Since,
+    entity: Entity,
+    parent: Option<GlobalTransform>,
+    forced: bool,
+    stack: &mut Vec<(Entity, GlobalTransform, bool)>,
+) {
+    let local = match transforms.get(entity) {
+        Some(local) => local,
+        None => return,
+    };
+    let known = match globals.get(entity) {
+        Some(&old) => Some(old),
+        None => None,
+    };
+    let (global, moved) = match known {
+        Some(old) if !forced && !since.touched(child_of, transforms, entity) => (old, false),
+        _ => {
+            let fresh = match parent {
+                Some(parent) => GlobalTransform(parent.0 * local.to_affine()),
+                None => GlobalTransform(local.to_affine()),
+            };
+            let moved = match known {
+                Some(old) => !same(old, fresh),
+                None => true,
+            };
+            store(globals, entity, fresh);
+            (fresh, moved)
+        }
+    };
+    if let Some(entry) = children.get(entity) {
+        for &child in entry.list.as_slice() {
+            stack.push((child, global, moved));
+        }
+    }
+}
+
+/// `global(root) = local(root)`, `global(child) = global(parent) * local(child)`. A missing
+/// `GlobalTransform` is added.
+pub fn propagate(
+    child_of: &SparseSet<ChildOf>,
+    children: &SparseSet<Children>,
+    transforms: &SparseSet<Transform>,
+    globals: &mut SparseSet<GlobalTransform>,
+) {
+    // Parent globals wait on the stack with each child, so the parent is always written first.
+    let mut stack: Vec<(Entity, GlobalTransform)> = Vec::new();
+    let mut i: usize = 0;
+    while i < transforms.len() {
+        if let Some(entity) = transforms.entity_at(i) {
+            if is_root(child_of, transforms, entity) {
+                if let Some(local) = transforms.get(entity) {
+                    let global = GlobalTransform(local.to_affine());
+                    store(globals, entity, global);
+                    push_children(children, entity, global, &mut stack);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    // Every entity has at most one parent, so it is pushed at most once.
+    while let Some((entity, parent)) = stack.pop() {
+        if let Some(local) = transforms.get(entity) {
+            let global = GlobalTransform(parent.0 * local.to_affine());
+            store(globals, entity, global);
+            push_children(children, entity, global, &mut stack);
+        }
+    }
+}
+
+fn push_children(
+    children: &SparseSet<Children>,
+    entity: Entity,
+    global: GlobalTransform,
+    stack: &mut Vec<(Entity, GlobalTransform)>,
+) {
+    if let Some(entry) = children.get(entity) {
+        push_all(entry.list.as_slice(), global, stack);
+    }
+}
+
+/// Stacks each child with its parent's finished global transform, and nothing else.
+fn push_all(list: &[Entity], global: GlobalTransform, stack: &mut Vec<(Entity, GlobalTransform)>)
+    ensures paired { stack.new ≡ stack.old ++ specs.paired global list.now }
+{
+    for &child in list {
+        stack.push((child, global));
+    }
+}

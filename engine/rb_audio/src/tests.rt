@@ -1,0 +1,219 @@
+use crate::clip::{Bank, Clip};
+use crate::limit::safe_bits;
+use crate::mixer::{Bus, Command, Mixer, Play, pan_gains};
+use crate::music;
+use crate::ring::{Ring, wrap_index};
+use std::vec::Vec;
+
+fn value(bits: u32) -> f32 {
+    f32::from_bits(bits)
+}
+
+#[test]
+fn safe_bits_known_values()
+    panics_only_if { ⊤ }
+{
+    assert!(value(safe_bits(0.5f32.to_bits())) == 0.5);
+    assert!(value(safe_bits((-0.5f32).to_bits())) == -0.5);
+    assert!(value(safe_bits(3.0f32.to_bits())) == 1.0);
+    assert!(value(safe_bits((-3.0f32).to_bits())) == -1.0);
+    assert!(value(safe_bits(f32::INFINITY.to_bits())) == 1.0);
+    assert!(value(safe_bits(f32::NEG_INFINITY.to_bits())) == -1.0);
+    assert_eq!(safe_bits(f32::NAN.to_bits()), 0);
+}
+
+#[test]
+fn ring_keeps_order()
+    panics_only_if { ⊤ }
+{
+    let mut ring = Ring::new(3);
+    assert!(ring.push(1.0));
+    assert!(ring.push(2.0));
+    assert!(ring.push(3.0));
+    assert!(!ring.push(4.0));
+    assert!(matches!(ring.pop(), Some(v) if v == 1.0));
+    assert!(ring.push(4.0));
+    assert!(matches!(ring.pop(), Some(v) if v == 2.0));
+    assert!(matches!(ring.pop(), Some(v) if v == 3.0));
+    assert!(matches!(ring.pop(), Some(v) if v == 4.0));
+    assert!(ring.pop().is_none());
+    assert_eq!(wrap_index(2, 2, 3), 1);
+}
+
+fn constant_bank(level: f32, frames: usize) -> Bank {
+    let mut bank = Bank::new();
+    let _id = bank.add(Clip::mono(vec![level; frames]));
+    bank
+}
+
+#[test]
+fn mixer_plays_and_ends_a_voice()
+    panics_only_if { ⊤ }
+{
+    let mut m = Mixer::new(constant_bank(0.5, 100));
+    m.apply(Command::Master(1.0));
+    let mut p = Play::new(0, Bus::Sfx);
+    p.pan = -1.0;
+    m.apply(Command::Play(7, p));
+    let mut out = Vec::new();
+    m.render(&mut out, 64);
+    assert_eq!(out.len(), 128);
+    // Panned fully left: the left channel has the level, the right none.
+    let l = value(match out.get(0) {
+        Some(&b) => b,
+        None => 0,
+    });
+    let r = value(match out.get(1) {
+        Some(&b) => b,
+        None => 0,
+    });
+    assert!(l > 0.4 && l < 0.51);
+    assert!(r == 0.0);
+    assert_eq!(m.voices(), 1);
+    out.clear();
+    m.render(&mut out, 128);
+    assert_eq!(m.voices(), 0);
+}
+
+#[test]
+fn loud_mix_stays_in_range()
+    panics_only_if { ⊤ }
+{
+    let mut m = Mixer::new(constant_bank(1.0, 4000));
+    let mut k = 0;
+    while k < 40 {
+        let mut p = Play::new(0, Bus::Sfx);
+        p.gain = 4.0;
+        p.reverb = 0.5;
+        m.apply(Command::Play(k, p));
+        k = k + 1;
+    }
+    let mut out = Vec::new();
+    m.render(&mut out, 2048);
+    let mut most: f32 = 0.0;
+    for &b in out.as_slice() {
+        let v = value(b).abs();
+        assert!(v <= 1.0);
+        if v > most {
+            most = v;
+        }
+    }
+    assert!(most > 0.9);
+}
+
+#[test]
+fn pan_is_equal_power()
+    panics_only_if { ⊤ }
+{
+    let (l, r) = pan_gains(1.0, 0.0);
+    assert!(l > 0.707 && l < 0.7072 && r > 0.707 && r < 0.7072);
+}
+
+#[test]
+fn ducking_lowers_music_only()
+    panics_only_if { ⊤ }
+{
+    let mut m = Mixer::new(constant_bank(0.5, 48000));
+    let mut p = Play::new(0, Bus::Music);
+    p.looping = true;
+    m.apply(Command::Play(1, p));
+    let mut out = Vec::new();
+    m.render(&mut out, 64);
+    let before = value(match out.get(100) {
+        Some(&b) => b,
+        None => 0,
+    });
+    m.apply(Command::Duck(0.6, 1.0));
+    out.clear();
+    m.render(&mut out, 1024);
+    let after = value(match out.get(2000) {
+        Some(&b) => b,
+        None => 0,
+    });
+    assert!(before > 0.01);
+    let ratio = crate::num::plain(crate::num::real(after) / crate::num::real(before));
+    assert!(ratio < 0.5 && ratio > 0.3);
+}
+
+#[test]
+fn score_emits_notes_and_loops()
+    panics_only_if { ⊤ }
+{
+    let mut bank = Bank::new();
+    let mut score = music::compose(&mut bank);
+    score.set(true, 1.0);
+    let mut notes = Vec::new();
+    score.advance(64, &mut notes);
+    let first = notes.len();
+    assert!(first >= 3);
+    let mut done: u32 = 64;
+    while done < score.length_frames() {
+        notes.clear();
+        score.advance(64, &mut notes);
+        done = done.saturating_add(64);
+    }
+    notes.clear();
+    score.advance(64, &mut notes);
+    assert!(notes.len() == 0 || notes.len() == first);
+}
+
+#[test]
+fn the_score_is_heard_through_the_mixer()
+    panics_only_if { ⊤ }
+{
+    let mut bank = Bank::new();
+    let score = music::compose(&mut bank);
+    let mut m = Mixer::new(bank);
+    m.score = score;
+    m.apply(Command::Score(true, 0.0));
+    let mut out = Vec::new();
+    m.render(&mut out, 4800);
+    let mut loud: u32 = 0;
+    for &b in out.as_slice() {
+        if value(b).abs() > 0.001 {
+            loud = loud.saturating_add(1);
+        }
+    }
+    assert!(m.voices() >= 2);
+    assert!(loud > 1000);
+}
+
+#[test]
+fn far_sounds_are_quieter_and_to_their_side()
+    panics_only_if { ⊤ }
+{
+    let ear = crate::spatial::Listener {
+        position: rb_math::Vec3::new(0.0, 0.0, 0.0),
+        right: rb_math::Vec3::new(1.0, 0.0, 0.0),
+    };
+    let near = crate::spatial::place(ear, rb_math::Vec3::new(1.0, 0.0, 0.0), 2.0, 1.0);
+    let far = crate::spatial::place(ear, rb_math::Vec3::new(-10.0, 0.0, 0.0), 2.0, 1.0);
+    assert!(near.gain == 1.0 && near.pan > 0.8 && near.cutoff == 0.0);
+    assert!(far.gain < 0.21 && far.gain > 0.19 && far.pan < -0.8 && far.cutoff == 6000.0);
+}
+
+#[test]
+fn distance_curves_doppler_and_a_stream()
+    panics_only_if { ⊤ }
+{
+    use crate::spatial::{Curve, attenuation, doppler};
+    assert_eq!(attenuation(Curve::Inverse, 1.0, 2.0, 1.0), 1.0);
+    assert_eq!(attenuation(Curve::Inverse, 4.0, 2.0, 1.0), 0.5);
+    assert_eq!(attenuation(Curve::InverseSquare, 4.0, 2.0, 1.0), 0.25);
+    assert_eq!(attenuation(Curve::Linear(10.0), 6.0, 2.0, 1.0), 0.5);
+    assert_eq!(attenuation(Curve::Linear(10.0), 60.0, 2.0, 1.0), 0.0);
+    assert!(doppler(34.3, 0.0) > 1.10 && doppler(34.3, 0.0) < 1.12);
+    assert!(doppler(-34.3, 0.0) < 0.91);
+    assert_eq!(doppler(0.0, 0.0), 1.0);
+
+    let mut stream = crate::stream::Stream::new(0.5);
+    assert_eq!(stream.feed(&[1.0, -1.0, 0.5, 0.5, 9.0]), 4);
+    assert_eq!(stream.waiting(), 2);
+    let mut out = [0.0f32; 8];
+    stream.mix_into(&mut out);
+    assert_eq!(out[0], 0.5);
+    assert_eq!(out[1], -0.5);
+    assert_eq!(out[2], 0.25);
+    assert_eq!(out[4], 0.0);
+    assert_eq!(stream.waiting(), 0);
+}

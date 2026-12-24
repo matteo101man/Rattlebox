@@ -1,0 +1,63 @@
+use crate::*;
+
+fn near(a: f32, b: f32) -> bool {
+    rb_math::scalar::sub(a, b).abs() < 0.0001
+}
+
+#[test]
+fn overlaps()
+    panics_only_if { ⊤ }
+{
+    let a = Circle { center: [0.0, 0.0], radius: 1.0 };
+    let b = Circle { center: [1.5, 0.0], radius: 1.0 };
+    assert!(matches!(circle_circle(a, b), Some(c) if near(c.depth, 0.5) && c.normal[0] == -1.0));
+    assert!(circle_circle(a, Circle { center: [2.5, 0.0], radius: 1.0 }).is_none());
+    let r = Rect { center: [0.0, 0.0], half: [2.0, 1.0] };
+    let s = Rect { center: [3.0, 0.5], half: [1.5, 1.0] };
+    assert!(matches!(rect_rect(r, s), Some(c) if near(c.depth, 0.5) && c.normal[0] == -1.0));
+    let side = Circle { center: [2.5, 0.0], radius: 1.0 };
+    assert!(matches!(circle_rect(side, r), Some(c) if near(c.depth, 0.5) && c.normal[0] == 1.0));
+    // Near a corner the distance counts, not the box around the circle.
+    assert!(circle_rect(Circle { center: [2.8, 1.8], radius: 1.0 }, r).is_none());
+    let inside = Circle { center: [0.0, 0.75], radius: 0.5 };
+    assert!(matches!(circle_rect(inside, r), Some(c) if near(c.depth, 0.75) && c.normal[1] == 1.0));
+    let v = reflect([3.0, -4.0], [0.0, 1.0]);
+    assert!(v[0] == 3.0 && v[1] == 4.0);
+    assert!(reflect([3.0, 4.0], [0.0, 1.0])[1] == 4.0);
+}
+
+#[test]
+fn sweeps()
+    panics_only_if { ⊤ }
+{
+    let wall = Rect { center: [10.0, 0.0], half: [1.0, 5.0] };
+    // Far more than the wall's width in one step: still stopped at its face.
+    assert!(matches!(sweep_point_rect([0.0, 0.0], [100.0, 0.0], wall), Some(h)
+        if near(h.time, 0.09) && h.normal[0] == -1.0));
+    assert!(sweep_point_rect([0.0, 0.0], [5.0, 0.0], wall).is_none());
+    assert!(sweep_point_rect([0.0, 9.0], [100.0, 0.0], wall).is_none());
+    let ball = Circle { center: [0.0, 0.0], radius: 1.0 };
+    assert!(matches!(sweep_circle_rect(ball, [20.0, 0.0], wall), Some(h) if near(h.time, 0.4)));
+    // Past the corner: the box grown by the radius would be hit, the circle is not.
+    let block = Rect { center: [10.0, 0.0], half: [1.0, 1.0] };
+    let high = Circle { center: [0.0, 1.8], radius: 1.0 };
+    assert!(matches!(sweep_circle_rect(high, [20.0, 0.0], block), Some(h)
+        if near(h.time, 0.42) && near(h.normal[0], -0.6) && near(h.normal[1], 0.8)));
+    assert!(sweep_circle_rect(Circle { center: [0.0, 2.1], radius: 1.0 }, [20.0, 0.0], block).is_none());
+    let other = Circle { center: [10.0, 0.0], radius: 2.0 };
+    assert!(matches!(sweep_circle_circle(ball, [14.0, 0.0], other), Some(h) if near(h.time, 0.5)));
+    assert!(sweep_circle_circle(ball, [-14.0, 0.0], other).is_none());
+    let moving = Rect { center: [0.0, 0.0], half: [1.0, 1.0] };
+    assert!(matches!(sweep_rect_rect(moving, [16.0, 0.0], wall), Some(h) if near(h.time, 0.5)));
+}
+
+#[test]
+fn cells()
+    panics_only_if { ⊤ }
+{
+    let grid = Grid { origin: [-10.0, -10.0], cell: 5.0, columns: 4, rows: 3 };
+    assert!(matches!(grid.cell_of([0.0, 0.0]), (2, 2)));
+    assert!(matches!(grid.cell_of([-99.0, 99.0]), (0, 2)));
+    assert!(matches!(grid.cell_of([f32::NAN, 4.9]), (0, 2)));
+    assert!(grid_index(9, 4) == 3 && grid_index(0, 0) == 0);
+}

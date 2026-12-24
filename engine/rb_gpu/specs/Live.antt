@@ -1,0 +1,79 @@
+-- What an accepted command of `rb_gpu` may name.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rb_gpu.types use validate-Slot
+from native.List use get_elem?
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use length
+from std.Logic use ◌⊎◌
+from Prim.Native.Nat use ◌*◌
+
+-- The four bytes from `at` are there and, lowest first, spell `value`.
+abbrev pub WordAt : List ℕ → (at value : ℕ) → Type 0
+WordAt bytes at value =
+    (a b c d : ℕ) × (get_elem? bytes at ≡ some a) × (get_elem? bytes (at + 1) ≡ some b)
+        × (get_elem? bytes (at + 2) ≡ some c) × (get_elem? bytes (at + 3) ≡ some d)
+        × (value ≡ a + b * 256 + c * 65536 + d * 16777216)
+
+-- The 16-byte record `k` of a draw list is there, and the indices it asks for are among `indices`.
+abbrev pub RecordFits : List ℕ → (k indices : ℕ) → Type 0
+RecordFits bytes k indices =
+    (count first : ℕ) × WordAt bytes (k * 16) count × WordAt bytes (k * 16 + 8) first
+        × (first + count ≤ indices)
+
+-- So do the first `n` records.
+pub AllFit : List ℕ → (indices n : ℕ) → Type 0
+AllFit bytes indices zero = indices ≡ indices
+AllFit bytes indices (suc k) = RecordFits bytes k indices × AllFit bytes indices k
+
+-- The mesh is live, the list is whole records, and each draws only indices and vertices of the mesh.
+abbrev pub ListHolds : List validate-Slot → (id : ℕ) → List ℕ → Type 0
+ListHolds slots id bytes =
+    (vertices indices greatest n : ℕ)
+        × (get_elem? slots id ≡ some (validate-Slot.Mesh vertices indices greatest))
+        × (greatest < vertices) × (length bytes ≡ n * 16) × AllFit bytes indices n
+
+abbrev pub IsPipeline : List validate-Slot → ℕ → Type 0
+IsPipeline slots id = get_elem? slots id ≡ some validate-Slot.Pipeline
+
+abbrev pub IsMesh : List validate-Slot → ℕ → Type 0
+IsMesh slots id =
+    (vertices indices greatest : ℕ) × (get_elem? slots id ≡ some (validate-Slot.Mesh vertices indices greatest))
+
+-- The mesh is live, and the `count` indices from `first` and their vertices are in it.
+abbrev pub MeshHolds : List validate-Slot → (id first count : ℕ) → Type 0
+MeshHolds slots id first count =
+    (vertices indices greatest : ℕ)
+        × (get_elem? slots id ≡ some (validate-Slot.Mesh vertices indices greatest))
+        × (first + count ≤ indices) × (greatest < vertices)
+
+abbrev pub IsTexture : List validate-Slot → ℕ → Type 0
+IsTexture slots id =
+    (width height format : ℕ) × (get_elem? slots id ≡ some (validate-Slot.Texture width height format))
+
+abbrev pub IsTarget : List validate-Slot → ℕ → Type 0
+IsTarget slots id =
+    (format samples layers : ℕ) × (get_elem? slots id ≡ some (validate-Slot.Target format samples layers))
+
+abbrev pub IsSampled : List validate-Slot → ℕ → Type 0
+IsSampled slots id = IsTexture slots id ⊎ IsTarget slots id
+
+abbrev pub IsTargetOrNone : List validate-Slot → ℕ → Type 0
+IsTargetOrNone slots id = (id ≡ 0) ⊎ IsTarget slots id
+
+-- The buffer is live, and the `size` bytes from `offset` are in it.
+abbrev pub InBuffer : List validate-Slot → (id offset size : ℕ) → Type 0
+InBuffer slots id offset size =
+    (capacity : ℕ) × (get_elem? slots id ≡ some (validate-Slot.Buffer capacity)) × (offset + size ≤ capacity)
+
+-- The two facts a proof about a whole list needs.
+pub all-fit-none : (bytes : List ℕ) (indices : ℕ) → AllFit bytes indices zero
+unfolding AllFit
+all-fit-none _ indices = λ i. indices
+
+pub all-fit-more : (bytes : List ℕ) (indices k : ℕ) → RecordFits bytes k indices → AllFit bytes indices k
+    → AllFit bytes indices (suc k)
+unfolding AllFit
+all-fit-more _ _ _ one rest = (one, rest)

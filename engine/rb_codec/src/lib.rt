@@ -1,0 +1,47 @@
+//! Decoders and encoders for the files a game reads: zlib, PNG, JPEG, Radiance HDR, JSON, WAV, Ogg Vorbis.
+//! No IO. Every function takes any bytes and gives a result or an error.
+//!
+//! Contracts. The crate is `never_panics`: no input makes a decoder panic (memory exhaustion aborts, so every
+//! decoder bounds what it allocates by a multiple of the input's length). The zlib functions carry the theorems of
+//! `rattle/examples/zlib`: `inflate_exact` gives exactly what the reference decoder of RFC 1950/1951 gives, and
+//! what `deflate` writes decodes to its input. `png::decode` and `jpeg::decode` give `width * height * 4` bytes or an error, and
+//! `hdr::decode` gives `width * height * 3` values or an error.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod crc;
+pub mod hdr;
+pub mod jpeg;
+pub mod json;
+pub mod ogg;
+pub mod png;
+pub mod vorbis;
+pub mod wav;
+pub mod zlib;
+
+#[cfg(test)]
+mod image_cases;
+#[cfg(test)]
+mod image_tests;
+#[cfg(test)]
+mod ogg_case;
+#[cfg(test)]
+mod png_cases;
+#[cfg(test)]
+mod tests;
+
+/// Why some bytes were refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The data ends too soon.
+    Truncated,
+    /// The data breaks its format.
+    Invalid,
+    /// A checksum does not match.
+    Checksum,
+    /// Valid, maybe, but not something this crate reads.
+    Unsupported,
+    /// Larger than this crate accepts.
+    TooLarge,
+}

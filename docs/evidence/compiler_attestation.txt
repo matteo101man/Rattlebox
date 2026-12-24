@@ -1,0 +1,5 @@
+Thu Dec 24 01:33:55 UTC 2026
+f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0 *build/dl/rattle
+$ gh attestation verify build/dl/rattle --repo Divij-Bhoj/rattle-playground --format json
+{"commit":"e50bc8f4da517b9a69935185384caf81f7757801","run":"https://github.com/Divij-Bhoj/rattle-playground/actions/runs/50903629521/attempts/1","runner":"github-hosted","source":"https://github.com/Divij-Bhoj/rattle-playground","subject":[{"digest":{"sha256":"f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"},"name":"rattle"},{"digest":{"sha256":"5e7eba556b6e8ea40790132df99c77328b25a58ea0beb02f2bbf1f9613d0f785"},"name":"checked.tar.gz"}],"workflow":"https://github.com/Divij-Bhoj/rattle-playground/.github/workflows/compiler.yml@refs/heads/main"}
+exit 0

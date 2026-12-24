@@ -1,0 +1,194 @@
+//! The check behind `load_glb`'s contract. `specs.ValidModel` says what a `true` from `model` means.
+//! `skinning` checks more, without a contract: joint numbers against the skin of the node that draws the mesh,
+//! and the lengths of key lists.
+
+use rb_data::{Channel, Clip, Image, Material, Mesh, Model, Node, Part, Skin, Track};
+
+ghost { from native.List use get_elem? };
+
+pub fn below(items: &[u32], bound: usize) -> bool
+    ensures { result ≡ true → specs.Below items.now bound }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if items[k] as usize >= bound {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn fits(index: Option<u32>, bound: usize) -> bool
+    ensures { result ≡ true → specs.Fits index bound }
+{
+    match index {
+        Some(i) => (i as usize) < bound,
+        None => true,
+    }
+}
+
+fn parts(items: &[Part], materials: usize) -> bool
+    ensures { result ≡ true → specs.PartsOk items.now materials }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if items[k].material as usize >= materials {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn mesh(m: &Mesh, materials: usize) -> bool
+    ensures { result ≡ true → specs.MeshOk m.now materials }
+{
+    below(&m.indices, m.vertices.len())
+        && parts(&m.parts, materials)
+        && (m.skin.len() == 0 || m.skin.len() == m.vertices.len())
+}
+
+fn meshes(items: &[Mesh], materials: usize) -> bool
+    ensures { result ≡ true → specs.MeshesOk items.now materials }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if !mesh(&items[k], materials) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn nodes(items: &[Node], meshes: usize, skins: usize) -> bool
+    ensures { result ≡ true → specs.NodesOk items.now meshes skins }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if !(fits(items[k].parent, k) && fits(items[k].mesh, meshes) && fits(items[k].skin, skins)) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn skins(items: &[Skin], nodes: usize) -> bool
+    ensures { result ≡ true → specs.SkinsOk items.now nodes }
+{
+    let mut k = 0;
+    while k < items.len() {
+        let s = &items[k];
+        if !(below(&s.joints, nodes) && s.inverse_bind.len() == s.joints.len()) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn materials(items: &[Material], images: usize) -> bool
+    ensures { result ≡ true → specs.MaterialsOk items.now images }
+{
+    let mut k = 0;
+    while k < items.len() {
+        let m = &items[k];
+        if !(fits(m.base_color_image, images)
+            && fits(m.normal_image, images)
+            && fits(m.metal_rough_image, images)
+            && fits(m.occlusion_image, images)
+            && fits(m.emissive_image, images))
+        {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn tracks(items: &[Track], nodes: usize) -> bool
+    ensures { result ≡ true → specs.TracksOk items.now nodes }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if items[k].node as usize >= nodes {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn clips(items: &[Clip], nodes: usize) -> bool
+    ensures { result ≡ true → specs.ClipsOk items.now nodes }
+{
+    let mut k = 0;
+    while k < items.len() {
+        if !tracks(&items[k].tracks, nodes) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn images(items: &[Image]) -> bool
+    ensures { result ≡ true → specs.ImagesOk items.now }
+{
+    let mut k = 0;
+    while k < items.len() {
+        let i = &items[k];
+        let Some(area) = (i.width as usize).checked_mul(i.height as usize) else { return false };
+        let Some(size) = area.checked_mul(4) else { return false };
+        if i.pixels.len() != size {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Joint numbers below the joint count of the skin that each node gives its mesh, and as many key values as
+/// the key times ask for. No contract yet.
+fn skinning(m: &Model) -> bool {
+    for n in m.nodes.as_slice() {
+        let (Some(mesh), Some(skin)) = (n.mesh, n.skin) else { continue };
+        let (Some(mesh), Some(skin)) = (m.meshes.get(mesh as usize), m.skins.get(skin as usize)) else {
+            return false
+        };
+        let joints = skin.joints.len();
+        for v in mesh.skin.as_slice() {
+            for &j in &v.joints {
+                if j as usize >= joints {
+                    return false;
+                }
+            }
+        }
+    }
+    for c in m.clips.as_slice() {
+        for t in c.tracks.as_slice() {
+            let width: usize = match t.channel {
+                Channel::Rotation => 4,
+                _ => 3,
+            };
+            if t.values.len() != t.times.len().saturating_mul(width) || t.times.len() == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn model(m: &Model) -> bool
+    ensures { result ≡ true → specs.ValidModel m.now }
+{
+    meshes(&m.meshes, m.materials.len())
+        && nodes(&m.nodes, m.meshes.len(), m.skins.len())
+        && skins(&m.skins, m.nodes.len())
+        && materials(&m.materials, m.images.len())
+        && clips(&m.clips, m.nodes.len())
+        && images(&m.images)
+        && skinning(m)
+}

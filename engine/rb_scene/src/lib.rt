@@ -1,0 +1,428 @@
+//! Scenes and prefabs as text, after the idea of Bevy's `.bsn` files.
+//!
+//! ```text
+//! prefab "lantern"
+//!   light warmth=0.8 range=5.0
+//! prefab "red lantern" from="lantern"
+//!   light warmth=1.0
+//! entity "gate"
+//!   position x=1.5 y=0.0
+//! entity "left" parent=0 from="red lantern"
+//!   position x=-1.0
+//!   -light
+//! ```
+//! A `prefab` is a named set of components. It can start from an earlier prefab. An `entity` can
+//! start from a prefab, and can have an earlier entity as its parent. A component line patches the
+//! component of the same kind: its fields replace or add. `-kind` removes the component.
+//!
+//! Components hold [`rb_reflect::Fields`], so any reflected type goes in and comes out without
+//! hand-written conversion. A base and a parent come before what uses them, so there are no cycles.
+//! [`Document::load`] takes any input and never panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rb_reflect::{Fields, Reflect, Scalar, from_fields, text, to_fields};
+
+/// A named set of fields: one component.
+#[derive(Drop)]
+pub struct Component {
+    pub kind: String,
+    pub fields: Fields,
+}
+
+impl Component {
+    /// The component of a reflected value.
+    pub fn of<T: Reflect>(kind: &str, value: &T) -> Component {
+        Component { kind: String::from(kind), fields: to_fields(value) }
+    }
+
+    /// The value, if all its fields are here.
+    pub fn read<T: Reflect>(&self) -> Option<T> {
+        from_fields(&self.fields)
+    }
+
+    pub fn copy(&self) -> Component {
+        Component { kind: String::from(self.kind.as_str()), fields: self.fields.copy() }
+    }
+}
+
+/// One line below a prefab or an entity.
+#[derive(Drop)]
+pub enum Change {
+    /// Lay these fields over the component of this kind.
+    Set(Component),
+    Remove(String),
+}
+
+#[derive(Drop)]
+pub struct Prefab {
+    pub name: String,
+    pub base: Option<u32>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Drop)]
+pub struct Item {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub from: Option<u32>,
+    pub changes: Vec<Change>,
+}
+
+/// What a text says, before prefabs are applied.
+#[derive(Drop)]
+pub struct Document {
+    pub prefabs: Vec<Prefab>,
+    pub entities: Vec<Item>,
+}
+
+/// An entity with its prefabs applied.
+#[derive(Drop)]
+pub struct Node {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub components: Vec<Component>,
+}
+
+#[derive(Drop)]
+pub struct Scene {
+    pub nodes: Vec<Node>,
+}
+
+/// Why a text is not a document, and on which line, from 1.
+#[derive(Clone, Copy, Drop)]
+pub enum Problem {
+    /// A field that is not `path=literal`, or a name that is not a string.
+    BadLine(u32),
+    /// A component before the first prefab or entity, or no kind.
+    Stray(u32),
+    /// A parent that is not a number of an earlier entity.
+    BadParent(u32),
+    /// `from` does not name an earlier prefab, or a prefab name is used twice.
+    BadPrefab(u32),
+}
+
+/// Whether item `index` may have `parent` as its parent or base.
+pub fn parent_ok(parent: u32, index: usize) -> bool
+    ensures earlier { result ≡ true → parent < index }
+{
+    (parent as usize) < index
+}
+
+fn number(index: usize) -> u32 {
+    (index & 0xffff_ffff) as u32
+}
+
+impl Node {
+    pub fn get(&self, kind: &str) -> Option<&Component> {
+        for component in self.components.as_slice() {
+            if component.kind.as_str() == kind {
+                return Some(component);
+            }
+        }
+        None
+    }
+
+    fn apply(&mut self, changes: &[Change]) {
+        for change in changes {
+            match change {
+                Change::Set(patch) => {
+                    let mut found = false;
+                    for i in 0..self.components.len() {
+                        if let Some(component) = self.components.get_mut(i) {
+                            if component.kind.as_str() == patch.kind.as_str() {
+                                component.fields.merge(&patch.fields);
+                                found = true;
+                            }
+                        }
+                    }
+                    if !found {
+                        self.components.push(patch.copy());
+                    }
+                }
+                Change::Remove(kind) => {
+                    let mut kept = Vec::new();
+                    for component in self.components.as_slice() {
+                        if component.kind.as_str() != kind.as_str() {
+                            kept.push(component.copy());
+                        }
+                    }
+                    self.components = kept;
+                }
+            }
+        }
+    }
+}
+
+impl Document {
+    pub fn new() -> Document {
+        Document { prefabs: Vec::new(), entities: Vec::new() }
+    }
+
+    pub fn prefab_named(&self, name: &str) -> Option<u32> {
+        let mut i: usize = 0;
+        while i < self.prefabs.len() {
+            if let Some(prefab) = self.prefabs.get(i) {
+                if prefab.name.as_str() == name {
+                    return Some(number(i));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// Adds a prefab. `None`, and no change, if the name is taken or the base is not an earlier one.
+    pub fn add_prefab(&mut self, name: &str, base: Option<u32>) -> Option<u32> {
+        let index = self.prefabs.len();
+        if self.prefab_named(name).is_some() {
+            return None;
+        }
+        if let Some(base) = base {
+            if !parent_ok(base, index) {
+                return None;
+            }
+        }
+        self.prefabs.push(Prefab { name: String::from(name), base, changes: Vec::new() });
+        Some(number(index))
+    }
+
+    /// Adds an entity. `None`, and no change, if the parent is not an earlier entity or there is no
+    /// such prefab.
+    pub fn add_entity(&mut self, name: &str, parent: Option<u32>, from: Option<u32>) -> Option<u32>
+        ensures refused { result ≡ None → length self.new.entities ≡ length self.old.entities }
+    {
+        let index = self.entities.len();
+        if let Some(parent) = parent {
+            if !parent_ok(parent, index) {
+                return None;
+            }
+        }
+        if let Some(from) = from {
+            if (from as usize) >= self.prefabs.len() {
+                return None;
+            }
+        }
+        self.entities.push(Item { name: String::from(name), parent, from, changes: Vec::new() });
+        Some(number(index))
+    }
+
+    /// The changes of a prefab and of its bases, the oldest base first.
+    fn lay(&self, prefab: Option<u32>, node: &mut Node) {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut next = prefab;
+        // A base is earlier than its prefab, so a chain is not longer than the list.
+        while chain.len() < self.prefabs.len() {
+            let Some(at) = next else { break };
+            let Some(found) = self.prefabs.get(at as usize) else { break };
+            chain.push(at);
+            next = found.base;
+        }
+        let mut i = chain.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            if let Some(&at) = chain.get(i) {
+                if let Some(found) = self.prefabs.get(at as usize) {
+                    node.apply(found.changes.as_slice());
+                }
+            }
+        }
+    }
+
+    /// Applies the prefabs and patches.
+    pub fn resolve(&self) -> Scene {
+        let mut nodes = Vec::new();
+        for item in self.entities.as_slice() {
+            let mut node = Node { name: String::from(item.name.as_str()), parent: item.parent, components: Vec::new() };
+            self.lay(item.from, &mut node);
+            node.apply(item.changes.as_slice());
+            nodes.push(node);
+        }
+        Scene { nodes }
+    }
+
+    pub fn save(&self) -> String {
+        let mut out = String::new();
+        for prefab in self.prefabs.as_slice() {
+            out.push_str("prefab ");
+            text::quote(&mut out, prefab.name.as_str());
+            self.save_from(&mut out, prefab.base);
+            out.push('\n');
+            save_changes(&mut out, prefab.changes.as_slice());
+        }
+        for item in self.entities.as_slice() {
+            out.push_str("entity ");
+            text::quote(&mut out, item.name.as_str());
+            if let Some(parent) = item.parent {
+                out.push_str(" parent=");
+                out.push_str(parent.to_string().as_str());
+            }
+            self.save_from(&mut out, item.from);
+            out.push('\n');
+            save_changes(&mut out, item.changes.as_slice());
+        }
+        out
+    }
+
+    fn save_from(&self, out: &mut String, from: Option<u32>) {
+        if let Some(at) = from {
+            if let Some(prefab) = self.prefabs.get(at as usize) {
+                out.push_str(" from=");
+                text::quote(out, prefab.name.as_str());
+            }
+        }
+    }
+
+    /// Reads any text. A kind must be free of white space; `#` starts a comment line.
+    pub fn load(source: &str) -> Result<Document, Problem> {
+        let mut doc = Document::new();
+        let mut in_prefab = false;
+        let mut in_entity = false;
+        let mut line_number: u32 = 0;
+        for line in source.lines() {
+            line_number = line_number.saturating_add(1);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (head, rest) = match line.split_once(' ') {
+                Some((head, rest)) => (head, rest),
+                None => (line, ""),
+            };
+            let fields = match text::load(rest) {
+                Ok(fields) => fields,
+                Err(_) => return Err(Problem::BadLine(line_number)),
+            };
+            if head == "prefab" || head == "entity" {
+                let name = match fields.get("") {
+                    Some(Scalar::Text(name)) => name.as_str(),
+                    _ => return Err(Problem::BadLine(line_number)),
+                };
+                let from = match fields.get("from") {
+                    Some(Scalar::Text(base)) => match doc.prefab_named(base.as_str()) {
+                        Some(at) => Some(at),
+                        None => return Err(Problem::BadPrefab(line_number)),
+                    },
+                    Some(_) => return Err(Problem::BadPrefab(line_number)),
+                    None => None,
+                };
+                if head == "prefab" {
+                    if doc.add_prefab(name, from).is_none() {
+                        return Err(Problem::BadPrefab(line_number));
+                    }
+                    in_prefab = true;
+                    in_entity = false;
+                } else {
+                    let parent: Option<u32> = if fields.position("parent").is_some() {
+                        match Reflect::read(&fields, "parent") {
+                            Some(parent) => Some(parent),
+                            None => return Err(Problem::BadParent(line_number)),
+                        }
+                    } else {
+                        None
+                    };
+                    if doc.add_entity(name, parent, from).is_none() {
+                        return Err(Problem::BadParent(line_number));
+                    }
+                    in_prefab = false;
+                    in_entity = true;
+                }
+            } else {
+                let change = match head.strip_prefix("-") {
+                    Some(kind) => Change::Remove(String::from(kind)),
+                    None => Change::Set(Component { kind: String::from(head), fields }),
+                };
+                if in_entity {
+                    let last = doc.entities.len().saturating_sub(1);
+                    match doc.entities.get_mut(last) {
+                        Some(item) => item.changes.push(change),
+                        None => return Err(Problem::Stray(line_number)),
+                    }
+                } else if in_prefab {
+                    let last = doc.prefabs.len().saturating_sub(1);
+                    match doc.prefabs.get_mut(last) {
+                        Some(prefab) => prefab.changes.push(change),
+                        None => return Err(Problem::Stray(line_number)),
+                    }
+                } else {
+                    return Err(Problem::Stray(line_number));
+                }
+            }
+        }
+        Ok(doc)
+    }
+}
+
+fn save_changes(out: &mut String, changes: &[Change]) {
+    for change in changes {
+        match change {
+            Change::Set(component) => {
+                out.push_str("  ");
+                out.push_str(component.kind.as_str());
+                if component.fields.len() > 0 {
+                    out.push(' ');
+                    out.push_str(text::save(&component.fields).as_str());
+                }
+            }
+            Change::Remove(kind) => {
+                out.push_str("  -");
+                out.push_str(kind.as_str());
+            }
+        }
+        out.push('\n');
+    }
+}
+
+impl Scene {
+    pub fn new() -> Scene {
+        Scene { nodes: Vec::new() }
+    }
+
+    /// Adds a node and gives its number; `None` if the parent is not an earlier node.
+    pub fn add(&mut self, name: &str, parent: Option<u32>) -> Option<u32> {
+        let index = self.nodes.len();
+        if let Some(parent) = parent {
+            if !parent_ok(parent, index) {
+                return None;
+            }
+        }
+        self.nodes.push(Node { name: String::from(name), parent, components: Vec::new() });
+        Some(number(index))
+    }
+
+    /// Gives a component to a node; `false` if there is no such node.
+    pub fn put(&mut self, node: u32, component: Component) -> bool {
+        match self.nodes.get_mut(node as usize) {
+            Some(node) => {
+                node.components.push(component);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The scene as a document without prefabs.
+    pub fn document(&self) -> Document {
+        let mut entities = Vec::new();
+        for node in self.nodes.as_slice() {
+            let mut changes = Vec::new();
+            for component in node.components.as_slice() {
+                changes.push(Change::Set(component.copy()));
+            }
+            entities.push(Item { name: String::from(node.name.as_str()), parent: node.parent, from: None, changes });
+        }
+        Document { prefabs: Vec::new(), entities }
+    }
+
+    pub fn save(&self) -> String {
+        self.document().save()
+    }
+
+    pub fn load(source: &str) -> Result<Scene, Problem> {
+        Ok(Document::load(source)?.resolve())
+    }
+}
+
+#[cfg(test)]
+mod tests;

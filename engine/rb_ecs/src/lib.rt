@@ -1,0 +1,32 @@
+//! Rattlebox's entity component system: a closed world written by the `world!` macro.
+//!
+//! What is proved (see `docs/evidence/rb_ecs.md`): a freed handle never resolves again, the sparse
+//! set's index map stays exact, its parallel arrays stay aligned, and a message cursor gets each
+//! message at most once.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod commands;
+pub mod component;
+pub mod entity;
+pub mod hash;
+pub mod hierarchy;
+pub mod index_map;
+pub mod messages;
+pub mod observe;
+pub mod sparse;
+pub mod world;
+
+pub use commands::{Command, Commands, Queued};
+pub use component::{AppWorld, Bundle, Component, Event, Named};
+pub use entity::{Entities, Entity};
+pub use hash::{Hasher, StateHash};
+pub use hierarchy::{ChildOf, Children};
+pub use messages::{Cursor, Messages};
+pub use observe::{EntityEvent, Observers, Tree, trigger_at};
+pub use sparse::{Owners, SparseSet};
+pub use rb_tasks::par_chunks;
+
+#[cfg(test)]
+mod tests;

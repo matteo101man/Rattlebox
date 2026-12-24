@@ -1,0 +1,18 @@
+//! What every renderer pass needs and no pass owns: UI quads, boxes and culling, draw order, a small render
+//! graph, and the client of `rb_gpu_host`.
+
+#![targets("x86_64-linux")]
+
+pub mod client;
+pub mod graph;
+pub mod math;
+pub mod sort;
+pub mod ui;
+
+#[cfg(test)]
+mod tests;
+
+pub use client::Gpu;
+pub use math::{Aabb, Frustum};
+pub use sort::Order;
+pub use ui::{Clipped, NO_CLIP, UI_TEXTURES, UiList, UiQuad};

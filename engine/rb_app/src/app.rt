@@ -1,0 +1,587 @@
+//! `App`: a world, its systems and the main loop.
+//!
+//! The methods that call systems carry `panics_only_if { ⊤ }`: a game's own function may panic, and
+//! this crate cannot promise otherwise. No other method here panics.
+
+use crate::state::Transition;
+use crate::time::Time;
+use rb_ecs::{AppWorld, Hasher};
+use std::marker::Unconditional;
+
+/// A name for ordering systems: `const INPUT: Label = Label(1);`
+#[derive(Clone, Copy, Drop)]
+pub struct Label(pub u32);
+
+/// When a system runs. The `On..` stages take the number that `add_state` returned and state codes.
+#[derive(Clone, Copy, Drop)]
+pub enum Stage {
+    Startup,
+    First,
+    PreUpdate,
+    Fixed,
+    Update,
+    PostUpdate,
+    Last,
+    Render,
+    OnExit(u32, u32),
+    OnTransition(u32, u32, u32),
+    OnEnter(u32, u32),
+}
+
+/// A number that differs for every stage.
+fn key(stage: Stage) -> (u32, u32, u32, u32) {
+    match stage {
+        Stage::Startup => (0, 0, 0, 0),
+        Stage::First => (1, 0, 0, 0),
+        Stage::PreUpdate => (2, 0, 0, 0),
+        Stage::Fixed => (3, 0, 0, 0),
+        Stage::Update => (4, 0, 0, 0),
+        Stage::PostUpdate => (5, 0, 0, 0),
+        Stage::Last => (6, 0, 0, 0),
+        Stage::Render => (7, 0, 0, 0),
+        Stage::OnExit(s, a) => (8, s, a, 0),
+        Stage::OnTransition(s, a, b) => (9, s, a, b),
+        Stage::OnEnter(s, a) => (10, s, a, 0),
+    }
+}
+
+/// Settings shared by every system that is in the set `label` in one stage.
+#[derive(Drop)]
+pub struct SetConfig<W> {
+    stage: Stage,
+    label: Label,
+    before: Vec<Label>,
+    after: Vec<Label>,
+    conditions: Vec<fn(&W) -> bool>,
+}
+
+fn has(labels: &[Label], wanted: Label) -> bool {
+    for &label in labels {
+        if label.0 == wanted.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any of `wanted` is one of `labels`.
+fn overlaps(labels: &[Label], wanted: &[Label]) -> bool {
+    for &label in wanted {
+        if has(labels, label) {
+            return true;
+        }
+    }
+    false
+}
+
+fn conflicts(a: &[u32], b: &[u32]) -> bool {
+    for &x in a {
+        for &y in b {
+            if x == y {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A system and how it is scheduled.
+#[derive(Drop)]
+pub struct SystemConfig<W> {
+    run: fn(&mut W),
+    labels: Vec<Label>,
+    /// Systems that must have run first, by index.
+    follows: Vec<usize>,
+    /// Data the system says it reads and writes, by any numbering the game likes.
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+    before: Vec<Label>,
+    after: Vec<Label>,
+    conditions: Vec<fn(&W) -> bool>,
+    stage: Stage,
+    last_run: u64,
+}
+
+/// A system, ready for `App::add`.
+pub fn system<W>(run: fn(&mut W)) -> SystemConfig<W>
+where
+    fn(&mut W): Unconditional,
+    fn(&W) -> bool: Unconditional,
+    fn(&mut W) -> Option<Transition>: Unconditional,
+{
+    SystemConfig {
+        run,
+        labels: Vec::new(),
+        follows: Vec::new(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+        before: Vec::new(),
+        after: Vec::new(),
+        conditions: Vec::new(),
+        stage: Stage::Update,
+        last_run: 0,
+    }
+}
+
+impl<W> SystemConfig<W>
+where
+    fn(&mut W): Unconditional,
+    fn(&W) -> bool: Unconditional,
+    fn(&mut W) -> Option<Transition>: Unconditional,
+{
+    /// Names the system, or puts it in a set. A system can have several.
+    pub fn label(mut self, label: Label) -> SystemConfig<W> {
+        self.labels.push(label);
+        self
+    }
+
+    /// Declares data read, for `App::ambiguities`.
+    pub fn reads(mut self, data: u32) -> SystemConfig<W> {
+        self.reads.push(data);
+        self
+    }
+
+    /// Declares data written, for `App::ambiguities`.
+    pub fn writes(mut self, data: u32) -> SystemConfig<W> {
+        self.writes.push(data);
+        self
+    }
+
+    /// Run before every system with this label in the same stage.
+    pub fn before(mut self, label: Label) -> SystemConfig<W> {
+        self.before.push(label);
+        self
+    }
+
+    /// Run after every system with this label in the same stage.
+    pub fn after(mut self, label: Label) -> SystemConfig<W> {
+        self.after.push(label);
+        self
+    }
+
+    /// Run only when the condition holds. Several conditions must all hold.
+    pub fn run_if(mut self, condition: fn(&W) -> bool) -> SystemConfig<W> {
+        self.conditions.push(condition);
+        self
+    }
+}
+
+/// A group of systems and settings.
+pub trait Plugin<W: TimedWorld> {
+    fn build(&self, app: &mut App<W>);
+}
+
+/// A world that the app can drive: it holds a `Time`.
+pub trait TimedWorld: AppWorld {
+    fn time(&self) -> Time;
+    fn set_time(&mut self, time: Time);
+}
+
+/// Implements `TimedWorld` for a world whose resource `$field` is a `Time`.
+#[macro_export]
+macro_rules! timed_world {
+    ($World:ty, $field:ident) => {
+        impl $crate::TimedWorld for $World {
+            fn time(&self) -> $crate::Time {
+                self.$field
+            }
+            fn set_time(&mut self, time: $crate::Time) {
+                self.$field = time;
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Diagnostics {
+    pub frames: u64,
+    pub fixed_steps: u64,
+    pub system_runs: u64,
+    pub last_frame_ns: u64,
+    /// An average of frame durations that weighs recent frames more.
+    pub smoothed_frame_ns: u64,
+}
+
+#[derive(Drop)]
+pub struct App<W: TimedWorld> {
+    pub world: W,
+    systems: Vec<SystemConfig<W>>,
+    /// Indices into `systems`, in the order to run them.
+    order: Vec<usize>,
+    states: Vec<fn(&mut W) -> Option<Transition>>,
+    sets: Vec<SetConfig<W>>,
+    dirty: bool,
+    started: bool,
+    fixed_since_update: bool,
+    /// `true` if the ordering constraints of some stage could not all be met.
+    pub ordering_cycle: bool,
+    pub exit: bool,
+    pub diagnostics: Diagnostics,
+}
+
+impl<W: TimedWorld> App<W>
+where
+    fn(&mut W): Unconditional,
+    fn(&W) -> bool: Unconditional,
+    fn(&mut W) -> Option<Transition>: Unconditional,
+{
+    pub fn new(world: W) -> App<W> {
+        App {
+            world,
+            systems: Vec::new(),
+            order: Vec::new(),
+            states: Vec::new(),
+            sets: Vec::new(),
+            dirty: false,
+            started: false,
+            fixed_since_update: false,
+            ordering_cycle: false,
+            exit: false,
+            diagnostics: Diagnostics { frames: 0, fixed_steps: 0, system_runs: 0, last_frame_ns: 0, smoothed_frame_ns: 0 },
+        }
+    }
+
+    pub fn add(&mut self, stage: Stage, mut config: SystemConfig<W>) {
+        config.stage = stage;
+        self.systems.push(config);
+        self.dirty = true;
+    }
+
+    pub fn add_system(&mut self, stage: Stage, run: fn(&mut W)) {
+        self.add(stage, system(run));
+    }
+
+    /// Adds systems that run one after another, in the order given.
+    pub fn chain(&mut self, stage: Stage, configs: Vec<SystemConfig<W>>)
+    where
+        W: Drop,
+    {
+        let mut previous: Option<usize> = None;
+        for mut config in configs {
+            if let Some(index) = previous {
+                config.follows.push(index);
+            }
+            previous = Some(self.systems.len());
+            self.add(stage, config);
+        }
+    }
+
+    /// Orders the whole set `label` of one stage before the set `other`.
+    pub fn set_before(&mut self, stage: Stage, label: Label, other: Label) {
+        let mut before = Vec::new();
+        before.push(other);
+        self.sets.push(SetConfig { stage, label, before, after: Vec::new(), conditions: Vec::new() });
+        self.dirty = true;
+    }
+
+    /// Runs the systems of the set `label` of one stage only when the condition holds.
+    pub fn set_run_if(&mut self, stage: Stage, label: Label, condition: fn(&W) -> bool) {
+        let mut conditions = Vec::new();
+        conditions.push(condition);
+        self.sets.push(SetConfig { stage, label, before: Vec::new(), after: Vec::new(), conditions });
+        self.dirty = true;
+    }
+
+    pub fn add_plugin<P: Plugin<W> + Drop>(&mut self, plugin: P) {
+        plugin.build(self);
+    }
+
+    /// Registers a state. The returned number names it in `Stage::OnEnter` and the like.
+    pub fn add_state(&mut self, driver: fn(&mut W) -> Option<Transition>) -> u32 {
+        let id = (self.states.len() & 0xffff) as u32;
+        self.states.push(driver);
+        id
+    }
+
+    /// Whether system `a` has to run before system `b`.
+    fn precedes(&self, a: usize, b: usize) -> bool {
+        match (self.systems.get(a), self.systems.get(b)) {
+            (Some(first), Some(second)) => {
+                if key(first.stage) != key(second.stage) {
+                    return false;
+                }
+                for &index in second.follows.as_slice() {
+                    if index == a {
+                        return true;
+                    }
+                }
+                if overlaps(second.labels.as_slice(), first.before.as_slice())
+                    || overlaps(first.labels.as_slice(), second.after.as_slice())
+                {
+                    return true;
+                }
+                for set in self.sets.as_slice() {
+                    if key(set.stage) == key(first.stage) {
+                        if has(first.labels.as_slice(), set.label)
+                            && overlaps(second.labels.as_slice(), set.before.as_slice())
+                        {
+                            return true;
+                        }
+                        if has(second.labels.as_slice(), set.label)
+                            && overlaps(first.labels.as_slice(), set.after.as_slice())
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the ordering constraints, directly or through others, put `a` before `b`.
+    fn ordered(&self, a: usize, b: usize) -> bool {
+        let count = self.systems.len();
+        let mut seen = Vec::new();
+        for _ in 0..count {
+            seen.push(false);
+        }
+        let mut stack = Vec::new();
+        stack.push(a);
+        'search: while let Some(at) = stack.pop() {
+            for next in 0..count {
+                if let Some(slot) = seen.get_mut(next) {
+                    if !*slot && self.precedes(at, next) {
+                        *slot = true;
+                        if next == b {
+                            return true;
+                        }
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Pairs of systems of one stage that declare a write of data the other touches, with no ordering
+    /// between them: which runs first then depends only on the order they were added. Systems that
+    /// declare nothing are not reported.
+    pub fn ambiguities(&self) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for a in 0..self.systems.len() {
+            for b in 0..a {
+                if let (Some(first), Some(second)) = (self.systems.get(b), self.systems.get(a)) {
+                    if key(first.stage) == key(second.stage)
+                        && (conflicts(first.writes.as_slice(), second.writes.as_slice())
+                            || conflicts(first.writes.as_slice(), second.reads.as_slice())
+                            || conflicts(first.reads.as_slice(), second.writes.as_slice()))
+                        && !self.ordered(b, a)
+                        && !self.ordered(a, b)
+                    {
+                        found.push((b, a));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Orders the systems: among those whose predecessors have run, the one added first goes first.
+    fn build_order(&mut self) {
+        let count = self.systems.len();
+        let mut order = Vec::new();
+        let mut placed = Vec::new();
+        for _ in 0..count {
+            placed.push(false);
+        }
+        self.ordering_cycle = false;
+        for _ in 0..count {
+            let mut chosen = count;
+            let mut fallback = count;
+            for candidate in 0..count {
+                if let Some(&false) = placed.get(candidate) {
+                    if fallback == count {
+                        fallback = candidate;
+                    }
+                    let mut ready = true;
+                    for other in 0..count {
+                        if let Some(&false) = placed.get(other) {
+                            if other != candidate && self.precedes(other, candidate) {
+                                ready = false;
+                            }
+                        }
+                    }
+                    if ready && chosen == count {
+                        chosen = candidate;
+                    }
+                }
+            }
+            if chosen == count {
+                chosen = fallback;
+                self.ordering_cycle = true;
+            }
+            if let Some(slot) = placed.get_mut(chosen) {
+                *slot = true;
+                order.push(chosen);
+            }
+        }
+        self.order = order;
+        self.dirty = false;
+    }
+
+    fn run_system(&mut self, index: usize)
+        panics_only_if { ⊤ }
+    {
+        let (run, last_run) = match self.systems.get(index) {
+            Some(entry) => {
+                for &condition in entry.conditions.as_slice() {
+                    if !condition(&self.world) {
+                        return;
+                    }
+                }
+                for set in self.sets.as_slice() {
+                    if key(set.stage) == key(entry.stage) && has(entry.labels.as_slice(), set.label) {
+                        for &condition in set.conditions.as_slice() {
+                            if !condition(&self.world) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                (entry.run, entry.last_run)
+            }
+            None => return,
+        };
+        let now = self.world.begin_system(last_run);
+        run(&mut self.world);
+        self.world.apply_commands();
+        if let Some(entry) = self.systems.get_mut(index) {
+            entry.last_run = now;
+        }
+        self.diagnostics.system_runs = self.diagnostics.system_runs.saturating_add(1);
+    }
+
+    /// Runs one stage's systems, in order.
+    pub fn run_stage(&mut self, stage: Stage)
+        panics_only_if { ⊤ }
+    {
+        if self.dirty {
+            self.build_order();
+        }
+        let wanted = key(stage);
+        let mut at: usize = 0;
+        while at < self.order.len() {
+            if let Some(&index) = self.order.get(at) {
+                let matches = match self.systems.get(index) {
+                    Some(entry) => key(entry.stage) == wanted,
+                    None => false,
+                };
+                if matches {
+                    self.run_system(index);
+                }
+            }
+            at = at.saturating_add(1);
+        }
+    }
+
+    fn run_transitions(&mut self)
+        panics_only_if { ⊤ }
+    {
+        let mut id: usize = 0;
+        while id < self.states.len() {
+            if let Some(&driver) = self.states.get(id) {
+                if let Some(transition) = driver(&mut self.world) {
+                    let state = (id & 0xffff) as u32;
+                    if let Some(from) = transition.from {
+                        self.run_stage(Stage::OnExit(state, from));
+                        if let Some(to) = transition.to {
+                            self.run_stage(Stage::OnTransition(state, from, to));
+                        }
+                    }
+                    if let Some(to) = transition.to {
+                        self.run_stage(Stage::OnEnter(state, to));
+                    }
+                }
+            }
+            id = id.saturating_add(1);
+        }
+    }
+
+    /// One frame that lasted `real_ns`.
+    pub fn update(&mut self, real_ns: u64)
+        panics_only_if { ⊤ }
+    {
+        if !self.started {
+            self.started = true;
+            self.run_transitions();
+            self.run_stage(Stage::Startup);
+        }
+        // As Bevy does: messages are kept until a fixed step has had the chance to read them.
+        let mut has_fixed = false;
+        for entry in self.systems.as_slice() {
+            if let Stage::Fixed = entry.stage {
+                has_fixed = true;
+            }
+        }
+        if !has_fixed || self.fixed_since_update {
+            self.world.update_messages();
+            self.fixed_since_update = false;
+        }
+
+        let mut time = self.world.time();
+        time.advance(real_ns);
+        self.world.set_time(time);
+
+        self.run_stage(Stage::First);
+        self.run_stage(Stage::PreUpdate);
+        self.run_transitions();
+
+        // At most the clamp's worth of steps, plus what a fast clock asks for, up to 1000.
+        let mut steps: u32 = 0;
+        while steps < 1000 {
+            let mut time = self.world.time();
+            if !time.take_fixed_step() {
+                break;
+            }
+            self.world.set_time(time);
+            self.run_stage(Stage::Fixed);
+            self.fixed_since_update = true;
+            self.diagnostics.fixed_steps = self.diagnostics.fixed_steps.saturating_add(1);
+            steps = steps.saturating_add(1);
+        }
+        let mut time = self.world.time();
+        time.show_virtual();
+        self.world.set_time(time);
+
+        self.run_stage(Stage::Update);
+        self.run_stage(Stage::PostUpdate);
+        self.run_stage(Stage::Last);
+        self.run_stage(Stage::Render);
+
+        let d = &mut self.diagnostics;
+        d.frames = d.frames.saturating_add(1);
+        d.last_frame_ns = real_ns;
+        d.smoothed_frame_ns = if d.smoothed_frame_ns == 0 {
+            real_ns
+        } else {
+            (d.smoothed_frame_ns - d.smoothed_frame_ns / 16).saturating_add(real_ns / 16)
+        };
+    }
+
+    /// Headless: `frames` frames of `frame_ns` each, or fewer if a system sets `exit` through `stop`.
+    pub fn run(&mut self, frames: u64, frame_ns: u64, stop: fn(&W) -> bool)
+        panics_only_if { ⊤ }
+    {
+        let mut done: u64 = 0;
+        while done < frames && !self.exit {
+            self.update(frame_ns);
+            if stop(&self.world) {
+                self.exit = true;
+            }
+            done = done.saturating_add(1);
+        }
+    }
+
+    /// The world's hash and the clocks.
+    pub fn state_hash(&self) -> u64 {
+        let mut hasher = Hasher::new();
+        hasher.write_u64(self.world.state_hash());
+        let time = self.world.time();
+        hasher.write_u64(time.virtual_elapsed_ns);
+        hasher.write_u64(time.fixed_elapsed_ns);
+        hasher.write_u64(self.diagnostics.fixed_steps);
+        hasher.finish()
+    }
+}

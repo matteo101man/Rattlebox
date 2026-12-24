@@ -1,0 +1,37 @@
+use crate::{Noise, wrap};
+use rb_math::{Vec2, Vec3};
+
+#[test]
+fn gradient_noise_is_zero_on_the_lattice_and_bounded() panics_only_if { ⊤ } {
+    let noise = Noise::new(1);
+    assert!(noise.gradient3(Vec3::new(3.0, -4.0, 17.0)) == 0.0);
+    assert!(wrap(-1) == 255 && wrap(256) == 0);
+    let mut x: f32 = -10.0;
+    let mut moved = false;
+    let mut steps: u32 = 0;
+    while steps < 500 {
+        let v = noise.gradient3(Vec3::new(x, 0.3, 0.7));
+        assert!(v > -1.5 && v < 1.5);
+        if v > 0.1 || v < -0.1 {
+            moved = true;
+        }
+        let w = noise.value2(Vec2::new(x, 2.5));
+        assert!(w >= 0.0 && w <= 1.0);
+        let f = noise.fbm3(Vec3::new(x, x, 0.1), 4, 0.5);
+        assert!(f > -1.5 && f < 1.5);
+        x = rb_math::scalar::add(x, 0.0417);
+        steps = steps.wrapping_add(1);
+    }
+    assert!(moved);
+}
+
+#[test]
+fn a_seed_repeats_and_neighbours_are_close() panics_only_if { ⊤ } {
+    let a = Noise::new(5);
+    let b = Noise::new(5);
+    let p = Vec3::new(1.5, 2.25, -0.5);
+    assert!(a.gradient3(p) == b.gradient3(p));
+    let q = Vec3::new(1.501, 2.25, -0.5);
+    let d = rb_math::scalar::sub(a.gradient3(p), a.gradient3(q));
+    assert!(d < 0.01 && d > -0.01);
+}

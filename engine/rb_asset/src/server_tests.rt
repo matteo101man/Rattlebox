@@ -1,0 +1,128 @@
+//! The stores' references and events, and the server with files in memory and on disk.
+
+use std::vec::Vec;
+
+use crate::server::{AssetServer, Assets, Change, LoadState, all_of};
+
+#[test]
+fn references_and_events()
+    panics_only_if { ⊤ }
+{
+    let mut store: Assets<Vec<u8>> = Assets::new();
+    let a = store.add(Vec::new());
+    store.retain(a);
+    assert!(store.references(a) == 2 && store.len() == 1);
+    assert!(!store.release(a));
+    assert!(store.release(a));
+    assert!(!store.release(a));
+    assert!(store.get(a).is_none() && matches!(store.state(a), LoadState::Unknown) && store.len() == 0);
+    // The place is used again; the old handle does not reach the new asset.
+    let b = store.add(Vec::new());
+    assert!(b.index == a.index && b.generation != a.generation);
+    assert!(store.get(a).is_none() && store.get(b).is_some());
+    let mut value: Vec<u8> = Vec::new();
+    value.push(7);
+    assert!(store.set(b, value));
+    assert!(matches!(store.get(b), Some(v) if v.len() == 1));
+    let mut changes = Vec::new();
+    store.drain(&mut changes);
+    assert!(changes.len() == 2);
+    assert!(matches!(changes.as_slice().get(0), Some(Change::Removed(h)) if h.generation == a.generation));
+    assert!(matches!(changes.as_slice().get(1), Some(Change::Modified(h)) if h.generation == b.generation));
+    assert!(matches!(all_of(&[LoadState::Loaded, LoadState::Loading]), LoadState::Loading));
+    assert!(matches!(all_of(&[LoadState::Loading, LoadState::Unknown]), LoadState::Unknown));
+    assert!(matches!(all_of(&[]), LoadState::Loaded));
+}
+
+/// A WAV file of `n` samples, mono, 16 bits.
+fn wav(n: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let data = (n as u32).saturating_mul(2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&data.saturating_add(36).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&[16, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for i in 0..n {
+        out.extend_from_slice(&[i, 0]);
+    }
+    out
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn wav_in_pieces_and_a_screenshot() {
+    let path = "/tmp/rb_asset_stream_test.wav";
+    assert!(std::fs::write(path, wav(10)).is_ok());
+    let Ok(mut stream) = crate::files::open_wav(path) else { panic!("open") };
+    assert!(stream.rate() == 44100 && stream.channels() == 1 && stream.frames() == 10);
+    let mut out = Vec::new();
+    assert!(matches!(stream.read(4, &mut out), Ok(4)) && out.as_slice() == [0, 1, 2, 3].as_slice());
+    assert!(matches!(stream.read(4, &mut out), Ok(4)) && out.as_slice() == [4, 5, 6, 7].as_slice());
+    assert!(matches!(stream.read(4, &mut out), Ok(2)) && out.as_slice() == [8, 9].as_slice());
+    assert!(matches!(stream.read(4, &mut out), Ok(0)) && out.len() == 0);
+    assert!(stream.rewind().is_ok());
+    assert!(matches!(stream.read(100, &mut out), Ok(10)));
+    drop(std::fs::remove_file(path));
+
+    let shot = "/tmp/rb_asset_screenshot_test.png";
+    let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+    assert!(crate::files::save_screenshot(shot, 2, 1, &pixels).is_ok());
+    let Ok(image) = crate::files::load_image(shot, true) else { panic!("load") };
+    assert!(image.width == 2 && image.height == 1 && image.pixels.as_slice() == pixels.as_slice());
+    drop(std::fs::remove_file(shot));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn server_from_memory() {
+    let mut server = AssetServer::new();
+    server.insert_memory("beep", &wav(4));
+    let a = server.load_sound("beep");
+    let same = server.load_sound("beep");
+    let missing = server.load_model("/nonexistent/model.glb");
+    server.wait();
+    assert!(a.index == same.index && server.sounds.references(a) == 2);
+    assert!(matches!(server.sounds.get(a), Some(s) if s.samples.len() == 4));
+    assert!(matches!(server.models.state(missing), LoadState::Failed(crate::Error::Io)));
+    let mut sounds = Vec::new();
+    server.sounds.drain(&mut sounds);
+    assert!(sounds.len() == 1 && matches!(sounds.as_slice().get(0), Some(Change::Added(_))));
+    // New bytes and a reload: modified.
+    server.insert_memory("beep", &wav(9));
+    assert!(server.reload("beep") == 1);
+    server.wait();
+    assert!(matches!(server.sounds.get(a), Some(s) if s.samples.len() == 9));
+    // Bytes that do not load: the old value stays.
+    server.insert_memory("beep", b"broken");
+    assert!(server.reload("beep") == 1);
+    server.wait();
+    assert!(matches!(server.sounds.get(a), Some(s) if s.samples.len() == 9));
+    let mut sounds = Vec::new();
+    server.sounds.drain(&mut sounds);
+    assert!(sounds.len() == 2);
+    assert!(matches!(sounds.as_slice().get(0), Some(Change::Modified(_))));
+    assert!(matches!(sounds.as_slice().get(1), Some(Change::Failed(_, _))));
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn hot_reload_from_disk() {
+    let path = "/tmp/rb_asset_hot_reload_test.wav";
+    assert!(std::fs::write(path, wav(3)).is_ok());
+    let mut server = AssetServer::new();
+    let a = server.load_sound(path);
+    server.wait();
+    assert!(matches!(server.sounds.get(a), Some(s) if s.samples.len() == 3));
+    assert!(server.reload_changed() == 0);
+    assert!(std::fs::write(path, wav(5)).is_ok());
+    assert!(server.reload_changed() == 1);
+    server.wait();
+    assert!(matches!(server.sounds.get(a), Some(s) if s.samples.len() == 5));
+    drop(std::fs::remove_file(path));
+    assert!(server.reload_changed() == 0);
+}

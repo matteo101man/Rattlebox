@@ -1,0 +1,515 @@
+//! One fighter's state machine. It takes an intent each tick, and says how it wants to move.
+
+use crate::moves::{self, Move, Table};
+use crate::vitals::{Defence, Swing, Vitals};
+use rb_math::scalar::{add, div, mul, of_u32, sub};
+use rb_math::{Vec3, sin_cos};
+use rb_physics::Character;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Sheathed,
+    Draw,
+    Sheathe,
+    /// Sword in hand: standing or walking.
+    Ready,
+    Attack(Move),
+    Guard,
+    GuardHit,
+    Parry,
+    Parried,
+    Hit,
+    Stagger,
+    Dodge,
+    Lock,
+    Dead,
+}
+
+/// What a player or the computer asks for this tick. Buttons other than `guard` and `run` are presses.
+#[derive(Clone, Copy)]
+pub struct Intent {
+    /// -1 to 1, toward the opponent.
+    pub forward: f32,
+    /// -1 to 1, to the fighter's right.
+    pub side: f32,
+    pub run: bool,
+    pub attack: bool,
+    pub heavy: bool,
+    pub thrust: bool,
+    pub kick: bool,
+    pub guard: bool,
+    pub dodge: bool,
+    /// Draws a sheathed sword, or puts it away.
+    pub draw: bool,
+    /// Turn to `face_yaw` instead of to the opponent: to walk or run somewhere else.
+    pub face: bool,
+    pub face_yaw: f32,
+}
+
+impl Intent {
+    pub fn none() -> Intent {
+        Intent {
+            forward: 0.0,
+            side: 0.0,
+            run: false,
+            attack: false,
+            heavy: false,
+            thrust: false,
+            kick: false,
+            guard: false,
+            dodge: false,
+            draw: false,
+            face: false,
+            face_yaw: 0.0,
+        }
+    }
+
+    /// This intent and a later one as one: presses of either, the rest from the later.
+    pub fn then(self, later: Intent) -> Intent {
+        Intent {
+            attack: self.attack || later.attack,
+            heavy: self.heavy || later.heavy,
+            thrust: self.thrust || later.thrust,
+            kick: self.kick || later.kick,
+            dodge: self.dodge || later.dodge,
+            draw: self.draw || later.draw,
+            ..later
+        }
+    }
+
+    /// The attack asked for, the rarer ones first.
+    pub fn wanted(self) -> Option<Move> {
+        if self.kick {
+            Some(Move::Kick)
+        } else if self.thrust {
+            Some(Move::Thrust)
+        } else if self.heavy {
+            Some(Move::Heavy)
+        } else if self.attack {
+            Some(Move::Slash1)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Fighter {
+    pub vitals: Vitals,
+    pub action: Action,
+    /// Ticks in this action.
+    pub ticks: u32,
+    pub body: Character,
+    /// Radians about +Y from +Z.
+    pub yaw: f32,
+    pub swing: Swing,
+    /// Counts attacks from 1; breakables use it to count a swing once.
+    pub serial: u32,
+    /// A follow-up is waiting.
+    queued: bool,
+    /// Ticks since the guard button went down, and since the time before that.
+    held: u32,
+    since_press: u32,
+    parry_armed: bool,
+    dodge_forward: f32,
+    dodge_side: f32,
+    /// The step away began with the sword in its scabbard, and ends so.
+    bare_step: bool,
+    /// Walking speed in the fighter's own space, for the animation.
+    pub walk_forward: f32,
+    pub walk_side: f32,
+    /// Presses of attack during a blade lock.
+    pub push: u32,
+    /// The last blow came from behind.
+    pub struck_back: bool,
+    /// Velocity on the ground from a blow, dying out.
+    pub knock: Vec3,
+    /// The ground velocity it asked for in the last step, blows and all: what it hits a door with.
+    pub drive: Vec3,
+    pub table: Table,
+}
+
+/// What a tick asks of the world.
+#[derive(Clone, Copy)]
+pub struct Effects {
+    /// Ground movement wanted this tick.
+    pub motion: Vec3,
+    /// An attack began.
+    pub began: bool,
+    pub acted: bool,
+}
+
+const DT: f32 = 1.0 / 60.0;
+
+impl Fighter {
+    pub fn new(position: Vec3, yaw: f32) -> Fighter {
+        Fighter {
+            vitals: Vitals::new(),
+            action: Action::Sheathed,
+            ticks: 0,
+            body: Character::new(position),
+            yaw,
+            swing: Swing { done: false },
+            serial: 0,
+            queued: false,
+            held: 0,
+            since_press: 1000,
+            parry_armed: false,
+            dodge_forward: 0.0,
+            dodge_side: 0.0,
+            bare_step: false,
+            walk_forward: 0.0,
+            walk_side: 0.0,
+            push: 0,
+            struck_back: false,
+            knock: Vec3::zero(),
+            drive: Vec3::zero(),
+            table: Table::builtin(),
+        }
+    }
+
+    pub fn forward(self) -> Vec3 {
+        let (s, c) = sin_cos(self.yaw);
+        Vec3::new(s, 0.0, c)
+    }
+
+    pub fn right(self) -> Vec3 {
+        let (s, c) = sin_cos(self.yaw);
+        Vec3::new(sub(0.0, c), 0.0, s)
+    }
+
+    /// Changes action. It does not touch health.
+    pub fn enter(&mut self, action: Action)
+        ensures { self.new.vitals.health ≡ self.old.vitals.health }
+    {
+        self.action = action;
+        self.ticks = 0;
+        self.queued = false;
+        self.push = 0;
+    }
+
+    fn start(&mut self, attack: Move)
+        ensures { self.new.vitals.health ≡ self.old.vitals.health }
+    {
+        self.enter(Action::Attack(attack));
+        self.swing = Swing { done: false };
+        self.serial = self.serial.saturating_add(1);
+    }
+
+    /// Whether this fighter's blade or foot can do harm now.
+    pub fn striking(self) -> bool
+        ensures dead_never_strikes { self.vitals.health ≡ 0 → result ≡ false }
+    {
+        if !self.vitals.alive() {
+            return false;
+        }
+        match self.action {
+            Action::Attack(attack) => {
+                let t = self.table.timing(attack);
+                self.ticks >= t.hit_from && self.ticks <= t.hit_to && !self.swing.done
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the sword is drawn from the scabbard: what to draw, and where.
+    pub fn sword_in_hand(self) -> bool {
+        match self.action {
+            Action::Sheathed => false,
+            Action::Draw => self.ticks >= self.table.draw_in_hand,
+            Action::Sheathe => self.ticks < self.table.sheathe_away,
+            Action::Dodge => !self.bare_step,
+            _ => true,
+        }
+    }
+
+    pub fn defence(self) -> Defence {
+        match self.action {
+            Action::Guard => {
+                if self.parry_armed && self.ticks >= self.table.parry_from && self.ticks <= self.table.parry_to {
+                    Defence::Parrying
+                } else if self.ticks >= self.table.block_from {
+                    Defence::Guarding
+                } else {
+                    Defence::Open
+                }
+            }
+            Action::GuardHit | Action::Parry => Defence::Guarding,
+            Action::Dodge => {
+                if self.ticks >= self.table.evade_from && self.ticks <= self.table.evade_to {
+                    Defence::Evading
+                } else {
+                    Defence::Open
+                }
+            }
+            _ => Defence::Open,
+        }
+    }
+
+    /// Whether a new action of the player's choice may begin.
+    fn free(self) -> bool {
+        match self.action {
+            Action::Ready | Action::Guard => true,
+            Action::Attack(attack) => self.ticks >= self.table.timing(attack).cancel,
+            Action::Dodge => self.ticks >= self.table.dodge_cancel,
+            Action::GuardHit => self.ticks >= self.table.guard_hit,
+            Action::Parry => self.ticks >= self.table.guard_hit,
+            _ => false,
+        }
+    }
+
+    fn choose(&mut self, intent: Intent, pressed: bool) -> bool
+        ensures { self.new.vitals.health ≡ self.old.vitals.health }
+    {
+        if intent.dodge {
+            self.bare_step = false;
+            self.enter(Action::Dodge);
+            let flat = Vec3::new(intent.side, 0.0, intent.forward);
+            // With no direction, the dodge goes back.
+            let way = if flat.length_squared() > 0.04 { flat.normalize() } else { Vec3::new(0.0, 0.0, -1.0) };
+            self.dodge_forward = way.z();
+            self.dodge_side = way.x();
+            return true;
+        }
+        match intent.wanted() {
+            Some(attack) => {
+                self.start(attack);
+                return true;
+            }
+            None => {}
+        }
+        if intent.guard && (pressed || self.action != Action::Guard) {
+            if self.action != Action::Guard {
+                self.enter(Action::Guard);
+                self.parry_armed = pressed && self.since_press >= moves::PARRY_REARM;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// One tick: takes the intent, moves the state on and says what to do in the world.
+    pub fn step(&mut self, intent: Intent) -> Effects
+        ensures dead_stays_dead { self.old.vitals.health ≡ 0 → result.acted ≡ false }
+        ensures dead_begins_nothing { self.old.vitals.health ≡ 0 → result.began ≡ false }
+        ensures { self.new.vitals.health ≡ self.old.vitals.health }
+    {
+        self.ticks = self.ticks.saturating_add(1);
+        if !self.vitals.alive() {
+            if self.action != Action::Dead {
+                self.enter(Action::Dead);
+            }
+            self.walk_forward = 0.0;
+            self.walk_side = 0.0;
+            return Effects { motion: Vec3::zero(), began: false, acted: false };
+        }
+        let pressed = intent.guard && self.held == 0;
+        self.since_press = if self.held > 0 { 0 } else { self.since_press.saturating_add(1) };
+        let serial = self.serial;
+        let mut motion = Vec3::zero();
+        let mut forward: f32 = 0.0;
+        let mut side: f32 = 0.0;
+        match self.action {
+            Action::Sheathed => {
+                if intent.dodge {
+                    let _ = self.choose(intent, pressed);
+                    self.bare_step = true;
+                } else if intent.draw || intent.wanted() != None || intent.guard {
+                    self.enter(Action::Draw);
+                } else {
+                    forward = intent.forward;
+                    side = intent.side;
+                }
+            }
+            Action::Draw => {
+                if self.ticks >= self.table.draw_cancel {
+                    self.enter(Action::Ready);
+                }
+            }
+            Action::Sheathe => {
+                if self.ticks >= self.table.sheathe {
+                    self.enter(Action::Sheathed);
+                }
+            }
+            Action::Ready => {
+                if intent.draw {
+                    self.enter(Action::Sheathe);
+                } else if !self.choose(intent, pressed) {
+                    forward = intent.forward;
+                    side = intent.side;
+                }
+            }
+            Action::Guard => {
+                if !intent.guard && self.ticks >= self.table.parry_to {
+                    self.enter(Action::Ready);
+                } else if !intent.guard || intent.dodge || intent.wanted() != None {
+                    let _ = self.choose(intent, false);
+                } else if pressed {
+                    self.enter(Action::Guard);
+                    self.parry_armed = self.since_press >= moves::PARRY_REARM;
+                } else {
+                    // A guard walks, slowly.
+                    forward = mul(intent.forward, 0.6);
+                    side = mul(intent.side, 0.6);
+                }
+            }
+            Action::Attack(attack) => {
+                let t = self.table.timing(attack);
+                // A feint: the guard button pulls a slow cut back before it starts to fall.
+                if pressed && self.ticks < t.hit_from.saturating_sub(8) && (attack == Move::Heavy || attack == Move::Slash1) {
+                    self.enter(Action::Ready);
+                } else {
+                    if intent.attack && self.ticks >= t.combo_from.saturating_sub(12) && self.ticks <= t.combo_to {
+                        self.queued = attack.next() != None;
+                    }
+                    if self.ticks <= t.hit_to {
+                        motion = self.forward().scale(div(t.lunge, of_u32(t.hit_to.max(1))));
+                    }
+                    let follow = if self.queued && self.ticks >= t.chain_at { attack.next() } else { None };
+                    match follow {
+                        Some(next) => self.start(next),
+                        None => {
+                            if self.ticks >= t.duration {
+                                self.enter(Action::Ready);
+                            } else if self.ticks >= t.cancel && (intent.dodge || intent.guard) {
+                                let _ = self.choose(intent, pressed);
+                            }
+                        }
+                    }
+                }
+            }
+            Action::GuardHit => {
+                if self.ticks >= self.table.guard_hit {
+                    self.enter(Action::Ready);
+                    let _ = self.choose(intent, pressed);
+                }
+            }
+            Action::Parry => {
+                // A parry is answered at once.
+                if intent.wanted() != None && self.ticks >= 6 {
+                    let _ = self.choose(intent, false);
+                } else if self.ticks >= self.table.parry {
+                    self.enter(Action::Ready);
+                }
+            }
+            Action::Parried => {
+                if self.ticks >= self.table.parried {
+                    self.enter(Action::Ready);
+                }
+            }
+            Action::Hit => {
+                if self.ticks >= self.table.hit {
+                    self.enter(Action::Ready);
+                }
+            }
+            Action::Stagger => {
+                if self.ticks >= self.table.stagger {
+                    self.enter(Action::Ready);
+                }
+            }
+            Action::Dodge => {
+                if self.ticks >= self.table.dodge_from && self.ticks < self.table.dodge_to {
+                    let distance = if self.dodge_forward < -0.7 { self.table.dodge_back } else { self.table.dodge_side };
+                    let speed = div(distance, of_u32(self.table.dodge_to.saturating_sub(self.table.dodge_from).max(1)));
+                    motion = (self.forward().scale(self.dodge_forward) + self.right().scale(self.dodge_side)).scale(speed);
+                }
+                if self.ticks >= self.table.dodge {
+                    self.enter(if self.bare_step { Action::Sheathed } else { Action::Ready });
+                } else if self.free() {
+                    if !self.bare_step {
+                        let _ = self.choose(intent, pressed);
+                    } else if intent.wanted() != None || intent.guard {
+                        self.enter(Action::Draw);
+                    }
+                }
+            }
+            Action::Lock => {
+                if intent.attack {
+                    self.push = self.push.saturating_add(1);
+                }
+            }
+            Action::Dead => {}
+        }
+        // Walking: forward 1.3 m/s, back 1.1, sideways 1.0; running 4.0, only with the sword away or forward.
+        let speed = if intent.run && forward > 0.5 { 4.0 } else if forward < 0.0 { 1.1 } else { 1.3 };
+        self.walk_forward = mul(forward.max(-1.0).min(1.0), speed);
+        self.walk_side = side.max(-1.0).min(1.0);
+        let walk = self.forward().scale(self.walk_forward) + self.right().scale(self.walk_side);
+        motion = motion + walk.scale(DT);
+        self.held = if intent.guard { self.held.saturating_add(1) } else { 0 };
+        match self.action {
+            Action::Ready | Action::GuardHit => self.vitals.recover(if self.ticks % 6 == 0 { 1 } else { 0 }),
+            _ => {}
+        }
+        Effects { motion, began: self.serial != serial, acted: true }
+    }
+
+    /// Turns toward a yaw, at most `rate` radians.
+    pub fn turn_toward(&mut self, yaw: f32, rate: f32) {
+        let mut d = sub(yaw, self.yaw);
+        if d > 3.1415927 {
+            d = sub(d, 6.2831855);
+        }
+        if d < -3.1415927 {
+            d = add(d, 6.2831855);
+        }
+        let step = d.max(sub(0.0, rate)).min(rate);
+        let mut next = add(self.yaw, step);
+        if next > 3.1415927 {
+            next = sub(next, 6.2831855);
+        }
+        if next < -3.1415927 {
+            next = add(next, 6.2831855);
+        }
+        self.yaw = next;
+    }
+
+    /// How fast it may turn this tick: freely when idle, little once a blow is falling.
+    pub fn turn_rate(self) -> f32 {
+        match self.action {
+            Action::Attack(attack) => {
+                let t = self.table.timing(attack);
+                if self.ticks.saturating_add(4) < t.hit_from { 0.09 } else if self.ticks <= t.hit_to { 0.03 } else { 0.0 }
+            }
+            Action::Dead | Action::Stagger | Action::Parried | Action::Lock | Action::Hit => 0.0,
+            Action::Dodge => 0.05,
+            _ => 0.2,
+        }
+    }
+
+    /// The logical clip to play, from the character set's manifest.
+    pub fn clip(self) -> &'static str {
+        match self.action {
+            Action::Sheathed => "idle_sheathed",
+            Action::Draw => "draw",
+            Action::Sheathe => "sheathe",
+            Action::Ready => {
+                if self.walk_forward > 2.0 {
+                    "run_f"
+                } else if self.walk_forward > 0.3 {
+                    "walk_f"
+                } else if self.walk_forward < -0.3 {
+                    "walk_b"
+                } else if self.walk_side > 0.3 {
+                    "strafe_r"
+                } else if self.walk_side < -0.3 {
+                    "strafe_l"
+                } else {
+                    "idle_ready"
+                }
+            }
+            Action::Attack(attack) => attack.clip(),
+            Action::Guard => if self.ticks < 12 { "guard_start" } else { "guard_loop" },
+            Action::GuardHit => "guard_hit",
+            Action::Parry => "parry",
+            Action::Parried => "parried",
+            Action::Hit => if self.struck_back { "hit_back" } else { "hit_front" },
+            Action::Stagger => "stagger",
+            Action::Dodge => {
+                if self.dodge_side > 0.5 { "dodge_r" } else if self.dodge_side < -0.5 { "dodge_l" } else { "dodge_b" }
+            }
+            Action::Lock => "guard_loop",
+            Action::Dead => if self.struck_back { "death_back" } else { "death_front" },
+        }
+    }
+}

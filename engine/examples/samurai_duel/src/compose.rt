@@ -1,0 +1,203 @@
+//! The picture: the renderer's scene made from the house, the entities and the particles, drawn between
+//! the last two fixed steps.
+
+use crate::art::Level;
+use crate::camera::blend;
+use crate::clear::Sight;
+use crate::game::World;
+use crate::play::SLOW;
+use crate::num::{add, div, mix, mix_affine, mix_matrix, mul, of_u32, spread};
+use rb_duel::{Phase, Scene as Bout};
+use rb_ecs::query;
+use rb_math::{Affine, Quat, Vec3, sin_cos};
+use rb_pbr::{Camera, DYNAMIC, Light, Object, Scene};
+#[derive(Drop)]
+pub struct Stage {
+    pub picture: Scene,
+    /// How many doors and props were not whole in the last frame: the still shadows follow it.
+    pub broken: u32,
+    pub frame: u32,
+    seed: u32,
+}
+
+impl Stage {
+    pub fn new() -> Stage {
+        Stage { picture: Scene::new(), broken: 0, frame: 0, seed: 99 }
+    }
+}
+
+fn placed(position: Vec3, rotation: Quat) -> Affine {
+    Affine::from_scale_rotation_translation(Vec3::splat(1.0), rotation, position)
+}
+
+/// The doors and props: whole ones as made, others piece by piece.
+fn breakables(picture: &mut Scene, level: &Level, bout: &Bout, sight: Sight) -> u32 {
+    let mut changed: u32 = 0;
+    let mut i: usize = 0;
+    for thing in bout.items.iter() {
+        let whole = match bout.data.items.as_slice().get(i) {
+            Some(info) => thing.durability.health == info.health && (thing.attached() as usize) == thing.pieces.len(),
+            None => true,
+        };
+        if whole {
+            if sight.blocked(thing.position, thing.yaw, thing.half) {
+                i = i.saturating_add(1);
+                continue;
+            }
+            if let Some(list) = level.intact.as_slice().get(i) {
+                for &object in list.iter() {
+                    picture.objects.push(object);
+                }
+            }
+        } else {
+            let gone = thing.pieces.len().saturating_sub(thing.attached() as usize);
+            let gone = match u32::try_from(gone) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            changed = changed.saturating_add(1).saturating_add(gone);
+            let rotation = Quat::from_yaw(thing.yaw);
+            for piece in thing.pieces.iter() {
+                if !piece.attached {
+                    continue;
+                }
+                let prop = piece.id & rb_duel::house::PROP_PIECE != 0;
+                let set = if prop { &level.props } else { &level.doors };
+                if let Some(range) = set.ranges.as_slice().get((piece.id & 0xffff) as usize) {
+                    let at = thing.position + rotation.rotate(piece.offset);
+                    if sight.hides(at, mul(piece.half.length(), 0.8)) {
+                        continue;
+                    }
+                    picture.objects.push(Object::new(set.geometry, range.first, range.count, placed(at, rotation)));
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    changed
+}
+
+fn lights(picture: &mut Scene, level: &Level, bout: Option<&Bout>, seconds: f32) {
+    picture.lights.clear();
+    let mut i: usize = 0;
+    let mut phase: f32 = 0.0;
+    for &light in level.lights.iter() {
+        let mut lamp = light;
+        let (a, _) = sin_cos(add(mul(seconds, 11.0), mul(phase, 2.1)));
+        let (b, _) = sin_cos(add(mul(seconds, 23.0), mul(phase, 4.7)));
+        lamp.intensity = mul(lamp.intensity, add(1.0, add(mul(a, 0.025), mul(b, 0.015))));
+        if let (Some(bout), Some(&of)) = (bout, level.lamp_of.as_slice().get(i)) {
+            if let Some(thing) = bout.items.as_slice().get(of as usize) {
+                if thing.durability.health == 0 {
+                    lamp.intensity = 0.0;
+                }
+            }
+        }
+        picture.lights.push(lamp);
+        i = i.saturating_add(1);
+        phase = add(phase, 1.0);
+    }
+    picture.sun = level.sun;
+}
+
+/// Fills the picture. Returns the camera.
+#[partial]
+#[unconfined]
+pub fn compose(world: &mut World) -> Camera {
+    let step = (world.time.fixed_step_ns / 1000).min(1_000_000) as u32;
+    let over = (world.time.overstep_ns / 1000).min(1_000_000) as u32;
+    let mut alpha = crate::num::clamp(div(of_u32(over), of_u32(step.max(1))), 0.0, 1.0);
+    let part = alpha;
+    if let Some(bout) = &world.bout.scene {
+        if bout.phase == Phase::FinalBlow {
+            let since = of_u32(bout.phase_ticks % SLOW);
+            alpha = div(add(since, part), of_u32(SLOW));
+        }
+    }
+    let seconds = rb_app::time::seconds(world.time.real_elapsed_ns);
+    world.stage.frame = world.stage.frame.saturating_add(1);
+    let picture = &mut world.stage.picture;
+    picture.objects.clear();
+    picture.joints.clear();
+    picture.sprites.clear();
+    picture.trails.clear();
+    let mut shake: f32 = 0.0;
+    let view = blend(world.rig.before, world.rig.now, part);
+    let sight = match &world.bout.scene {
+        Some(bout) => Sight::new(view.eye, bout.duel.one.body.position, bout.duel.two.body.position, world.bout.live && (bout.phase == Phase::Fight || bout.phase == Phase::Intro)),
+        None => Sight::new(view.eye, view.eye, view.eye, false),
+    };
+    if let Some(art) = &world.art {
+        for &object in art.level.still.iter() {
+            picture.objects.push(object);
+        }
+        let mut changed: u32 = 0;
+        if let Some(bout) = &world.bout.scene {
+            changed = breakables(picture, &art.level, bout, sight);
+            shake = bout.shake;
+        }
+        if changed != world.stage.broken {
+            world.stage.broken = changed;
+            picture.still_version = picture.still_version.wrapping_add(1);
+        }
+        lights(picture, &art.level, match &world.bout.scene { Some(s) => Some(s), None => None }, seconds);
+        if let (Some(bout), true) = (&world.bout.scene, world.bout.live) {
+            // A soft lamp over the two, a little to the camera's side, so a fight in a dim room reads.
+            let middle = (bout.duel.one.body.position + bout.duel.two.body.position).scale(0.5);
+            let toward = mix(middle, world.rig.now.eye, 0.4);
+            let at = Vec3::new(toward.x(), 2.35, toward.z());
+            let mut fill = Light::point(at, [1.0, 0.8, 0.6], 4.0, 6.0);
+            fill.shadows = false;
+            picture.lights.push(fill);
+        }
+
+        query!(world, (entity, s: ref shard, m: ref motion) {
+            let set = if s.prop { &art.level.props } else { &art.level.doors };
+            if let Some(range) = set.ranges.as_slice().get(s.node as usize) {
+                let at = mix(m.last_position, m.position, alpha);
+                if sight.hides(at, 0.45) {
+                    continue;
+                }
+                let turn = m.last_rotation.nlerp(m.rotation, alpha);
+                let mut object = Object::new(set.geometry, range.first, range.count, placed(at, turn));
+                object.flags = DYNAMIC;
+                world.stage.picture.objects.push(object);
+            }
+        });
+
+        query!(world, (entity, f: ref fighter, p: ref pose) {
+            if p.joints.len() == 0 || p.joints.len() != p.before_joints.len() {
+                continue;
+            }
+            let figure = if f.who == 1 { &art.cast.player } else { &art.cast.rival };
+            let picture = &mut world.stage.picture;
+            let first = picture.joints.len();
+            if first.saturating_add(p.joints.len()) > rb_pbr::MAX_JOINTS as usize {
+                continue;
+            }
+            for (now, before) in p.joints.iter().zip(p.before_joints.iter()) {
+                picture.joints.push(mix_matrix(before, now, alpha));
+            }
+            let place = mix_affine(p.before_place, p.place, alpha);
+            let mut body = Object::new(figure.geometry, 0, figure.parts, place);
+            body.joints = (first & 0xffff) as u32;
+            body.flags = DYNAMIC;
+            picture.objects.push(body);
+            let hip = mix_affine(p.before_hip, p.hip, alpha);
+            let hand = mix_affine(p.before_hand, p.hand, alpha);
+            let sword = if p.drawn { hand } else { hip };
+            let (geometry, parts) = art.cast.katana;
+            let mut blade = Object::new(geometry, 0, parts, sword);
+            blade.flags = DYNAMIC;
+            picture.objects.push(blade);
+            let (geometry, parts) = art.cast.scabbard;
+            let mut sheath = Object::new(geometry, 0, parts, hip);
+            sheath.flags = DYNAMIC;
+            picture.objects.push(sheath);
+        });
+        world.fx.draw(&mut world.stage.picture);
+    }
+    let trembling = mul(shake, 0.045);
+    let jolt = Vec3::new(spread(&mut world.stage.seed), spread(&mut world.stage.seed), spread(&mut world.stage.seed)).scale(trembling);
+    Camera { eye: view.eye + jolt, target: view.target + jolt.scale(0.5), fov_y: 0.98, near: 0.07, far: 120.0 }
+}

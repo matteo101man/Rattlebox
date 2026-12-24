@@ -1,0 +1,198 @@
+//! From items to draw lists: keep what a view sees, group by what must be bound, and encode.
+
+use crate::{BLENDED, MASKED, Renderer};
+use rb_gpu::consts::UNIFORM;
+use rb_gpu::{Bind, encode};
+use rb_render::{Aabb, Frustum, Gpu, Order};
+use std::vec::Vec;
+
+/// One part of one object, this frame.
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub bounds: Aabb,
+    pub instance: u32,
+    pub geometry: u32,
+    pub mesh: u32,
+    pub skinned: bool,
+    pub first: u32,
+    pub count: u32,
+    pub material: u32,
+    pub kind: u32,
+    pub lightmap: u32,
+    pub casts: bool,
+    pub moving: bool,
+    /// Seen through: left out of the depth prepass, so that what is behind it is still drawn.
+    pub faded: bool,
+    pub shadow_first: u32,
+    pub shadow_count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum View {
+    /// The lit pass: everything but blended surfaces.
+    Lit,
+    /// The depth prepass.
+    Prepass,
+    /// Shadow casters that are still, or that move.
+    Shadow(bool),
+    /// The same into a face of a point light's cube.
+    Cube(bool),
+}
+
+fn wanted(item: Item, view: View) -> bool {
+    match view {
+        View::Lit => item.kind != BLENDED,
+        View::Prepass => !item.faded,
+        View::Shadow(moving) | View::Cube(moving) => item.casts && item.moving == moving,
+    }
+}
+
+/// What items must share to go in one draw list.
+fn key(item: Item, view: View) -> u32 {
+    let skin: u32 = if item.skinned { 1 } else { 0 };
+    let shared = (skin << 31) | ((item.geometry & 127) << 24);
+    match view {
+        View::Lit => shared | ((item.kind & 3) << 22) | ((item.material & 255) << 12) | (item.lightmap & 4095),
+        // Depth passes bind a material only for masked surfaces.
+        View::Prepass | View::Shadow(_) | View::Cube(_) => {
+            if item.kind == MASKED { shared | ((item.kind & 3) << 22) | ((item.material & 255) << 12) } else { shared }
+        }
+    }
+}
+
+impl Renderer {
+    fn bind_material(&self, gpu: &mut Gpu, item: Item) {
+        let lit: u32 = if item.lightmap != 0 { 256 } else { 0 };
+        let offset = item.material.wrapping_mul(512).wrapping_add(lit);
+        encode::bind_buffer(&mut gpu.out, Bind { kind: UNIFORM, point: 2, id: self.material_buffer, offset, size: 64 });
+        let desc = match self.materials.as_slice().get(item.material as usize) {
+            Some(&d) => d,
+            None => return,
+        };
+        encode::bind_texture(&mut gpu.out, 0, if desc.base_map != 0 { desc.base_map } else { self.white });
+        if desc.normal_map != 0 {
+            encode::bind_texture(&mut gpu.out, 1, desc.normal_map);
+        }
+        if desc.orm_map != 0 {
+            encode::bind_texture(&mut gpu.out, 2, desc.orm_map);
+        }
+        if desc.emissive_map != 0 {
+            encode::bind_texture(&mut gpu.out, 3, desc.emissive_map);
+        }
+        if desc.occlusion_map != 0 {
+            encode::bind_texture(&mut gpu.out, 4, desc.occlusion_map);
+        }
+        if item.lightmap != 0 {
+            encode::bind_texture(&mut gpu.out, 5, item.lightmap);
+        }
+    }
+
+    fn pipeline_for(&self, item: Item, view: View) -> u32 {
+        let skin: usize = if item.skinned { 1 } else { 0 };
+        let masked: usize = if item.kind == MASKED { 1 } else { 0 };
+        match view {
+            View::Lit => self.pipelines.main[(skin * 4 + (item.kind & 3) as usize) & 7],
+            View::Prepass => self.pipelines.depth[(skin * 2 + masked) & 3],
+            View::Shadow(_) => self.pipelines.shadow[(skin * 2 + masked) & 3],
+            View::Cube(_) => self.pipelines.cube[(skin * 2 + masked) & 3],
+        }
+    }
+
+    fn list(&mut self, gpu: &mut Gpu, item: Item, view: View, records: &Vec<u8>) {
+        if records.len() == 0 {
+            return;
+        }
+        let bind = match view {
+            View::Lit => true,
+            View::Prepass | View::Shadow(_) | View::Cube(_) => item.kind == MASKED,
+        };
+        if bind {
+            self.bind_material(gpu, item);
+        }
+        encode::draw_list(&mut gpu.out, self.pipeline_for(item, view), item.mesh, records.as_slice());
+        self.stats.batches = self.stats.batches.wrapping_add(1);
+    }
+
+    /// Draws the items that the view wants and the frustum sees, into the current pass.
+    pub(crate) fn draw_items(&mut self, gpu: &mut Gpu, items: &Vec<Item>, view: View, frustum: &Frustum) {
+        let mut order = Order::new();
+        for i in 0..items.len() {
+            if let Some(&item) = items.as_slice().get(i) {
+                if wanted(item, view) && frustum.sees(item.bounds) {
+                    order.push(key(item, view), (i & 0xffff_ffff) as u32);
+                }
+            }
+        }
+        order.sort();
+        let mut records = Vec::new();
+        let mut current: Option<(u32, Item)> = None;
+        let mut at: usize = 0;
+        while at < order.len() {
+            let (k, index) = match order.get(at) {
+                Some(found) => found,
+                None => (0, 0),
+            };
+            if let Some(&item) = items.as_slice().get(index as usize) {
+                let changes = match current {
+                    Some((old, _)) => old != k,
+                    None => true,
+                };
+                if changes {
+                    if let Some((_, first)) = current {
+                        self.list(gpu, first, view, &records);
+                    }
+                    records = Vec::new();
+                    current = Some((k, item));
+                }
+                let coarse = self.settings.shadow_proxy
+                    && match view {
+                        View::Shadow(moving) | View::Cube(moving) => moving,
+                        View::Lit | View::Prepass => false,
+                    };
+                let count = if coarse { item.shadow_count } else { item.count };
+                encode::put_u32(&mut records, count);
+                encode::put_u32(&mut records, 1);
+                encode::put_u32(&mut records, if coarse { item.shadow_first } else { item.first });
+                encode::put_u32(&mut records, item.instance);
+                self.stats.records = self.stats.records.wrapping_add(1);
+                self.stats.triangles = self.stats.triangles.wrapping_add((count / 3) as u64);
+            }
+            at = at.saturating_add(1);
+        }
+        if let Some((_, first)) = current {
+            self.list(gpu, first, view, &records);
+        }
+    }
+
+    /// The blended surfaces, farthest first, one draw each.
+    pub(crate) fn draw_blended(&mut self, gpu: &mut Gpu, items: &Vec<Item>, frustum: &Frustum, depth: &Vec<u32>) {
+        let mut order = Order::new();
+        for i in 0..items.len() {
+            if let Some(&item) = items.as_slice().get(i) {
+                if item.kind == BLENDED && frustum.sees(item.bounds) {
+                    let far = match depth.as_slice().get(i) {
+                        Some(&d) => d,
+                        None => 0,
+                    };
+                    order.push(u32::MAX - far, (i & 0xffff_ffff) as u32);
+                }
+            }
+        }
+        order.sort();
+        for at in 0..order.len() {
+            if let Some((_, index)) = order.get(at) {
+                if let Some(&item) = items.as_slice().get(index as usize) {
+                    self.bind_material(gpu, item);
+                    let mut records = Vec::new();
+                    encode::put_u32(&mut records, item.count);
+                    encode::put_u32(&mut records, 1);
+                    encode::put_u32(&mut records, item.first);
+                    encode::put_u32(&mut records, item.instance);
+                    encode::draw_list(&mut gpu.out, self.pipeline_for(item, View::Lit), item.mesh, records.as_slice());
+                    self.stats.records = self.stats.records.wrapping_add(1);
+                    self.stats.batches = self.stats.batches.wrapping_add(1);
+                }
+            }
+        }
+    }
+}

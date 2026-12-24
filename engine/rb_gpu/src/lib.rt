@@ -1,0 +1,22 @@
+//! The commands that the game sends to the GPU host: an encoder, a decoder that never panics, the check that
+//! a command names only live things and data in range, and the host's replies. No IO.
+//!
+//! Each command and each reply is `opcode: u32, length: u32`, then `length` bytes. All numbers are
+//! little-endian, and a float goes as its bits.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod command;
+pub mod consts;
+pub mod encode;
+pub mod reply;
+pub mod validate;
+
+#[cfg(test)]
+mod tests;
+
+pub use command::{Bind, Command, Copy_, DecodeError, Draw, Pass, Target, Texture, Update, decode, word};
+pub use consts::*;
+pub use reply::{Reply, decode_reply};
+pub use validate::{Refusal, Resources, Slot};

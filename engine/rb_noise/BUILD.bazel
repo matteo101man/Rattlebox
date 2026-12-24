@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_noise",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_lanes",
+        "//rb_math",
+        "//rb_random",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_noise_test",
+    size = "small",
+    crate = ":rb_noise",
+)

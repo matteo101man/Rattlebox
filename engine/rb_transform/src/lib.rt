@@ -1,0 +1,14 @@
+//! `Transform` (local), `GlobalTransform` (world) and the propagation between them.
+//! Y up, right handed; `forward` is -Z, as in Bevy.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod propagate;
+pub mod transform;
+
+pub use propagate::{global_of, propagate, propagate_changed};
+pub use transform::{GlobalTransform, Transform};
+
+#[cfg(test)]
+mod tests;

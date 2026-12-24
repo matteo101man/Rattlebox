@@ -1,0 +1,328 @@
+//! The engine resource and the plugins that run it.
+
+use rb_app::{App, Stage, TimedWorld, system};
+use rb_asset::AssetServer;
+use rb_audio::effects::Effects;
+use rb_audio::{Bank, Bus, Mixer, Play};
+use rb_audio_device::Speaker;
+use rb_color::Grade;
+use rb_data::Mesh;
+use rb_input::{InputState, event};
+use rb_math::{Affine, Vec3};
+use rb_pbr::{Camera, DYNAMIC, GeometryBuilder, Light, MaterialDesc, Object, Renderer, Scene, ShadowSizes, Sun};
+use rb_platform::{Clock, Event, Window};
+use rb_render::{Gpu, UiList};
+use rb_text::{Face, Text};
+use std::time::Duration;
+
+/// A mesh with its material, ready to draw.
+#[derive(Clone, Copy, Drop)]
+pub struct Model {
+    pub geometry: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// The sounds that are made at start.
+#[derive(Clone, Copy, Drop)]
+pub enum Sfx {
+    Click,
+    Confirm,
+    Bell,
+    Drum,
+}
+
+#[derive(Drop)]
+struct Sound {
+    speaker: Speaker,
+    effects: Effects,
+}
+
+/// The window, the renderer, input, sound, assets and screen text of a game.
+#[derive(Drop)]
+pub struct Engine {
+    pub input: InputState,
+    pub assets: AssetServer,
+    /// Where the picture is taken from. It stays until you change it.
+    pub camera: Camera,
+    /// The picture of this frame. Objects and lights are cleared at the start of each frame.
+    pub scene: Scene,
+    /// The screen's quads of this frame.
+    pub list: UiList,
+    pub text: Text,
+    pub quit: bool,
+    /// Frames drawn since the start.
+    pub frames: u64,
+    window: Window,
+    gpu: Gpu,
+    renderer: Renderer,
+    sound: Option<Sound>,
+    clock: Clock,
+    width: u32,
+    height: u32,
+    atlas: u64,
+    uploaded: bool,
+    /// Stop after this many frames; 0 is never.
+    limit: u64,
+    /// Where to write the last frame as PPM.
+    capture: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+    socket: &'static str,
+    capture: Option<&'static str>,
+    frames: u64,
+    mute: bool,
+}
+
+/// `--socket PATH --frames N --capture FILE.ppm --mute`; unknown words are ignored.
+#[partial]
+#[unconfined]
+fn options() -> Options {
+    let mut out = Options { socket: "/tmp/rb_gpu.sock", capture: None, frames: 0, mute: false };
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        let Some(flag) = arguments.next_bytes() else { break };
+        if flag == b"--mute" {
+            out.mute = true;
+            continue;
+        }
+        if flag != b"--socket" && flag != b"--frames" && flag != b"--capture" {
+            continue;
+        }
+        let Some(value) = arguments.next_bytes() else { break };
+        let Ok(value) = core::str::from_utf8(value) else { continue };
+        if flag == b"--socket" {
+            out.socket = value;
+        } else if flag == b"--capture" {
+            out.capture = Some(value);
+        } else if let Ok(frames) = value.parse::<u64>() {
+            out.frames = frames;
+        }
+    }
+    out
+}
+
+impl Engine {
+    /// Opens the window, connects to the graphics host and starts the sound. `None`, with the reason
+    /// on standard error, if there is no display or no host.
+    #[partial]
+    #[unconfined]
+    pub fn open(title: &str, width: u16, height: u16) -> Option<Engine> {
+        let options = options();
+        let Ok(window) = Window::open(width, height, title.as_bytes()) else {
+            eprintln!("rb: no window");
+            return None;
+        };
+        let Some(mut gpu) = Gpu::connect(options.socket) else {
+            eprintln!("rb: no graphics host at {}", options.socket);
+            return None;
+        };
+        if !gpu.open(window.id(), u32::from(width), u32::from(height)) {
+            eprintln!("rb: the graphics host did not open");
+            return None;
+        }
+        let renderer = Renderer::new(&mut gpu, u32::from(width), u32::from(height), Grade::dusk(), ShadowSizes { cube: 512, sun: 1024 });
+        let sound = if options.mute {
+            None
+        } else {
+            let mut bank = Bank::new();
+            let effects = rb_audio::effects::make(&mut bank);
+            Some(Sound { speaker: Speaker::start(Mixer::new(bank)), effects })
+        };
+        // No "indoor" box: the same ambient light everywhere.
+        let mut scene = Scene::new();
+        scene.environment.room_low = [0.0, 0.0, 0.0];
+        scene.environment.room_high = [0.0, 0.0, 0.0];
+        Some(Engine {
+            input: InputState::new(),
+            assets: AssetServer::new(),
+            camera: Camera { eye: Vec3::new(0.0, 2.0, 5.0), target: Vec3::zero(), fov_y: 0.9, near: 0.05, far: 200.0 },
+            scene,
+            list: UiList::new(),
+            text: Text::new(1024, 1024),
+            quit: false,
+            frames: 0,
+            window,
+            gpu,
+            renderer,
+            sound,
+            clock: Clock::start(),
+            width: u32::from(width),
+            height: u32::from(height),
+            atlas: 0,
+            uploaded: false,
+            limit: options.frames,
+            capture: options.capture,
+        })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Sends a mesh to the GPU with one material: linear colour, roughness and metalness.
+    #[partial]
+    #[unconfined]
+    pub fn model(&mut self, mesh: &Mesh, color: [f32; 4], roughness: f32, metallic: f32) -> Model {
+        let material = self.renderer.material(&mut self.gpu, MaterialDesc::new(color, roughness, metallic));
+        let mut builder = GeometryBuilder::new(false);
+        let mut materials = Vec::new();
+        for _ in 0..mesh.parts.len().max(1) {
+            materials.push(material);
+        }
+        let (first, count) = builder.add(mesh, materials.as_slice());
+        Model { geometry: self.renderer.geometry(&mut self.gpu, builder), first, count }
+    }
+
+    /// Draws a model in this frame.
+    pub fn draw(&mut self, model: Model, at: Affine) {
+        let mut object = Object::new(model.geometry, model.first, model.count, at);
+        object.flags = DYNAMIC;
+        self.scene.objects.push(object);
+    }
+
+    /// Adds a light to this frame.
+    pub fn light(&mut self, light: Light) {
+        self.scene.lights.push(light);
+    }
+
+    pub fn sun(&mut self, sun: Sun) {
+        self.scene.sun = Some(sun);
+    }
+
+    /// Draws a line of text in this frame. `baseline` is in pixels from the top.
+    pub fn write(&mut self, x: i32, baseline: i32, size: u32, color: [u8; 4], line: &str) {
+        rb_ui::draw::draw_line(&mut self.list, &mut self.text, Face::Regular, size, 0, x, baseline, color, line);
+    }
+
+    pub fn play(&mut self, sfx: Sfx) {
+        if let Some(sound) = &mut self.sound {
+            let clip = match sfx {
+                Sfx::Click => sound.effects.click,
+                Sfx::Confirm => sound.effects.confirm,
+                Sfx::Bell => sound.effects.temple_bell,
+                Sfx::Drum => sound.effects.taiko,
+            };
+            let _voice = sound.speaker.play(Play::new(clip, Bus::Sfx));
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn begin_frame(&mut self) {
+        self.input.begin_frame();
+        for window_event in self.window.poll() {
+            match window_event {
+                Event::Close => self.quit = true,
+                Event::Resize(w, h) => {
+                    self.width = u32::from(w);
+                    self.height = u32::from(h);
+                    self.renderer.resize(&mut self.gpu, self.width, self.height);
+                }
+                other => {
+                    if let Some(input) = event::from_event(other) {
+                        self.input.feed(input);
+                    }
+                }
+            }
+        }
+        self.assets.update();
+        self.scene.objects.clear();
+        self.scene.lights.clear();
+        self.list.clear();
+    }
+
+    #[partial]
+    #[unconfined]
+    fn end_frame(&mut self) {
+        if !self.uploaded || self.atlas != u64::from(self.text.atlas.version) {
+            let rgba = rb_ui::atlas_rgba(&self.text);
+            let (w, h) = (self.text.atlas.width, self.text.atlas.height);
+            self.renderer.ui_texture(&mut self.gpu, rb_ui::ATLAS_TEXTURE, w, h, rgba.as_slice());
+            self.atlas = u64::from(self.text.atlas.version);
+            self.uploaded = true;
+        }
+        let seconds = rb_app::time::seconds(self.clock.micros().saturating_mul(1000));
+        self.renderer.draw(&mut self.gpu, &self.scene, self.camera, &self.list, seconds);
+        self.frames = self.frames.saturating_add(1);
+        if self.limit > 0 && self.frames >= self.limit {
+            self.quit = true;
+        }
+        match self.capture {
+            Some(path) if self.quit => {
+                let pixels = self.gpu.present_and_capture();
+                let file = crate::ppm::from_rgba(pixels.as_slice(), self.width, self.height);
+                if std::fs::write(path, file.as_slice()).is_err() {
+                    eprintln!("rb: cannot write {}", path);
+                }
+            }
+            _ => self.gpu.present(),
+        }
+        if !self.gpu.alive {
+            eprintln!("rb: the graphics host has gone");
+            self.quit = true;
+        }
+    }
+}
+
+/// A world that holds the engine as a resource.
+pub trait HasEngine: TimedWorld + Drop + 'static {
+    fn engine(&mut self) -> &mut Engine;
+}
+
+#[partial]
+#[unconfined]
+fn first<W: HasEngine>(world: &mut W) {
+    world.engine().begin_frame();
+}
+
+#[partial]
+#[unconfined]
+fn last<W: HasEngine>(world: &mut W) {
+    world.engine().end_frame();
+}
+
+/// Window, input, assets, renderer, sound and UI: reads them before your systems and shows the frame after.
+#[derive(Clone, Copy, Drop)]
+pub struct DefaultPlugins;
+
+impl DefaultPlugins {
+    /// Adds the two engine systems. It is not an `rb_app::Plugin`: these systems do IO, which a
+    /// plugin may not.
+    #[partial]
+    #[unconfined]
+    pub fn add_to<W: HasEngine + 'static>(self, app: &mut App<W>) {
+        app.add(Stage::First, system(first::<W>));
+        app.add(Stage::Render, system(last::<W>));
+    }
+}
+
+/// The shortest frame, in microseconds: 144 frames a second.
+pub const FRAME_US: u64 = 6900;
+
+/// How long to sleep after a frame that took `took` microseconds.
+pub fn rest_of_frame(took: u64) -> u64
+    ensures short { result ≤ 6900 }
+    ensures fills { took ≤ 6900 → took + result ≡ 6900 }
+{
+    if took < FRAME_US { FRAME_US - took } else { 0 }
+}
+
+/// Runs until the window closes, `engine.quit` is set or `--frames` is reached. At most 144 frames a second.
+#[partial]
+#[unconfined]
+pub fn run<W: HasEngine>(mut app: App<W>) panics_only_if { ⊤ } {
+    let clock = Clock::start();
+    let mut before = clock.micros();
+    while !app.world.engine().quit {
+        let now = clock.micros();
+        let spent = now.saturating_sub(before).min(250_000);
+        before = now;
+        app.update(spent.saturating_mul(1000));
+        std::thread::sleep(Duration::from_micros(rest_of_frame(clock.micros().saturating_sub(now))));
+    }
+    app.world.engine().gpu.finish();
+}

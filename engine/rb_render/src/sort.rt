@@ -1,0 +1,42 @@
+//! Draw order. A draw has a batch key; draws with one key are drawn with one set of binds.
+
+use std::vec::Vec;
+
+/// The draws of a pass, as words with the batch key in the high half and the draw's number in the low half.
+#[derive(Drop)]
+pub struct Order {
+    words: Vec<u64>,
+}
+
+impl Order {
+    pub fn new() -> Order {
+        Order { words: Vec::new() }
+    }
+
+    pub fn push(&mut self, key: u32, item: u32)
+    {
+        self.words.push((key as u64) << 32 | item as u64);
+    }
+
+    /// Groups equal keys, smallest first; draws with one key keep the order of their numbers.
+    pub fn sort(&mut self) {
+        self.words.as_mut_slice().sort_unstable();
+    }
+
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// The key and the item at a place; `None` past the end.
+    pub fn get(&self, at: usize) -> Option<(u32, u32)> {
+        match self.words.as_slice().get(at) {
+            Some(&w) => Some((((w >> 32) & 0xffff_ffff) as u32, (w & 0xffff_ffff) as u32)),
+            None => None,
+        }
+    }
+}
+
+/// A depth as a sort key that grows with the depth: the bits of a non-negative float.
+pub fn depth_key(depth: f32) -> u32 {
+    if depth > 0.0 { depth.to_bits() >> 8 } else { 0 }
+}

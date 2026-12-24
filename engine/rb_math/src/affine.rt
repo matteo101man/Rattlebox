@@ -1,0 +1,72 @@
+//! A linear map and then a translation.
+
+use crate::mat::Mat4;
+use crate::quat::Quat;
+use crate::vec::Vec3;
+use core::ops::Mul;
+use core::simd::prelude::*;
+
+#[derive(Clone, Copy)]
+pub struct Affine {
+    pub x: Vec3,
+    pub y: Vec3,
+    pub z: Vec3,
+    pub translation: Vec3,
+}
+
+impl Affine {
+    pub fn identity() -> Affine {
+        Affine {
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            translation: Vec3::zero(),
+        }
+    }
+
+    /// Scales, then rotates, then translates.
+    pub fn from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3) -> Affine {
+        let k = scale.0.to_array();
+        Affine {
+            x: rotation.rotate(Vec3::new(k[0], 0.0, 0.0)),
+            y: rotation.rotate(Vec3::new(0.0, k[1], 0.0)),
+            z: rotation.rotate(Vec3::new(0.0, 0.0, k[2])),
+            translation,
+        }
+    }
+
+    #[inline]
+    pub fn transform_vector(self, v: Vec3) -> Vec3 {
+        let a = v.0.to_array();
+        Vec3(self.x.0 * f32x4::splat(a[0]) + self.y.0 * f32x4::splat(a[1]) + self.z.0 * f32x4::splat(a[2]))
+    }
+
+    #[inline]
+    pub fn transform_point(self, p: Vec3) -> Vec3 {
+        self.transform_vector(p) + self.translation
+    }
+
+    pub fn to_mat4(self) -> Mat4 {
+        Mat4 {
+            x: self.x.0,
+            y: self.y.0,
+            z: self.z.0,
+            w: self.translation.extend(1.0).0,
+        }
+    }
+}
+
+/// `a * b` applies `b` first.
+impl Mul for Affine {
+    type Output = Affine;
+
+    #[inline]
+    fn mul(self, other: Affine) -> Affine {
+        Affine {
+            x: self.transform_vector(other.x),
+            y: self.transform_vector(other.y),
+            z: self.transform_vector(other.z),
+            translation: self.transform_point(other.translation),
+        }
+    }
+}

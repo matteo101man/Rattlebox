@@ -1,0 +1,128 @@
+//! Recording and replay. A recording is the list of inputs with their frames; a replay feeds them to an
+//! `InputState` at the same frames, and `event::through_the_wire` is proved to keep each one as it was.
+
+use crate::event::{self, Input, Wire};
+use crate::state::InputState;
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub frame: u32,
+    pub input: Input,
+}
+
+#[derive(Drop)]
+pub struct Recording {
+    pub entries: Vec<Entry>,
+}
+
+/// Bytes of one entry: frame, kind, code, x, y.
+pub const ENTRY_BYTES: usize = 17;
+
+fn put_word(out: &mut Vec<u8>, v: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let b = v.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+fn byte(data: &[u8], at: usize) -> u8 {
+    match data.get(at) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+fn word(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([
+        byte(data, at),
+        byte(data, at.saturating_add(1)),
+        byte(data, at.saturating_add(2)),
+        byte(data, at.saturating_add(3)),
+    ])
+}
+
+impl Recording {
+    pub fn new() -> Recording {
+        Recording { entries: Vec::new() }
+    }
+
+    /// Adds an input of a frame. Frames must not go back.
+    pub fn record(&mut self, frame: u32, input: Input) {
+        self.entries.push(Entry { frame, input });
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if let Some(&e) = self.entries.get(i) {
+                let w = event::encode(e.input);
+                put_word(&mut out, e.frame);
+                out.push(w.kind);
+                put_word(&mut out, w.code);
+                put_word(&mut out, u32::from_le_bytes(w.x.to_le_bytes()));
+                put_word(&mut out, u32::from_le_bytes(w.y.to_le_bytes()));
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    /// None where the length or a kind is wrong. It never panics, on any bytes.
+    pub fn from_bytes(data: &[u8]) -> Option<Recording> {
+        if data.len() % ENTRY_BYTES != 0 {
+            return None;
+        }
+        let count = data.len() / ENTRY_BYTES;
+        let mut out = Recording::new();
+        let mut i: usize = 0;
+        while i < count {
+            let at = i.saturating_mul(ENTRY_BYTES);
+            let wire = Wire {
+                kind: byte(data, at.saturating_add(4)),
+                code: word(data, at.saturating_add(5)),
+                x: i32::from_le_bytes(word(data, at.saturating_add(9)).to_le_bytes()),
+                y: i32::from_le_bytes(word(data, at.saturating_add(13)).to_le_bytes()),
+            };
+            match event::decode(wire) {
+                Some(input) => out.record(word(data, at), input),
+                None => return None,
+            }
+            i = i.saturating_add(1);
+        }
+        Some(out)
+    }
+}
+
+/// Where a replay is in its recording.
+#[derive(Clone, Copy)]
+pub struct Replay {
+    pub next: usize,
+}
+
+impl Replay {
+    pub fn new() -> Replay {
+        Replay { next: 0 }
+    }
+
+    /// Feeds the inputs of the state's current frame. False once the recording is used up.
+    pub fn feed(&mut self, recording: &Recording, state: &mut InputState) -> bool {
+        while self.next < recording.entries.len() {
+            match recording.entries.get(self.next) {
+                Some(&e) => {
+                    if e.frame > state.frame {
+                        return true;
+                    }
+                    state.feed(e.input);
+                }
+                None => return false,
+            }
+            self.next = self.next.saturating_add(1);
+        }
+        false
+    }
+}

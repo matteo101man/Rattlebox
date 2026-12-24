@@ -1,0 +1,417 @@
+//! Textures, materials and meshes: sent to the host once.
+
+use crate::Renderer;
+use rb_data::{Alpha, Image, Material, Mesh, SkinVertex, Vertex};
+use rb_gpu::consts::*;
+use rb_gpu::{Texture, encode};
+use rb_render::{Aabb, Gpu};
+use std::vec::Vec;
+
+/// The most materials.
+pub const MAX_MATERIALS: u32 = 256;
+
+/// A surface. Texture ids come from `Renderer::texture`; 0 is none.
+#[derive(Clone, Copy)]
+pub struct MaterialDesc {
+    pub base_color: [f32; 4],
+    /// Radiance that the surface gives off.
+    pub emissive: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    /// 0.5 gives the usual 4 percent for what isn't metal.
+    pub reflectance: f32,
+    /// sRGB.
+    pub base_map: u32,
+    /// Linear, +Y up as glTF has it.
+    pub normal_map: u32,
+    /// Linear: roughness in green, metallic in blue.
+    pub orm_map: u32,
+    /// sRGB.
+    pub emissive_map: u32,
+    /// Linear: occlusion in red.
+    pub occlusion_map: u32,
+    pub unlit: bool,
+    /// Thin paper: blended by its alpha, and lit from behind.
+    pub translucent: bool,
+    /// How much of the light from behind comes through.
+    pub transmission: f32,
+    pub masked: bool,
+    pub cutoff: f32,
+    pub double_sided: bool,
+    pub casts_shadow: bool,
+}
+
+impl MaterialDesc {
+    pub fn new(base_color: [f32; 4], roughness: f32, metallic: f32) -> MaterialDesc {
+        MaterialDesc {
+            base_color,
+            emissive: [0.0, 0.0, 0.0],
+            metallic,
+            roughness,
+            reflectance: 0.5,
+            base_map: 0,
+            normal_map: 0,
+            orm_map: 0,
+            emissive_map: 0,
+            occlusion_map: 0,
+            unlit: false,
+            translucent: false,
+            transmission: 0.0,
+            masked: false,
+            cutoff: 0.5,
+            double_sided: false,
+            casts_shadow: true,
+        }
+    }
+
+    /// The factors of a loaded material; the maps are the caller's to set.
+    pub fn of(m: &Material) -> MaterialDesc {
+        let mut d = MaterialDesc::new(m.base_color, m.roughness, m.metallic);
+        d.emissive = m.emissive;
+        d.double_sided = m.double_sided;
+        match m.alpha {
+            Alpha::Opaque => {}
+            Alpha::Mask(cutoff) => {
+                d.masked = true;
+                d.cutoff = cutoff;
+            }
+            Alpha::Blend => d.translucent = true,
+        }
+        d
+    }
+}
+
+/// A run of a geometry's indices drawn with one material.
+#[derive(Clone, Copy)]
+pub struct PartInfo {
+    pub first: u32,
+    pub count: u32,
+    pub material: u32,
+    pub bounds: Aabb,
+    /// The range that draws its shadow coarsely; the same as `first` and `count` if there is none.
+    pub shadow_first: u32,
+    pub shadow_count: u32,
+}
+
+/// Meshes joined into one, all static or all skinned.
+#[derive(Drop)]
+pub struct GeometryBuilder {
+    skinned: bool,
+    vertices: Vec<u8>,
+    indices: Vec<u8>,
+    vertex_count: u32,
+    index_count: u32,
+    parts: Vec<PartInfo>,
+}
+
+#[derive(Drop)]
+pub struct Geometry {
+    pub mesh: u32,
+    pub skinned: bool,
+    pub parts: Vec<PartInfo>,
+}
+
+fn put2(out: &mut Vec<u8>, v: [f32; 2])
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    encode::put_f32(out, v[0]);
+    encode::put_f32(out, v[1]);
+}
+
+fn put3(out: &mut Vec<u8>, v: [f32; 3])
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    encode::put_f32(out, v[0]);
+    encode::put_f32(out, v[1]);
+    encode::put_f32(out, v[2]);
+}
+
+fn put4(out: &mut Vec<u8>, v: [f32; 4])
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    encode::put_f32(out, v[0]);
+    encode::put_f32(out, v[1]);
+    encode::put_f32(out, v[2]);
+    encode::put_f32(out, v[3]);
+}
+
+fn put_vertex(out: &mut Vec<u8>, v: Vertex)
+    ensures { length out.new ≡ length out.old + 56 }
+{
+    put3(out, v.position);
+    put3(out, v.normal);
+    put4(out, v.tangent);
+    put2(out, v.uv);
+    put2(out, v.lightmap_uv);
+}
+
+fn put_joint(out: &mut Vec<u8>, joint: u16)
+    ensures { length out.new ≡ length out.old + 2 }
+{
+    let b = joint.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+}
+
+/// With `put_vertex`'s 56, the 80 bytes of the host's skinned format.
+fn put_skin(out: &mut Vec<u8>, s: SkinVertex)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    put_joint(out, s.joints[0]);
+    put_joint(out, s.joints[1]);
+    put_joint(out, s.joints[2]);
+    put_joint(out, s.joints[3]);
+    put4(out, s.weights);
+}
+
+/// Half the width and height, each pixel the mean of four.
+fn halved(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row = (width as usize).wrapping_mul(4);
+    let mut out = Vec::new();
+    let mut y: u32 = 0;
+    while y < height / 2 {
+        let top = (y as usize).wrapping_mul(2).wrapping_mul(row);
+        let mut x: u32 = 0;
+        while x < width / 2 {
+            let left = (x as usize).wrapping_mul(8);
+            for c in 0..4usize {
+                let at = top.wrapping_add(left).wrapping_add(c);
+                let get = |i: usize| -> u32 {
+                    match rgba.get(i) {
+                        Some(&v) => v as u32,
+                        None => 0,
+                    }
+                };
+                let sum = get(at) + get(at.wrapping_add(4)) + get(at.wrapping_add(row)) + get(at.wrapping_add(row).wrapping_add(4));
+                out.push((((sum + 2) / 4) & 0xff) as u8);
+            }
+            x = x.wrapping_add(1);
+        }
+        y = y.wrapping_add(1);
+    }
+    out
+}
+
+/// What stands for the vertex that the mesh's index `at` names.
+fn representative(mesh: &Mesh, stands: &Vec<u32>, at: u32) -> u32 {
+    let vertex = match mesh.indices.as_slice().get(at as usize) {
+        Some(&v) => v,
+        None => 0,
+    };
+    match stands.as_slice().get(vertex as usize) {
+        Some(&r) => r,
+        None => vertex,
+    }
+}
+
+impl GeometryBuilder {
+    pub fn new(skinned: bool) -> GeometryBuilder {
+        GeometryBuilder {
+            skinned,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            vertex_count: 0,
+            index_count: 0,
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn vertex_bytes(&self) -> usize {
+        self.vertices.len()
+    }
+
+    pub fn index_bytes(&self) -> &[u8] {
+        self.indices.as_slice()
+    }
+
+    /// A part's first index, index count and material.
+    pub fn part(&self, number: usize) -> Option<(u32, u32, u32)> {
+        match self.parts.as_slice().get(number) {
+            Some(p) => Some((p.first, p.count, p.material)),
+            None => None,
+        }
+    }
+
+    pub fn parts(&self) -> u32 {
+        (self.parts.len() & 0xffff_ffff) as u32
+    }
+
+    /// Adds a mesh. `materials` gives the renderer's material for each material number of the mesh's parts.
+    /// The result is the range of the new parts: the first and the count.
+    pub fn add(&mut self, mesh: &Mesh, materials: &[u32]) -> (u32, u32) {
+        let first_part = self.parts();
+        let base = self.vertex_count;
+        for i in 0..mesh.vertices.len() {
+            if let Some(&v) = mesh.vertices.as_slice().get(i) {
+                put_vertex(&mut self.vertices, v);
+                if self.skinned {
+                    let skin = match mesh.skin.as_slice().get(i) {
+                        Some(&s) => s,
+                        None => SkinVertex { joints: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+                    };
+                    put_skin(&mut self.vertices, skin);
+                }
+                self.vertex_count = self.vertex_count.wrapping_add(1);
+            }
+        }
+        let start = self.index_count;
+        for &index in mesh.indices.as_slice() {
+            encode::put_u32(&mut self.indices, index.wrapping_add(base));
+            self.index_count = self.index_count.wrapping_add(1);
+        }
+        // Coarse copies of the parts, for shadows. Only skinned meshes are drawn often enough to matter.
+        let stands = if self.skinned { crate::simplify::representatives(mesh) } else { Vec::new() };
+        for &part in mesh.parts.as_slice() {
+            let material = match materials.get(part.material as usize) {
+                Some(&m) => m,
+                None => 0,
+            };
+            let first = start.wrapping_add(part.first_index);
+            let mut shadow_first = first;
+            let mut shadow_count = part.index_count;
+            if self.skinned {
+                let begin = self.index_count;
+                let mut t: u32 = 0;
+                while t < part.index_count / 3 {
+                    let at = part.first_index.wrapping_add(t.wrapping_mul(3));
+                    let a = representative(mesh, &stands, at);
+                    let b = representative(mesh, &stands, at.wrapping_add(1));
+                    let c = representative(mesh, &stands, at.wrapping_add(2));
+                    if a != b && b != c && a != c {
+                        encode::put_u32(&mut self.indices, a.wrapping_add(base));
+                        encode::put_u32(&mut self.indices, b.wrapping_add(base));
+                        encode::put_u32(&mut self.indices, c.wrapping_add(base));
+                        self.index_count = self.index_count.wrapping_add(3);
+                    }
+                    t = t.wrapping_add(1);
+                }
+                shadow_first = begin;
+                shadow_count = self.index_count.wrapping_sub(begin);
+            }
+            self.parts.push(PartInfo {
+                first,
+                count: part.index_count,
+                material,
+                bounds: Aabb::from_bounds(part.bounds),
+                shadow_first,
+                shadow_count,
+            });
+        }
+        (first_part, self.parts().wrapping_sub(first_part))
+    }
+}
+
+impl Renderer {
+    /// Sends an image with mipmaps. `srgb` for colour, else the bytes are numbers.
+    #[partial]
+    #[unconfined]
+    pub fn texture(&mut self, gpu: &mut Gpu, image: &Image, srgb: bool, clamp: bool) -> u32 {
+        let flags = if clamp { TEXTURE_CLAMP | TEXTURE_MIPS | TEXTURE_ANISO } else { TEXTURE_MIPS | TEXTURE_ANISO };
+        let format = if srgb { FORMAT_SRGB8 } else { FORMAT_RGBA8 };
+        let limit = self.settings.texture_limit;
+        if limit != 0 && (image.width > limit || image.height > limit) && image.width >= 2 && image.height >= 2 {
+            let half = halved(image.width, image.height, image.pixels.as_slice());
+            return self.pixels(gpu, image.width / 2, image.height / 2, half.as_slice(), format, flags);
+        }
+        self.pixels(gpu, image.width, image.height, image.pixels.as_slice(), format, flags)
+    }
+
+    /// Sends raw pixels; `format` and `flags` are `rb_gpu`'s.
+    #[partial]
+    #[unconfined]
+    pub fn pixels(&mut self, gpu: &mut Gpu, width: u32, height: u32, pixels: &[u8], format: u32, flags: u32) -> u32 {
+        let id = gpu.id();
+        encode::texture(&mut gpu.out, Texture { id, format, flags, width, height, pixels });
+        gpu.flush_if_large();
+        id
+    }
+
+    /// Registers a material and gives its number.
+    pub fn material(&mut self, gpu: &mut Gpu, desc: MaterialDesc) -> u32 {
+        let number = (self.materials.len() & 0xffff_ffff) as u32;
+        if number >= MAX_MATERIALS {
+            return 0;
+        }
+        let mut flags: u32 = 0;
+        if desc.unlit {
+            flags = flags | 1;
+        }
+        if desc.translucent {
+            flags = flags | 2;
+        }
+        if desc.masked {
+            flags = flags | 8;
+        }
+        if desc.normal_map != 0 {
+            flags = flags | 16;
+        }
+        if desc.orm_map != 0 {
+            flags = flags | 32;
+        }
+        if desc.emissive_map != 0 {
+            flags = flags | 64;
+        }
+        if desc.occlusion_map != 0 {
+            flags = flags | 128;
+        }
+        let mut data = Vec::new();
+        put4(&mut data, desc.base_color);
+        put3(&mut data, desc.emissive);
+        encode::put_f32(&mut data, desc.metallic);
+        encode::put_f32(&mut data, desc.roughness);
+        encode::put_f32(&mut data, desc.cutoff);
+        encode::put_f32(&mut data, desc.transmission);
+        encode::put_f32(&mut data, desc.reflectance);
+        encode::put_u32(&mut data, flags);
+        encode::put_u32(&mut data, 0);
+        encode::put_u32(&mut data, 0);
+        encode::put_u32(&mut data, 0);
+        // With a lightmap the shader gets a second copy with the flag set.
+        let offset = number.wrapping_mul(512);
+        encode::write_buffer(&mut gpu.out, self.material_buffer, offset, data.as_slice());
+        let mut lit = Vec::new();
+        for i in 0..data.len() {
+            if let Some(&b) = data.as_slice().get(i) {
+                lit.push(if i == 48 { b | 4 } else { b });
+            }
+        }
+        encode::write_buffer(&mut gpu.out, self.material_buffer, offset.wrapping_add(256), lit.as_slice());
+        self.materials.push(desc);
+        number
+    }
+
+    /// Sends a geometry and gives its number.
+    #[partial]
+    #[unconfined]
+    pub fn geometry(&mut self, gpu: &mut Gpu, builder: GeometryBuilder) -> u32 {
+        let number = (self.geometries.len() & 0xffff_ffff) as u32;
+        let mesh = gpu.id();
+        let format = if builder.skinned { SKINNED_VERTEX } else { STATIC_VERTEX };
+        encode::mesh(&mut gpu.out, mesh, format, builder.vertices.as_slice(), builder.indices.as_slice());
+        gpu.flush_if_large();
+        let mut parts = Vec::new();
+        for &part in builder.parts.as_slice() {
+            parts.push(part);
+        }
+        self.geometries.push(Geometry { mesh, skinned: builder.skinned, parts });
+        number
+    }
+
+    /// The box around a range of parts of a geometry.
+    pub fn bounds(&self, geometry: u32, first: u32, count: u32) -> Option<Aabb> {
+        let geometry = self.geometries.as_slice().get(geometry as usize)?;
+        let mut all: Option<Aabb> = None;
+        let mut i = first;
+        while i < first.wrapping_add(count) {
+            if let Some(part) = geometry.parts.as_slice().get(i as usize) {
+                all = match all {
+                    Some(a) => Some(a.union(part.bounds)),
+                    None => Some(part.bounds),
+                };
+            }
+            i = i.wrapping_add(1);
+        }
+        all
+    }
+
+}

@@ -1,0 +1,72 @@
+//! Parallel work over disjoint chunks of a slice, on scoped threads.
+//!
+//! Each call starts its threads and joins them, so there is no pool and no shared state. That costs
+//! tens of microseconds a thread (`//examples/ecs_bench` measures it): use it for work that is at least
+//! an order of magnitude above that.
+
+//!
+//! Two other tools: `pool::Pool` keeps workers alive between calls, for jobs that own their data, and
+//! `background::spawn` runs one piece of work that the game loop polls.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod background;
+pub mod pool;
+
+use std::marker::Unconditional;
+
+/// How many items each of `workers` chunks gets so that `len` items are covered. Never zero.
+pub fn chunk_len(len: usize, workers: usize) -> usize
+    ensures positive { 0 < result }
+    ensures covers { 0 < workers → len ≤ result * workers }
+{
+    if workers == 0 {
+        return if len == 0 { 1 } else { len };
+    }
+    let whole = len / workers;
+    if len % workers == 0 {
+        if whole == 0 { 1 } else { whole }
+    } else {
+        whole + 1
+    }
+}
+
+/// Runs `work(first_index, chunk)` on each chunk of at most `chunk` items, in parallel. The chunks are
+/// disjoint and cover the slice; which thread runs first is unspecified, so `work` must depend only on
+/// what it is given for the result to be deterministic.
+pub fn for_each_chunk<T: Send, F: Fn(usize, &mut [T]) + Sync + Unconditional>(
+    items: &mut [T],
+    chunk: usize,
+    work: &F,
+)
+    panics_only_if { ⊤ }
+{
+    let chunk = if chunk == 0 { 1 } else { chunk };
+    std::thread::scope(|scope| {
+        let mut rest = items;
+        let mut first: usize = 0;
+        while rest.len() > chunk {
+            let (front, back) = rest.split_at_mut(chunk);
+            let at = first;
+            scope.spawn(move || work(at, front));
+            rest = back;
+            first = first.saturating_add(chunk);
+        }
+        work(first, rest);
+    });
+}
+
+/// The same, with one chunk for each of `workers` threads.
+pub fn par_chunks<T: Send, F: Fn(usize, &mut [T]) + Sync + Unconditional>(items: &mut [T], workers: usize, work: &F)
+    panics_only_if { ⊤ }
+{
+    let chunk = chunk_len(items.len(), workers);
+    for_each_chunk(items, chunk, work);
+}
+
+pub use background::{Task, spawn};
+pub use pool::{Job, Pool};
+
+#[cfg(test)]
+mod tests;

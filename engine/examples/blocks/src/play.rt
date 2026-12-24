@@ -1,0 +1,643 @@
+//! The world and its systems.
+
+use std::vec::Vec;
+
+use rb_app::{App, Stage, State, StateValue, Time, Transition, timed_world};
+use rb_ecs::{Entity, Hasher, StateHash, query, world};
+use rb_input::event;
+use rb_input::{Input, InputState};
+use rb_math::scalar::{add, div, mul, neg, of_u32, sub};
+use rb_physics2d::{Circle, Hit, Rect, circle_rect, reflect, sweep_circle_rect};
+
+use crate::levels::{COLUMNS, LEVELS, level_of, rows};
+
+pub const HALF_W: f32 = 240.0;
+pub const HALF_H: f32 = 180.0;
+pub const BRICK_W: f32 = 36.0;
+pub const BRICK_H: f32 = 16.0;
+/// The top of the highest row of bricks; the ceiling is 20 above it, under the score line.
+pub const WALL_TOP: f32 = 132.0;
+pub const CEILING: f32 = 152.0;
+pub const PADDLE_Y: f32 = -156.0;
+pub const BALL_RADIUS: f32 = 5.0;
+pub const STEEL: u32 = 9;
+const PADDLE_HALF: f32 = 32.0;
+const PADDLE_WIDE: f32 = 52.0;
+const PADDLE_SPEED: f32 = 420.0;
+const WIDE_STEPS: u32 = 720;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Screen {
+    Menu,
+    Playing,
+    Paused,
+    Cleared,
+    Over,
+    Won,
+}
+
+impl StateValue for Screen {
+    fn code(self) -> u32 {
+        match self {
+            Screen::Menu => 0,
+            Screen::Playing => 1,
+            Screen::Paused => 2,
+            Screen::Cleared => 3,
+            Screen::Over => 4,
+            Screen::Won => 5,
+        }
+    }
+}
+
+/// A sound that the program should make.
+#[derive(Clone, Copy, Drop)]
+pub enum Cue {
+    Move,
+    Confirm,
+    Paddle,
+    Wall,
+    Tick,
+    Steel,
+    Break,
+    Lost,
+    Cleared,
+    Power,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ball {
+    pub at: [f32; 2],
+    pub velocity: [f32; 2],
+    /// Sits on the paddle until it is launched.
+    pub stuck: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Brick {
+    pub column: u32,
+    pub row: u32,
+    /// Hits left; `STEEL` never goes down.
+    pub hits: u32,
+}
+
+impl Brick {
+    pub fn rect(&self) -> Rect {
+        let x = add(neg(216.0), mul(add(of_u32(self.column & 0xff), 0.5), BRICK_W));
+        let y = sub(WALL_TOP, mul(add(of_u32(self.row & 0xff), 0.5), BRICK_H));
+        Rect { center: [x, y], half: [17.0, 7.0] }
+    }
+}
+
+/// A falling capsule that widens the paddle.
+#[derive(Clone, Copy, Drop)]
+pub struct Capsule {
+    pub at: [f32; 2],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Spark {
+    pub at: [f32; 2],
+    pub velocity: [f32; 2],
+    /// Steps left.
+    pub life: u32,
+    pub tone: u32,
+}
+
+impl StateHash for Ball {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_f32(self.at[0]);
+        hasher.write_f32(self.at[1]);
+        hasher.write_f32(self.velocity[0]);
+        hasher.write_f32(self.velocity[1]);
+    }
+}
+
+impl StateHash for Brick {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_u32(self.column);
+        hasher.write_u32(self.row);
+        hasher.write_u32(self.hits);
+    }
+}
+
+world! {
+    pub struct World {
+        components {
+            ball: Ball,
+            brick: Brick,
+            capsule: Capsule,
+            spark: Spark,
+        }
+        resources {
+            time: Time,
+            screen: State<Screen>,
+            input: InputState,
+            cues: Vec<Cue>,
+            paddle: f32,
+            wide: u32,
+            score: u32,
+            best: u32,
+            lives: u32,
+            level: u32,
+            menu_row: u32,
+            broken: u32,
+            mouse_x: i32,
+            window: [u32; 2],
+            quit: bool,
+        }
+        messages { }
+        events { }
+        hashed { ball, brick, }
+    }
+}
+
+timed_world!(World, time);
+
+/// One life fewer, and never below none.
+pub fn lose_life(lives: u32) -> u32
+    ensures { result ≤ lives }
+{
+    if lives == 0 { 0 } else { lives - 1 }
+}
+
+impl World {
+    pub fn paddle_half(&self) -> f32 {
+        if self.wide > 0 { PADDLE_WIDE } else { PADDLE_HALF }
+    }
+
+    fn speed(&self) -> f32 {
+        let base = add(210.0, mul(of_u32(level_of(self.level)), 30.0));
+        add(base, mul(of_u32(self.broken.min(60)), 1.5))
+    }
+
+    /// Bricks that still have to go.
+    pub fn bricks_left(&mut self) -> u32 {
+        let mut n = 0u32;
+        query!(self, (entity, b: ref brick) {
+            if b.hits != STEEL {
+                n = n.saturating_add(1);
+            }
+        });
+        n
+    }
+
+    fn clear_field(&mut self) {
+        let mut doomed: Vec<Entity> = Vec::new();
+        query!(self, (entity, b: ref ball) { doomed.push(entity); });
+        query!(self, (entity, b: ref brick) { doomed.push(entity); });
+        query!(self, (entity, c: ref capsule) { doomed.push(entity); });
+        query!(self, (entity, s: ref spark) { doomed.push(entity); });
+        for &e in doomed.as_slice() {
+            let _ = self.despawn(e);
+        }
+    }
+
+    fn serve(&mut self) {
+        let _ = self.spawn(Ball { at: [self.paddle, add(PADDLE_Y, 10.0)], velocity: [0.0, 0.0], stuck: true });
+    }
+
+    /// Builds level `self.level` and puts a ball on the paddle.
+    pub fn start_level(&mut self) {
+        self.clear_field();
+        self.wide = 0;
+        self.paddle = 0.0;
+        let wall = rows(self.level);
+        let mut row = 0u32;
+        for line in wall {
+            for column in 0..COLUMNS {
+                let hits = match line.get(column as usize) {
+                    Some(&b'1') => 1,
+                    Some(&b'2') => 2,
+                    Some(&b'3') => 3,
+                    Some(&b'#') => STEEL,
+                    _ => 0,
+                };
+                if hits > 0 {
+                    let _ = self.spawn(Brick { column, row, hits });
+                }
+            }
+            row = row.saturating_add(1);
+        }
+        self.serve();
+    }
+
+    fn sparks(&mut self, at: [f32; 2], tone: u32) {
+        let ways: [[f32; 2]; 6] =
+            [[-90.0, 40.0], [-40.0, 90.0], [30.0, 100.0], [90.0, 30.0], [-60.0, -30.0], [60.0, -40.0]];
+        for way in ways {
+            let _ = self.spawn(Spark { at, velocity: way, life: 30, tone });
+        }
+    }
+
+    fn pressed_any(&self, codes: &[u32]) -> bool {
+        for &c in codes {
+            if self.input.pressed(c) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn down_any(&self, codes: &[u32]) -> bool {
+        for &c in codes {
+            if self.input.down(c) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+const LEFT_KEYS: [u32; 2] = [event::LEFT, 0x61];
+const RIGHT_KEYS: [u32; 2] = [event::RIGHT, 0x64];
+const GO_KEYS: [u32; 3] = [event::SPACE, event::ENTER, event::MOUSE + 1];
+const BACK_KEYS: [u32; 2] = [event::ESCAPE, 0x70];
+
+fn drive_screen(world: &mut World) -> Option<Transition> {
+    world.screen.apply()
+}
+
+fn new_game(world: &mut World) {
+    world.score = 0;
+    world.lives = 3;
+    world.level = 0;
+    world.broken = 0;
+    world.start_level();
+}
+
+/// Menus, pause and launching: once a frame, so that a key press is seen once.
+fn choose(world: &mut World) {
+    let go = world.pressed_any(&GO_KEYS);
+    let back = world.pressed_any(&BACK_KEYS);
+    match world.screen.get() {
+        Screen::Menu => {
+            if world.pressed_any(&[event::UP, event::DOWN, 0x77, 0x73]) {
+                world.menu_row = 1u32.saturating_sub(world.menu_row);
+                world.cues.push(Cue::Move);
+            }
+            if go {
+                world.cues.push(Cue::Confirm);
+                if world.menu_row == 0 {
+                    new_game(world);
+                    world.screen.set(Screen::Playing);
+                } else {
+                    world.quit = true;
+                }
+            }
+        }
+        Screen::Playing => {
+            if back {
+                world.screen.set(Screen::Paused);
+                world.cues.push(Cue::Move);
+            } else if go {
+                let speed = world.speed();
+                query!(world, (entity, b: mut ball) {
+                    if b.stuck {
+                        b.stuck = false;
+                        b.velocity = [mul(speed, 0.45), mul(speed, 0.89)];
+                    }
+                });
+            }
+        }
+        Screen::Paused => {
+            if back {
+                world.screen.set(Screen::Playing);
+            } else if world.pressed_any(&[0x71]) {
+                world.screen.set(Screen::Menu);
+            }
+        }
+        Screen::Cleared => {
+            if go {
+                world.level = world.level.saturating_add(1);
+                if world.level >= LEVELS {
+                    world.screen.set(Screen::Won);
+                } else {
+                    world.start_level();
+                    world.screen.set(Screen::Playing);
+                }
+                world.cues.push(Cue::Confirm);
+            }
+        }
+        Screen::Over | Screen::Won => {
+            if go || back {
+                world.screen.set(Screen::Menu);
+                world.cues.push(Cue::Confirm);
+            }
+        }
+    }
+}
+
+fn move_paddle(world: &mut World) {
+    if !world.screen.is(Screen::Playing) {
+        return;
+    }
+    let step = mul(PADDLE_SPEED, world.time.delta_secs());
+    if world.down_any(&LEFT_KEYS) {
+        world.paddle = sub(world.paddle, step);
+    }
+    if world.down_any(&RIGHT_KEYS) {
+        world.paddle = add(world.paddle, step);
+    }
+    // The mouse takes over when it moves.
+    let (x, y) = world.input.mouse;
+    if x != world.mouse_x {
+        world.mouse_x = x;
+        let _ = y;
+        let camera = crate::draw::camera(world.window[0], world.window[1]);
+        let across = of_u32(x.max(0).unsigned_abs());
+        world.paddle = camera.screen_to_world([across, 0.0])[0];
+    }
+    let limit = sub(HALF_W, world.paddle_half());
+    world.paddle = rb_math::scalar::clamp(world.paddle, neg(limit), limit);
+    world.wide = world.wide.saturating_sub(1);
+}
+
+/// Nothing flies nearly level for ever.
+fn steepen(v: [f32; 2], speed: f32) -> [f32; 2] {
+    let least = mul(speed, 0.3);
+    if v[1].abs() >= least {
+        return v;
+    }
+    let up = if v[1] < 0.0 { neg(least) } else { least };
+    let across = sub(mul(speed, speed), mul(least, least)).sqrt();
+    [if v[0] < 0.0 { neg(across) } else { across }, up]
+}
+
+/// Off the paddle the angle follows where the ball met it: up in the middle, flat at the ends.
+fn off_paddle(at: f32, paddle: f32, half: f32, speed: f32) -> [f32; 2] {
+    let share = rb_math::scalar::clamp(div(sub(at, paddle), half), neg(1.0), 1.0);
+    let (s, c) = rb_math::sin_cos(mul(share, 1.1));
+    [mul(speed, s), mul(speed, c)]
+}
+
+#[derive(Clone, Copy)]
+enum What {
+    Wall,
+    Paddle,
+    Brick(Entity),
+}
+
+fn nearer(best: Option<(Hit, What)>, hit: Option<Hit>, what: What) -> Option<(Hit, What)> {
+    match (best, hit) {
+        (Some(b), Some(h)) => Some(if h.time < b.0.time { (h, what) } else { b }),
+        (None, Some(h)) => Some((h, what)),
+        (b, None) => b,
+    }
+}
+
+fn hit_brick(world: &mut World, entity: Entity) {
+    let mut gone = None;
+    match world.brick.get_mut(entity) {
+        Some(b) => {
+            if b.hits == STEEL {
+                world.cues.push(Cue::Steel);
+                return;
+            }
+            b.hits = b.hits.saturating_sub(1);
+            if b.hits == 0 {
+                gone = Some(*b);
+            }
+        }
+        None => return,
+    }
+    world.score = world.score.saturating_add(10);
+    let Some(brick) = gone else {
+        world.cues.push(Cue::Tick);
+        return;
+    };
+    let _ = world.despawn(entity);
+    world.score = world.score.saturating_add(40);
+    world.broken = world.broken.saturating_add(1);
+    world.cues.push(Cue::Break);
+    let at = brick.rect().center;
+    world.sparks(at, brick.row);
+    if world.broken % 9 == 0 {
+        let _ = world.spawn(Capsule { at });
+    }
+}
+
+/// Moves one ball through a step, bouncing off what it meets. False when it has left the field.
+fn fly(world: &mut World, ball: &mut Ball) -> bool {
+    let speed = world.speed();
+    let dt = world.time.delta_secs();
+    let mut motion = [mul(ball.velocity[0], dt), mul(ball.velocity[1], dt)];
+    let half = world.paddle_half();
+    let paddle = Rect { center: [world.paddle, PADDLE_Y], half: [half, 5.0] };
+    for _ in 0..4u32 {
+        let circle = Circle { center: ball.at, radius: BALL_RADIUS };
+        let mut best: Option<(Hit, What)> = None;
+        let walls = [
+            Rect { center: [neg(260.0), 0.0], half: [20.0, 400.0] },
+            Rect { center: [260.0, 0.0], half: [20.0, 400.0] },
+            Rect { center: [0.0, add(CEILING, 20.0)], half: [300.0, 20.0] },
+        ];
+        for wall in walls {
+            best = nearer(best, sweep_circle_rect(circle, motion, wall), What::Wall);
+        }
+        if ball.velocity[1] < 0.0 {
+            best = nearer(best, sweep_circle_rect(circle, motion, paddle), What::Paddle);
+        }
+        query!(world, (entity, b: ref brick) {
+            best = nearer(best, sweep_circle_rect(circle, motion, b.rect()), What::Brick(entity));
+        });
+        let Some((hit, what)) = best else {
+            ball.at = [add(ball.at[0], motion[0]), add(ball.at[1], motion[1])];
+            break;
+        };
+        // A hair off the surface, so that the next sweep starts outside.
+        ball.at = [
+            add(add(ball.at[0], mul(motion[0], hit.time)), mul(hit.normal[0], 0.01)),
+            add(add(ball.at[1], mul(motion[1], hit.time)), mul(hit.normal[1], 0.01)),
+        ];
+        let rest = sub(1.0, hit.time);
+        match what {
+            What::Paddle => {
+                ball.velocity = off_paddle(ball.at[0], world.paddle, half, speed);
+                world.cues.push(Cue::Paddle);
+                break;
+            }
+            What::Wall => {
+                ball.velocity = steepen(reflect(ball.velocity, hit.normal), speed);
+                world.cues.push(Cue::Wall);
+            }
+            What::Brick(entity) => {
+                ball.velocity = steepen(reflect(ball.velocity, hit.normal), speed);
+                hit_brick(world, entity);
+            }
+        }
+        let left = reflect([mul(motion[0], rest), mul(motion[1], rest)], hit.normal);
+        motion = left;
+    }
+    // The paddle may have moved into the ball.
+    if ball.velocity[1] < 0.0 && circle_rect(Circle { center: ball.at, radius: BALL_RADIUS }, paddle).is_some() {
+        ball.velocity = off_paddle(ball.at[0], world.paddle, half, speed);
+        world.cues.push(Cue::Paddle);
+    }
+    ball.at[1] > neg(add(HALF_H, 10.0))
+}
+
+fn move_balls(world: &mut World) {
+    if !world.screen.is(Screen::Playing) {
+        return;
+    }
+    let mut balls: Vec<(Entity, Ball)> = Vec::new();
+    query!(world, (entity, b: ref ball) { balls.push((entity, *b)); });
+    let mut alive = 0u32;
+    for &(entity, ball) in balls.as_slice() {
+        let mut ball = ball;
+        let mut stays = true;
+        if ball.stuck {
+            ball.at = [world.paddle, add(PADDLE_Y, 10.0)];
+        } else {
+            stays = fly(world, &mut ball);
+        }
+        if stays {
+            alive = alive.saturating_add(1);
+            if let Some(b) = world.ball.get_mut(entity) {
+                *b = ball;
+            }
+        } else {
+            let _ = world.despawn(entity);
+        }
+    }
+    if world.bricks_left() == 0 {
+        world.screen.set(Screen::Cleared);
+        world.cues.push(Cue::Cleared);
+    } else if alive == 0 {
+        world.lives = lose_life(world.lives);
+        world.cues.push(Cue::Lost);
+        world.wide = 0;
+        if world.lives == 0 {
+            world.screen.set(Screen::Over);
+        } else {
+            world.serve();
+        }
+    }
+    world.best = world.best.max(world.score);
+}
+
+fn move_capsules(world: &mut World) {
+    if !world.screen.is(Screen::Playing) {
+        return;
+    }
+    let dt = world.time.delta_secs();
+    let paddle = Rect { center: [world.paddle, PADDLE_Y], half: [world.paddle_half(), 6.0] };
+    let mut caught = false;
+    let mut doomed: Vec<Entity> = Vec::new();
+    query!(world, (entity, c: mut capsule) {
+        c.at[1] = sub(c.at[1], mul(90.0, dt));
+        if circle_rect(Circle { center: c.at, radius: 7.0 }, paddle).is_some() {
+            caught = true;
+            doomed.push(entity);
+        } else if c.at[1] < neg(HALF_H) {
+            doomed.push(entity);
+        }
+    });
+    for &e in doomed.as_slice() {
+        let _ = world.despawn(e);
+    }
+    if caught {
+        world.wide = WIDE_STEPS;
+        world.score = world.score.saturating_add(100);
+        world.cues.push(Cue::Power);
+    }
+}
+
+fn move_sparks(world: &mut World) {
+    if world.screen.is(Screen::Paused) {
+        return;
+    }
+    let dt = world.time.delta_secs();
+    let mut doomed: Vec<Entity> = Vec::new();
+    query!(world, (entity, s: mut spark) {
+        s.at = [add(s.at[0], mul(s.velocity[0], dt)), add(s.at[1], mul(s.velocity[1], dt))];
+        s.velocity[1] = sub(s.velocity[1], mul(260.0, dt));
+        s.life = s.life.saturating_sub(1);
+        if s.life == 0 {
+            doomed.push(entity);
+        }
+    });
+    for &e in doomed.as_slice() {
+        let _ = world.despawn(e);
+    }
+}
+
+/// The game and its schedule.
+#[derive(Drop)]
+pub struct Game {
+    pub app: App<World>,
+}
+
+impl Game {
+    pub fn new(width: u32, height: u32) -> Game {
+        let mut app = App::new(World::new(
+            Time::new(),
+            State::new(Screen::Menu),
+            InputState::new(),
+            Vec::new(),
+            0.0,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            0,
+            [width, height],
+            false,
+        ));
+        let _screen = app.add_state(drive_screen);
+        app.add_system(Stage::PreUpdate, choose);
+        app.add_system(Stage::Fixed, move_paddle);
+        app.add_system(Stage::Fixed, move_balls);
+        app.add_system(Stage::Fixed, move_capsules);
+        app.add_system(Stage::Fixed, move_sparks);
+        Game { app }
+    }
+
+    /// One frame of `ns` nanoseconds with the inputs that came since the last. `cues` of the world then holds
+    /// the frame's sounds.
+    pub fn frame(&mut self, inputs: &[Input], ns: u64)
+        panics_only_if { ⊤ }
+    {
+        self.app.world.cues.clear();
+        self.app.world.input.begin_frame();
+        for &i in inputs {
+            self.app.world.input.feed(i);
+        }
+        self.app.update(ns);
+    }
+
+    pub fn screen(&self) -> Screen {
+        self.app.world.screen.get()
+    }
+}
+
+/// A player for tests and pictures: the inputs that follow the lowest ball with the paddle and confirm
+/// whatever asks for it. `frame` counts frames, so that keys are released between presses.
+pub fn autoplay(world: &mut World, frame: u32) -> Vec<Input> {
+    let mut out: Vec<Input> = Vec::new();
+    let press = frame % 20 == 0;
+    let release = frame % 20 == 2;
+    if press {
+        out.push(Input::Down(event::SPACE));
+    }
+    if release {
+        out.push(Input::Up(event::SPACE));
+    }
+    let mut lowest = [0.0, 1000.0];
+    query!(world, (entity, b: ref ball) {
+        if b.at[1] < lowest[1] {
+            lowest = b.at;
+        }
+    });
+    // Meet the ball a little off centre, and vary the side, so that it goes everywhere.
+    let lean = sub(mul(of_u32((frame / 97) % 5), 11.0), 22.0);
+    let want = add(lowest[0], lean);
+    let left = want < sub(world.paddle, 4.0);
+    let right = want > add(world.paddle, 4.0);
+    out.push(if left { Input::Down(event::LEFT) } else { Input::Up(event::LEFT) });
+    out.push(if right { Input::Down(event::RIGHT) } else { Input::Up(event::RIGHT) });
+    out
+}

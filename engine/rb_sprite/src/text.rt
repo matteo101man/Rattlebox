@@ -1,0 +1,75 @@
+//! Text that lives in the world, from `rb_text`'s glyph atlas.
+
+use std::vec::Vec;
+
+use rb_text::{Face, Placed, Text};
+
+use crate::camera::Camera2d;
+use crate::canvas::{Canvas, Sprite};
+use crate::num::{add, div, mul, of_i32, of_u32, sub};
+
+#[derive(Clone, Copy)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The UI texture that holds `rb_text`'s atlas.
+#[derive(Clone, Copy)]
+pub struct GlyphSheet {
+    pub texture: u32,
+}
+
+/// How a line of text looks.
+#[derive(Clone, Copy)]
+pub struct Label {
+    pub face: Face,
+    /// The em in world units.
+    pub size: f32,
+    pub align: Align,
+    pub color: [u8; 4],
+    pub z: i32,
+}
+
+/// Puts a line on the canvas with its baseline at `position`. The glyphs are rendered for the camera's zoom,
+/// so they stay sharp. Upload the atlas after the frame's labels, as `rb_ui` games do.
+pub fn label(
+    canvas: &mut Canvas,
+    text: &mut Text,
+    sheet: GlyphSheet,
+    camera: &Camera2d,
+    style: Label,
+    position: [f32; 2],
+    line: &str,
+) {
+    let zoom = camera.scale();
+    let px = mul(style.size, zoom);
+    let width = of_u32(text.width(style.face, px, 0, line));
+    let shift = match style.align {
+        Align::Left => 0.0,
+        Align::Center => mul(width, 0.5),
+        Align::Right => width,
+    };
+    let mut placed: Vec<Placed> = Vec::new();
+    text.place(style.face, px, 0, 0, 0, line, &mut placed);
+    let across = of_u32(text.atlas.width.max(1));
+    let down = of_u32(text.atlas.height.max(1));
+    for p in placed.as_slice() {
+        let g = p.glyph;
+        let x = add(position[0], div(sub(of_i32(p.x), shift), zoom));
+        let y = sub(position[1], div(of_i32(p.y), zoom));
+        let size = [div(of_u32(g.width), zoom), div(of_u32(g.height), zoom)];
+        let mut s = Sprite::new([x, y], size, style.color);
+        s.anchor = [0.0, 1.0];
+        s.texture = sheet.texture;
+        s.uv = [
+            div(of_u32(g.x), across),
+            div(of_u32(g.y), down),
+            div(of_u32(g.x.saturating_add(g.width)), across),
+            div(of_u32(g.y.saturating_add(g.height)), down),
+        ];
+        s.z = style.z;
+        canvas.push(s);
+    }
+}

@@ -1,0 +1,59 @@
+//! A coarser copy of a mesh's triangles for drawing shadows: vertices in one cell of a grid, held by one
+//! joint, become one.
+
+use core::num::casts::FloatCast;
+use rb_data::{Mesh, SkinVertex, Vertex};
+use std::vec::Vec;
+
+/// The side of a cell, in metres, is one over this.
+const PER_METRE: f32 = 25.0;
+
+fn cell(x: f32) -> u64 {
+    let shifted = rb_render::math::add(rb_render::math::mul(x, PER_METRE), 32768.0);
+    let n: u32 = shifted.cast();
+    (n & 0xffff) as u64
+}
+
+/// For each vertex, the one that stands for it.
+pub fn representatives(mesh: &Mesh) -> Vec<u32> {
+    let mut keyed: Vec<(u64, u32)> = Vec::new();
+    for i in 0..mesh.vertices.len() {
+        if let Some(&v) = mesh.vertices.as_slice().get(i) {
+            let joint = match mesh.skin.as_slice().get(i) {
+                Some(&s) => {
+                    let mut best: usize = 0;
+                    for k in 1..4usize {
+                        if s.weights[k & 3] > s.weights[best & 3] {
+                            best = k;
+                        }
+                    }
+                    (s.joints[best & 3] & 0x3ff) as u64
+                }
+                None => 0,
+            };
+            let key = (joint << 48) | (cell(v.position[0]) << 32) | (cell(v.position[1]) << 16) | cell(v.position[2]);
+            keyed.push((key, (i & 0xffff_ffff) as u32));
+        }
+    }
+    keyed.as_mut_slice().sort_unstable();
+    let mut out = Vec::new();
+    for i in 0..mesh.vertices.len() {
+        out.push((i & 0xffff_ffff) as u32);
+    }
+    let mut last: Option<(u64, u32)> = None;
+    for i in 0..keyed.len() {
+        if let Some(&(key, vertex)) = keyed.as_slice().get(i) {
+            let stands = match last {
+                Some((old, first)) => {
+                    if old == key { first } else { vertex }
+                }
+                None => vertex,
+            };
+            last = Some((key, stands));
+            if let Some(place) = out.as_mut_slice().get_mut(vertex as usize) {
+                *place = stands;
+            }
+        }
+    }
+    out
+}

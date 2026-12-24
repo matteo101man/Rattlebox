@@ -1,0 +1,132 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Maps ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_ecs.specs use Exact
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, refl, ◌∷◌, ◌++◌, []
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, has_some
+from native.List use get_elem?, set, lengths
+from std.List use List
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub snoc_split : (l : List ℕ) (x i v : ℕ) → get_elem? (l ++ [ x ]) i ≡ some v
+    → (get_elem? l i ≡ some v) ⊎ ((i ≡ length l) × (v ≡ x))
+snoc_split [] x zero v found = inr (refl, grind only found)
+snoc_split [] x (suc i) v found = absurd (grind only (get_elem?, found))
+snoc_split (y ∷ l) x zero v found = inl found
+snoc_split (y ∷ l) x (suc i) v found = elim (snoc_split l x i v found)
+    [ inl old ↦ inl old
+    | inr new ↦ inr (ap suc new.0, new.1) ]
+
+pub snoc_last : (l : List ℕ) (x : ℕ) → get_elem? (l ++ [ x ]) (length l) ≡ some x
+snoc_last [] x = refl
+snoc_last (_ ∷ l) x = snoc_last l x
+
+pub take_found : (l : List ℕ) (n i v : ℕ) → get_elem? (take n l) i ≡ some v → (i < n) × (get_elem? l i ≡ some v)
+take_found l n i v found =
+    let bound : i < length (take n l) = at_bound (take n l) i found in
+    let below : i < n = grind (lengths, bound) in
+    (below, sym (at_take l n i below) ∙ found)
+
+-- Padding the sparse list with an empty mark keeps the map exact.
+pub exact_grow : (sparse keys : List ℕ) → Exact sparse keys → Exact (sparse ++ [ 4294967295 ]) keys
+exact_grow sparse keys exact =
+    ( (λ d k at.
+        let old = exact.0 d k at in
+        at_front sparse [ 4294967295 ] k (at_bound sparse k old) ∙ old)
+    , (λ k d at live.
+        elim (snoc_split sparse 4294967295 k d at)
+          [ inl old ↦ exact.1 k d old live
+          | inr new ↦ absurd (live new.1) ])
+    , exact.2 )
+
+-- A key that has no position yet goes at the end.
+pub exact_push : (sparse keys : List ℕ) (key : ℕ) → Exact sparse keys
+    → key < length sparse
+    → length keys < 4294967295
+    → ((d : ℕ) → get_elem? keys d ≢ some key)
+    → Exact (set sparse key (length keys)) (keys ++ [ key ])
+exact_push sparse keys key exact inside room fresh =
+    ( (λ d k at.
+        elim (snoc_split keys key d k at)
+          [ inl old ↦
+              let differs : k ≢ key = λ same. fresh d (old ∙ ap some same) in
+              at_set_other sparse key k (length keys) differs ∙ exact.0 d k old
+          | inr new ↦
+              let goal : get_elem? (set sparse key (length keys)) key ≡ some (length keys)
+                  = at_set_same sparse key (length keys) inside in
+              grind only (goal, new) ])
+    , (λ k d at live.
+        elim (at_set sparse key k (length keys) at)
+          [ inl hit ↦
+              let goal : get_elem? (keys ++ [ key ]) (length keys) ≡ some key = snoc_last keys key in
+              grind only (goal, hit)
+          | inr miss ↦
+              let old = exact.1 k d miss.1 live in
+              at_front keys [ key ] d (at_bound keys d old) ∙ old ])
+    , grind (lengths, room) )
+
+-- The last key takes the place of the one that leaves.
+pub exact_remove : (sparse keys : List ℕ) (key moved d n : ℕ) → Exact sparse keys
+    → get_elem? keys d ≡ some key
+    → length keys ≡ n
+    → get_elem? keys (n - 1) ≡ some moved
+    → Exact (set (set sparse moved d) key 4294967295) (take (n - 1) (set keys d moved))
+exact_remove sparse keys key moved d n exact at_d len at_last =
+    let inside : d < length keys = at_bound keys d at_d in
+    let sparse_key : get_elem? sparse key ≡ some d = exact.0 d key at_d in
+    let sparse_moved : get_elem? sparse moved ≡ some (n - 1) = exact.0 (n - 1) moved at_last in
+    ( (λ i j at.
+        let taken = take_found (set keys d moved) (n - 1) i j at in
+        elim (at_set keys d i moved taken.1)
+          [ inl hit ↦
+              let differs : moved ≢ key = λ same.
+                  let both : get_elem? sparse key ≡ some (n - 1) = ap (get_elem? sparse) (sym same) ∙ sparse_moved in
+                  let equal : d ≡ n - 1 = grind only (both, sparse_key) in
+                  omega only (equal, hit.0, taken.0) in
+              let inner : get_elem? (set sparse moved d) moved ≡ some d
+                  = at_set_same sparse moved d (at_bound sparse moved sparse_moved) in
+              let goal : get_elem? (set (set sparse moved d) key 4294967295) moved ≡ some d
+                  = at_set_other (set sparse moved d) key moved 4294967295 differs ∙ inner in
+              grind only (goal, hit)
+          | inr miss ↦
+              let old = exact.0 i j miss.1 in
+              let not_key : j ≢ key = λ same.
+                  let both : get_elem? sparse key ≡ some i = ap (get_elem? sparse) (sym same) ∙ old in
+                  let equal : i ≡ d = grind only (both, sparse_key) in
+                  miss.0 equal in
+              let not_moved : j ≢ moved = λ same.
+                  let both : get_elem? sparse moved ≡ some i = ap (get_elem? sparse) (sym same) ∙ old in
+                  let equal : i ≡ n - 1 = grind only (both, sparse_moved) in
+                  omega only (equal, taken.0) in
+              at_set_other (set sparse moved d) key j 4294967295 not_key
+                ∙ at_set_other sparse moved j d not_moved ∙ old ])
+    , (λ j e at live.
+        elim (at_set (set sparse moved d) key j 4294967295 at)
+          [ inl hit ↦ absurd (live hit.1)
+          | inr miss ↦
+              elim (at_set sparse moved j d miss.1)
+                [ inl hit ↦
+                    let differs : d ≢ n - 1 = λ same.
+                        let both : get_elem? keys d ≡ some moved = ap (get_elem? keys) same ∙ at_last in
+                        let equal : key ≡ moved = grind only (both, at_d) in
+                        miss.0 (hit.0 ∙ sym equal) in
+                    let below : d < n - 1 = omega only (differs, inside, len) in
+                    let goal : get_elem? (take (n - 1) (set keys d moved)) d ≡ some moved
+                        = at_take (set keys d moved) (n - 1) d below ∙ at_set_same keys d moved inside in
+                    grind only (goal, hit)
+                | inr other ↦
+                    let old = exact.1 j e other.1 live in
+                    let not_d : e ≢ d = λ same.
+                        let both : get_elem? keys d ≡ some j = ap (get_elem? keys) (sym same) ∙ old in
+                        let equal : j ≡ key = grind only (both, at_d) in
+                        miss.0 equal in
+                    let not_last : e ≢ n - 1 = λ same.
+                        let both : get_elem? keys (n - 1) ≡ some j = ap (get_elem? keys) (sym same) ∙ old in
+                        let equal : j ≡ moved = grind only (both, at_last) in
+                        other.0 equal in
+                    let below : e < n - 1 = omega only (not_last, at_bound keys e old, len) in
+                    at_take (set keys d moved) (n - 1) e below
+                      ∙ at_set_other keys d e moved not_d ∙ old ] ])
+    , grind (lengths, exact.2) )

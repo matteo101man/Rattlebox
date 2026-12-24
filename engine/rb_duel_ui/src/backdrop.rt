@@ -1,0 +1,310 @@
+//! Backdrops painted in code, for menus without a 3D scene behind them: a moonlit temple gate and a
+//! lantern-lit room. 1920 by 1080, RGBA.
+
+use rb_text::num::{plain, real, small};
+use rb_ui::soft::Texture;
+use std::vec::Vec;
+
+fn hash(x: u32, y: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x8da6_b343) ^ y.wrapping_mul(0xd816_3841);
+    h = (h ^ (h >> 13)).wrapping_mul(0x85eb_ca6b);
+    h ^ (h >> 16)
+}
+
+/// `t` of 256 eased at both ends.
+fn smooth(t: u32) -> u32 {
+    let t = t.min(256);
+    t.wrapping_mul(t).wrapping_mul(768 - 2 * t) / 65536
+}
+
+/// Smooth noise from 0 to 255 with cells of `cell` pixels.
+fn noise(x: u32, y: u32, cell: u32) -> u32
+    ensures { result ≤ 255 }
+{
+    let c = cell.max(1);
+    let (gx, gy) = (x / c, y / c);
+    let fx = smooth((x % c).wrapping_mul(256) / c);
+    let fy = smooth((y % c).wrapping_mul(256) / c);
+    let a = hash(gx, gy) & 255;
+    let b = hash(gx.wrapping_add(1), gy) & 255;
+    let d = hash(gx, gy.wrapping_add(1)) & 255;
+    let e = hash(gx.wrapping_add(1), gy.wrapping_add(1)) & 255;
+    let top = a.wrapping_mul(256 - fx.min(256)).wrapping_add(b.wrapping_mul(fx.min(256))) / 256;
+    let low = d.wrapping_mul(256 - fx.min(256)).wrapping_add(e.wrapping_mul(fx.min(256))) / 256;
+    (top.wrapping_mul(256 - fy.min(256)).wrapping_add(low.wrapping_mul(fy.min(256))) / 256).min(255)
+}
+
+fn mix(a: [u32; 3], b: [u32; 3], t: u32) -> [u32; 3] {
+    let t = t.min(256);
+    let one = |x: u32, y: u32| -> u32 { x.wrapping_mul(256 - t).wrapping_add(y.wrapping_mul(t)) / 256 };
+    [one(a[0], b[0]), one(a[1], b[1]), one(a[2], b[2])]
+}
+
+fn push(out: &mut Vec<u8>, c: [u32; 3]) {
+    out.push(c[0].min(255) as u8);
+    out.push(c[1].min(255) as u8);
+    out.push(c[2].min(255) as u8);
+    out.push(255);
+}
+
+fn distance(x: u32, y: u32, cx: u32, cy: u32) -> u32 {
+    let dx = real(small(x.abs_diff(cx).min(100000) as i32));
+    let dy = real(small(y.abs_diff(cy).min(100000) as i32));
+    let d = plain(dx * dx + dy * dy).sqrt();
+    let n: u32 = core::num::casts::FloatCast::cast(d);
+    n
+}
+
+/// The height of a ridge of hills at `x`, in quarter pixels below the top.
+fn ridge(x: u32, base: u32, size: u32, seed: u32) -> u32 {
+    let a = noise(x.wrapping_add(seed), seed, 420);
+    let b = noise(x.wrapping_add(seed.wrapping_mul(3)), seed, 130);
+    let c = noise(x, seed, 31);
+    let h = a.wrapping_mul(6).wrapping_add(b.wrapping_mul(2)).wrapping_add(c / 3) / 8;
+    base.wrapping_mul(4).saturating_sub(h.wrapping_mul(size).wrapping_mul(4) / 255)
+}
+
+/// The middle of the gate and of the moon.
+const GATE_X: u32 = 1500;
+const MOON_X: u32 = 1500;
+const MOON_Y: u32 = 330;
+const MOON_R: u32 = 172;
+
+/// Is the point, in quarter pixels, on the gate: two posts and two beams, the upper one curving up at
+/// its ends.
+fn gate(x: u32, y: u32) -> bool {
+    let dx = x.abs_diff(GATE_X * 4);
+    let past = if dx > 560 { (dx - 560).min(1200) } else { 0 };
+    let lift = past.wrapping_mul(past) / 2800;
+    let top = 1808u32.saturating_sub(lift);
+    let upper = dx < 1360 && y >= top && y < top + 120;
+    let cap = dx < 1200 && y >= top + 120 && y < top + 176;
+    let lower = dx < 1048 && y >= 2160 && y < 2256;
+    // The posts lean in a little.
+    let lean = y.saturating_sub(1808) / 48;
+    let post = dx >= 736u32.saturating_add(lean) && dx < 872u32.saturating_add(lean) && y >= top + 120 && y < 3900;
+    let tie = dx < 56 && y >= top + 176 && y < 2160;
+    upper || cap || lower || post || tie
+}
+
+/// Is the point, in quarter pixels, on a pine: a tapered trunk with drooping boughs of needles on both
+/// sides, longer toward the foot. `top` and `foot` are in pixels, `reach` is the longest bough.
+fn pine(x: u32, y: u32, cx: u32, top: u32, foot: u32, reach: u32) -> bool {
+    let (cx4, top4, foot4) = (cx.wrapping_mul(4), top.wrapping_mul(4), foot.wrapping_mul(4));
+    let dx = x.abs_diff(cx4);
+    if y < top4 || y >= foot4 || dx > reach.wrapping_mul(4).saturating_add(60) {
+        return false;
+    }
+    let height = foot4.saturating_sub(top4).max(1);
+    let down = y - top4;
+    // The trunk, to a point at the top.
+    if dx < 1 + down.wrapping_mul(36) / height {
+        return true;
+    }
+    let right = x >= cx4;
+    let gap: u32 = 138;
+    // Only the boughs near this height can hold the point.
+    let near = down / gap;
+    let mut k = near.saturating_sub(3);
+    while k <= near.saturating_add(1) {
+        let r = hash(k.wrapping_add(cx), if right { 1 } else { 2 });
+        let level = k.wrapping_mul(gap).wrapping_add(if right { 0 } else { 70 }).wrapping_add(r % 48);
+        let grown = level.wrapping_add(260).min(height);
+        let length = reach.wrapping_mul(4).wrapping_mul(grown) / height;
+        let length = length.wrapping_mul(70 + (r >> 8) % 40) / 100;
+        if dx < length && level < height {
+            // The bough sags toward its tip, and its needles thin out there.
+            let sag = dx.wrapping_mul(dx) / length.max(1).wrapping_mul(3);
+            let under = level.wrapping_add(sag);
+            let thick = (length - dx).wrapping_mul(46) / length.max(1) + 10;
+            let tuft = noise(x, y.wrapping_add(k.wrapping_mul(977)), 30) / 6;
+            let fringe = noise(x.wrapping_add(31), y, 14) / 14;
+            if down.wrapping_add(thick).wrapping_add(tuft) >= under.wrapping_add(16) && down < under.wrapping_add(fringe) {
+                return true;
+            }
+        }
+        k = k + 1;
+    }
+    false
+}
+
+/// How many of a pixel's four samples lie in the silhouettes, and whether the gate's lit top is here.
+fn silhouettes(x: u32, y: u32) -> (u32, u32) {
+    let mut on_gate: u32 = 0;
+    let mut on_pine: u32 = 0;
+    let mut k: u32 = 0;
+    while k < 4 {
+        let sx = x.wrapping_mul(4).wrapping_add(1 + (k & 1) * 2);
+        let sy = y.wrapping_mul(4).wrapping_add(1 + (k >> 1) * 2);
+        if gate(sx, sy) {
+            on_gate = on_gate.saturating_add(1);
+        }
+        if pine(sx, sy, 1838, 300, 1080, 190) || pine(sx, sy, 1716, 610, 1080, 116) || pine(sx, sy, 952, 740, 1010, 74)
+            || pine(sx, sy, 1014, 830, 1010, 48)
+        {
+            on_pine = on_pine.saturating_add(1);
+        }
+        k = k + 1;
+    }
+    (on_gate, on_pine)
+}
+
+/// The moon's colour here: pale, with soft grey seas.
+fn moon(x: u32, y: u32) -> [u32; 3] {
+    // Noise on a skewed grid, so that its cells don't show.
+    let u = x.wrapping_mul(8).wrapping_add(y.wrapping_mul(3)) / 8;
+    let v = y.wrapping_mul(8).wrapping_add(8000).saturating_sub(x.wrapping_mul(3)) / 8;
+    let cloudy = noise(u, v, 64).wrapping_mul(2).wrapping_add(noise(v, u, 29)).wrapping_add(noise(u, v, 13) / 2) * 2 / 7;
+    // Three seas, their shores pushed about by the noise.
+    let wobble = noise(u, v, 38) / 5;
+    let mut sea: u32 = 0;
+    for (cx, cy, r) in [(MOON_X - 52, MOON_Y - 46, 92u32), (MOON_X + 22, MOON_Y + 40, 108), (MOON_X + 62, MOON_Y - 62, 62)] {
+        let d = distance(x, y, cx, cy).saturating_add(wobble);
+        let depth = r.saturating_add(26).saturating_sub(d).min(56);
+        sea = sea.max(depth.wrapping_mul(3));
+    }
+    let face = mix([240, 226, 196], [190, 168, 146], sea);
+    mix(face, [214, 196, 170], cloudy.saturating_sub(100).min(120))
+}
+
+/// 1920 by 1080: night, a low moon, hills in mist, a gate and pines.
+pub fn gate_at_night() -> Texture {
+    let mut out = Vec::new();
+    let mut y: u32 = 0;
+    while y < 1080 {
+        let mut x: u32 = 0;
+        while x < 1920 {
+            // The sky: deep blue above, a dull red glow at the horizon.
+            let mut c = if y < 640 {
+                mix([9, 13, 28], [50, 36, 58], y * 256 / 640)
+            } else {
+                mix([50, 36, 58], [120, 60, 50], (y - 640).min(440) * 256 / 440)
+            };
+            // Stars.
+            if y < 560 && hash(x, y) % 1700 == 0 {
+                c = mix(c, [220, 220, 235], 60 + (hash(y, x) & 127));
+            }
+            // The moon and its halo, with a soft rim.
+            let d = distance(x, y, MOON_X, MOON_Y);
+            if d < 520 {
+                let glow = (520 - d).wrapping_mul(520 - d) / 2400;
+                c = mix(c, [190, 128, 100], glow.min(110));
+            }
+            if d <= MOON_R.saturating_add(1) {
+                // The distance in quarter pixels gives the rim's coverage.
+                let fine = distance(x * 4 + 2, y * 4 + 2, MOON_X * 4, MOON_Y * 4);
+                let cover = (MOON_R * 4).saturating_add(2).saturating_sub(fine).min(4);
+                c = mix(c, moon(x, y), cover * 64);
+            }
+            // Two soft, long streaks of noise, the finer one breaking up the edges.
+            let band = noise(x, y.wrapping_mul(6), 260).wrapping_mul(3)
+                .wrapping_add(noise(x.wrapping_add(90), y.wrapping_mul(5), 80)) / 4;
+            if y > 220 && y < 520 && band > 132 {
+                let edge = (y - 220).min(520 - y).min(80);
+                c = mix(c, [58, 44, 64], ((band - 132).wrapping_mul(edge).wrapping_mul(2) / 80).min(150));
+            }
+            // Hills, far to near, each with mist at its foot.
+            let cover = (y * 4 + 4).saturating_sub(ridge(x, 800, 250, 11)).min(4);
+            if cover > 0 {
+                c = mix(c, mix([46, 36, 56], c, 46), cover * 64);
+            }
+            if y > 640 && y < 820 {
+                let m = 70u32.saturating_sub(y.abs_diff(750)).wrapping_mul(noise(x, y.wrapping_mul(4), 160)) / 110;
+                c = mix(c, [134, 92, 96], m);
+            }
+            let cover = (y * 4 + 4).saturating_sub(ridge(x, 900, 190, 57)).min(4);
+            if cover > 0 {
+                c = mix(c, [27, 22, 37], cover * 64);
+            }
+            if y > 780 && y < 930 {
+                let m = 60u32.saturating_sub(y.abs_diff(860)).wrapping_mul(noise(x, y.wrapping_mul(4), 120)) / 130;
+                c = mix(c, [90, 62, 76], m);
+            }
+            // Ground.
+            let cover = (y * 4 + 4).saturating_sub(ridge(x, 985, 70, 91)).min(4);
+            if cover > 0 {
+                c = mix(c, [12, 10, 16], cover * 64);
+            }
+            let (on_gate, on_pine) = if y > 280 && x > 820 { silhouettes(x, y) } else { (0, 0) };
+            if on_gate > 0 {
+                // Moonlight on the top of the beam.
+                let lit = !gate(x * 4 + 2, (y * 4).saturating_sub(10));
+                c = mix(c, if lit { [104, 50, 40] } else { [13, 9, 12] }, on_gate.min(4) * 64);
+            }
+            if on_pine > 0 {
+                c = mix(c, [8, 9, 14], on_pine.min(4) * 64);
+            }
+            // Paper grain.
+            let g = hash(x.wrapping_add(7), y) & 7;
+            push(&mut out, [c[0].wrapping_add(g).saturating_sub(3), c[1].wrapping_add(g).saturating_sub(3),
+                c[2].wrapping_add(g).saturating_sub(3)]);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Texture { width: 1920, height: 1080, pixels: out }
+}
+
+/// 1920 by 1080: paper screens with lamp light behind them and a straw mat floor.
+pub fn room() -> Texture {
+    let mut out = Vec::new();
+    let mut y: u32 = 0;
+    while y < 1080 {
+        let mut x: u32 = 0;
+        while x < 1920 {
+            let mut c;
+            if y < 720 {
+                // Screens: warm paper brightest near the lamp.
+                let d = distance(x, y, 620, 430);
+                c = mix([196, 148, 92], [46, 32, 26], d.min(1150) * 256 / 1150);
+                let fibre = noise(x, y, 5) / 24;
+                c = [c[0].wrapping_add(fibre), c[1].wrapping_add(fibre), c[2].wrapping_add(fibre / 2)];
+                // The lattice.
+                let px = x % 320;
+                if px < 14 || px > 306 || y % 180 < 7 || px % 106 < 4 || y < 40 || y > 690 {
+                    c = mix(c, [22, 14, 10], 220);
+                }
+                // A dark doorway.
+                if x > 1280 && x < 1600 && y > 40 && y < 700 {
+                    c = mix([10, 9, 12], [30, 26, 34], (y - 40) * 256 / 660);
+                }
+                // A hanging scroll.
+                if x > 180 && x < 330 && y > 110 && y < 560 {
+                    c = mix(c, [210, 192, 156], 170);
+                    if x < 196 || x > 314 || y < 140 || y > 530 {
+                        c = mix(c, [96, 36, 28], 210);
+                    }
+                }
+            } else {
+                // Mats in perspective toward the middle of the far wall.
+                let depth = (y - 720).wrapping_add(90);
+                let across = (x.wrapping_add(4000).wrapping_mul(256) / depth).abs_diff(
+                    960u32.wrapping_add(4000).wrapping_mul(256) / depth);
+                let lane = across / 620;
+                c = if lane % 2 == 0 { [108, 90, 52] } else { [96, 80, 46] };
+                let weave = noise(x.wrapping_mul(1), y.wrapping_mul(6), 6) / 14;
+                c = [c[0].wrapping_add(weave), c[1].wrapping_add(weave), c[2]];
+                if across % 620 < 26 {
+                    c = [34, 26, 20];
+                }
+                if y % 150 < 4 {
+                    c = mix(c, [20, 14, 10], 160);
+                }
+                let fall = distance(x, y, 700, 760);
+                c = mix(c, [14, 9, 8], fall.min(1100) * 210 / 1100);
+                if y < 732 {
+                    c = [24, 16, 12];
+                }
+            }
+            // Darkness toward the corners.
+            let v = distance(x, y, 960, 540);
+            if v > 620 {
+                c = mix(c, [5, 4, 4], (v - 620).min(500) * 200 / 500);
+            }
+            push(&mut out, c);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Texture { width: 1920, height: 1080, pixels: out }
+}

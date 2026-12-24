@@ -1,0 +1,14 @@
+use crate::engine::rest_of_frame;
+use crate::ppm::from_rgba;
+
+#[test]
+fn the_picture_is_turned_the_right_way_up() panics_only_if { ⊤ } {
+    // Two rows of one pixel, the bottom one first.
+    let file = from_rgba(&[1, 2, 3, 255, 4, 5, 6, 255], 1, 2);
+    assert!(file.as_slice() == b"P6\n1 2\n255\n\x04\x05\x06\x01\x02\x03".as_slice());
+}
+
+#[test]
+fn frames_are_paced() panics_only_if { ⊤ } {
+    assert!(rest_of_frame(900) == 6000 && rest_of_frame(9000) == 0);
+}

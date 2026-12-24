@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_text.crate.given use decode-given
+from RattleGenerated.Prelude use ◌<◌
+
+abbrev pub decode {𝓁} : decode-given {𝓁, _}
+decode = record {
+  loop-k = λ now. now.args.at < now.here;
+}

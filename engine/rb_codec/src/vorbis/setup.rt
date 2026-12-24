@@ -1,0 +1,299 @@
+//! The setup header: codebooks, floors, residues, mappings and modes.
+
+use std::vec::Vec;
+
+use super::bits::{Bits, ilog};
+use super::codebook::{self, Book};
+use crate::Error;
+
+#[derive(Drop)]
+pub struct Class {
+    pub dimensions: usize,
+    pub subclass_bits: u32,
+    pub master: usize,
+    /// One book or -1 for each subclass.
+    pub books: Vec<i32>,
+}
+
+#[derive(Drop)]
+pub struct Floor {
+    pub partitions: Vec<usize>,
+    pub classes: Vec<Class>,
+    pub multiplier: u32,
+    /// Positions of the curve's points, in the order of the stream.
+    pub xs: Vec<u32>,
+    /// The points in order of position.
+    pub order: Vec<usize>,
+    /// For each point from the third, its nearest neighbours among the earlier ones.
+    pub below: Vec<usize>,
+    pub above: Vec<usize>,
+}
+
+#[derive(Drop)]
+pub struct Residue {
+    pub kind: u32,
+    pub begin: usize,
+    pub end: usize,
+    pub partition: usize,
+    pub classifications: usize,
+    pub classbook: usize,
+    /// `classifications * 8` books or -1.
+    pub books: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Coupling {
+    pub magnitude: usize,
+    pub angle: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Submap {
+    pub floor: usize,
+    pub residue: usize,
+}
+
+#[derive(Drop)]
+pub struct Mapping {
+    pub couplings: Vec<Coupling>,
+    pub mux: Vec<usize>,
+    pub submaps: Vec<Submap>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Mode {
+    pub long: bool,
+    pub mapping: usize,
+}
+
+#[derive(Drop)]
+pub struct Setup {
+    pub books: Vec<Book>,
+    pub floors: Vec<Floor>,
+    pub residues: Vec<Residue>,
+    pub mappings: Vec<Mapping>,
+    pub modes: Vec<Mode>,
+}
+
+fn x_of(xs: &[u32], i: usize) -> u32 {
+    match xs.get(i) {
+        Some(&x) => x,
+        None => 0,
+    }
+}
+
+fn floor(bits: &mut Bits<'_>, books: usize) -> Result<Floor, Error> {
+    let count = bits.count(5)?;
+    let mut partitions: Vec<usize> = Vec::new();
+    let mut classes_used = 0usize;
+    for _ in 0..count {
+        let c = bits.count(4)?;
+        classes_used = classes_used.max(c.saturating_add(1));
+        partitions.push(c);
+    }
+    let mut classes: Vec<Class> = Vec::new();
+    for _ in 0..classes_used {
+        let dimensions = bits.count(3)?.saturating_add(1);
+        let subclass_bits = bits.read(2)?;
+        let mut master = 0usize;
+        if subclass_bits > 0 {
+            master = bits.count(8)?;
+            if master >= books {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut subs: Vec<i32> = Vec::new();
+        for _ in 0..(1usize << (subclass_bits & 3)) {
+            let b = bits.read(8)?;
+            if b as usize > books {
+                return Err(Error::Invalid);
+            }
+            subs.push(((b & 0xff) as i32).wrapping_sub(1));
+        }
+        classes.push(Class { dimensions, subclass_bits, master, books: subs });
+    }
+    let multiplier = bits.read(2)?.wrapping_add(1);
+    let range_bits = bits.read(4)?;
+    let mut xs: Vec<u32> = Vec::new();
+    xs.push(0);
+    xs.push(1u32 << (range_bits & 31));
+    for &c in &partitions {
+        let Some(class) = classes.get(c) else { return Err(Error::Invalid) };
+        for _ in 0..class.dimensions {
+            xs.push(bits.read(range_bits)?);
+            if xs.len() > 65 {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut below: Vec<usize> = Vec::new();
+    let mut above: Vec<usize> = Vec::new();
+    for (i, &x) in xs.iter().enumerate() {
+        // Insertion into the order; equal positions are refused.
+        let mut at = 0usize;
+        for &o in &order {
+            let other = x_of(&xs, o);
+            if other == x {
+                return Err(Error::Invalid);
+            }
+            if other < x {
+                at = at.saturating_add(1);
+            }
+        }
+        order.push(i);
+        let mut k = order.len().saturating_sub(1);
+        while k > at {
+            let before = order.get(k.saturating_sub(1)).copied().unwrap_or(0);
+            if let Some(slot) = order.get_mut(k) {
+                *slot = before;
+            }
+            k = k.saturating_sub(1);
+        }
+        if let Some(slot) = order.get_mut(at) {
+            *slot = i;
+        }
+        let (mut low, mut high) = (0usize, 1usize);
+        for j in 0..i {
+            let other = x_of(&xs, j);
+            if other < x && other > x_of(&xs, low) {
+                low = j;
+            }
+            if other > x && other < x_of(&xs, high) {
+                high = j;
+            }
+        }
+        below.push(low);
+        above.push(high);
+    }
+    Ok(Floor { partitions, classes, multiplier, xs, order, below, above })
+}
+
+fn residue(bits: &mut Bits<'_>, books: &[Book]) -> Result<Residue, Error> {
+    let kind = bits.read(16)?;
+    if kind > 2 {
+        return Err(Error::Invalid);
+    }
+    let begin = bits.count(24)?;
+    let end = bits.count(24)?;
+    let partition = bits.count(24)?.saturating_add(1);
+    let classifications = bits.count(6)?.saturating_add(1);
+    let classbook = bits.count(8)?;
+    if classbook >= books.len() {
+        return Err(Error::Invalid);
+    }
+    let mut cascades: Vec<u32> = Vec::new();
+    for _ in 0..classifications {
+        let low = bits.read(3)?;
+        let high = if bits.bit()? { bits.read(5)? } else { 0 };
+        cascades.push((high << 3) | low);
+    }
+    let mut chosen: Vec<i32> = Vec::new();
+    for &c in &cascades {
+        for j in 0..8u32 {
+            if (c >> j) & 1 == 1 {
+                let b = bits.read(8)?;
+                let Some(book) = books.get(b as usize) else { return Err(Error::Invalid) };
+                if book.vectors.len() == 0 {
+                    return Err(Error::Invalid);
+                }
+                chosen.push((b & 0xff) as i32);
+            } else {
+                chosen.push(-1);
+            }
+        }
+    }
+    Ok(Residue { kind, begin, end, partition, classifications, classbook, books: chosen })
+}
+
+fn mapping(bits: &mut Bits<'_>, channels: usize, floors: usize, residues: usize) -> Result<Mapping, Error> {
+    if bits.read(16)? != 0 {
+        return Err(Error::Invalid);
+    }
+    let count = if bits.bit()? { bits.count(4)?.saturating_add(1) } else { 1 };
+    let mut couplings: Vec<Coupling> = Vec::new();
+    if bits.bit()? {
+        let steps = bits.count(8)?.saturating_add(1);
+        let width = ilog((channels.saturating_sub(1) & 0xff) as u32);
+        for _ in 0..steps {
+            let magnitude = bits.count(width)?;
+            let angle = bits.count(width)?;
+            if magnitude == angle || magnitude >= channels || angle >= channels {
+                return Err(Error::Invalid);
+            }
+            couplings.push(Coupling { magnitude, angle });
+        }
+    }
+    if bits.read(2)? != 0 {
+        return Err(Error::Invalid);
+    }
+    let mut mux: Vec<usize> = Vec::new();
+    for _ in 0..channels {
+        let m = if count > 1 { bits.count(4)? } else { 0 };
+        if m >= count {
+            return Err(Error::Invalid);
+        }
+        mux.push(m);
+    }
+    let mut submaps: Vec<Submap> = Vec::new();
+    for _ in 0..count {
+        bits.read(8)?;
+        let floor = bits.count(8)?;
+        let residue = bits.count(8)?;
+        if floor >= floors || residue >= residues {
+            return Err(Error::Invalid);
+        }
+        submaps.push(Submap { floor, residue });
+    }
+    Ok(Mapping { couplings, mux, submaps })
+}
+
+/// The packet after its 7-byte start.
+pub fn read(body: &[u8], channels: usize) -> Result<Setup, Error> {
+    let mut bits = Bits::new(body);
+    let mut books: Vec<Book> = Vec::new();
+    let mut values = 0usize;
+    for _ in 0..bits.count(8)?.saturating_add(1) {
+        let book = codebook::read(&mut bits)?;
+        values = values.saturating_add(book.vectors.len()).saturating_add(book.entries);
+        if values > 1 << 22 {
+            return Err(Error::TooLarge);
+        }
+        books.push(book);
+    }
+    for _ in 0..bits.count(6)?.saturating_add(1) {
+        if bits.read(16)? != 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut floors: Vec<Floor> = Vec::new();
+    for _ in 0..bits.count(6)?.saturating_add(1) {
+        if bits.read(16)? != 1 {
+            return Err(Error::Unsupported);
+        }
+        floors.push(floor(&mut bits, books.len())?);
+    }
+    let mut residues: Vec<Residue> = Vec::new();
+    for _ in 0..bits.count(6)?.saturating_add(1) {
+        residues.push(residue(&mut bits, &books)?);
+    }
+    let mut mappings: Vec<Mapping> = Vec::new();
+    for _ in 0..bits.count(6)?.saturating_add(1) {
+        mappings.push(mapping(&mut bits, channels, floors.len(), residues.len())?);
+    }
+    let mut modes: Vec<Mode> = Vec::new();
+    for _ in 0..bits.count(6)?.saturating_add(1) {
+        let long = bits.bit()?;
+        let window = bits.read(16)?;
+        let transform = bits.read(16)?;
+        let mapping = bits.count(8)?;
+        if window != 0 || transform != 0 || mapping >= mappings.len() {
+            return Err(Error::Invalid);
+        }
+        modes.push(Mode { long, mapping });
+    }
+    if !bits.bit()? {
+        return Err(Error::Invalid);
+    }
+    Ok(Setup { books, floors, residues, mappings, modes })
+}

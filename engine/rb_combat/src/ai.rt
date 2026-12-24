@@ -1,0 +1,295 @@
+//! The computer's swordsman. It sees the opponent late, as a person does, keeps its distance, answers
+//! attacks by guard, parry or dodge, chains cuts, feints, and kicks a guard that will not move.
+
+use crate::fighter::{Action, Fighter, Intent};
+use crate::moves::Move;
+use crate::rng::Rng;
+
+#[derive(Clone, Copy)]
+pub enum Level {
+    Novice,
+    Adept,
+    Master,
+}
+
+#[derive(Clone, Copy)]
+pub struct Skill {
+    /// Ticks between a thing and the brain's knowing it.
+    pub delay: u32,
+    /// Chances in a hundred, for each attack seen.
+    pub parry: u32,
+    pub guard: u32,
+    pub dodge: u32,
+    /// Attacks started, in a thousand ticks in range.
+    pub eager: u32,
+    pub chain: u32,
+    pub feint: u32,
+    /// Ticks of drawing breath before an attack, which the other can see.
+    pub tell: u32,
+    /// Chances in a thousand ticks, in reach and idle, of putting the guard up.
+    pub wary: u32,
+}
+
+impl Level {
+    pub fn skill(self) -> Skill {
+        match self {
+            Level::Novice => Skill { delay: 22, parry: 5, guard: 35, dodge: 8, eager: 14, chain: 20, feint: 0, tell: 22, wary: 4 },
+            Level::Adept => Skill { delay: 13, parry: 25, guard: 45, dodge: 15, eager: 18, chain: 45, feint: 8, tell: 16, wary: 12 },
+            Level::Master => Skill { delay: 9, parry: 34, guard: 34, dodge: 12, eager: 40, chain: 70, feint: 18, tell: 11, wary: 10 },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    action: Action,
+    ticks: u32,
+    serial: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    None,
+    Parry,
+    Guard,
+    Dodge,
+}
+
+const MEMORY: u32 = 32;
+
+#[derive(Drop)]
+pub struct Brain {
+    pub level: Level,
+    rng: Rng,
+    memory: Vec<Seen>,
+    clock: u32,
+    /// The attack already answered.
+    answered: u32,
+    answer: Answer,
+    strafe: f32,
+    strafe_left: u32,
+    feinting: bool,
+    pressed_attack: u32,
+    /// The attack being drawn breath for, and the ticks left.
+    planned: Option<Move>,
+    wait: u32,
+    /// Ticks left of holding a guard without a threat.
+    held_guard: u32,
+}
+
+impl Brain {
+    pub fn new(level: Level, seed: u32) -> Brain {
+        let mut memory: Vec<Seen> = Vec::new();
+        for _ in 0..MEMORY {
+            memory.push(Seen { action: Action::Sheathed, ticks: 0, serial: 0 });
+        }
+        Brain {
+            level,
+            rng: Rng::new(seed),
+            memory,
+            clock: 0,
+            answered: 0,
+            answer: Answer::None,
+            strafe: 0.0,
+            strafe_left: 0,
+            feinting: false,
+            pressed_attack: 0,
+            planned: None,
+            wait: 0,
+            held_guard: 0,
+        }
+    }
+
+    /// Whether it is drawing breath before an attack.
+    pub fn telling(&self) -> bool {
+        match self.planned {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn observe(&mut self, them: Fighter, delay: u32) -> Seen {
+        let now = Seen { action: them.action, ticks: them.ticks, serial: them.serial };
+        match self.memory.get_mut((self.clock % MEMORY) as usize) {
+            Some(slot) => *slot = now,
+            None => {}
+        }
+        let old = self.clock.wrapping_sub(delay) % MEMORY;
+        let seen = match self.memory.get(old as usize) {
+            Some(seen) => *seen,
+            None => now,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        seen
+    }
+
+    pub fn think(&mut self, me: Fighter, them: Fighter) -> Intent {
+        let skill = self.level.skill();
+        let seen = self.observe(them, skill.delay);
+        let mut out = Intent::none();
+        if !me.vitals.alive() || !them.vitals.alive() {
+            return out;
+        }
+        let distance = (them.body.position - me.body.position).length();
+        match me.action {
+            Action::Sheathed => {
+                out.draw = self.rng.chance(20);
+                return out;
+            }
+            Action::Lock => {
+                out.attack = self.rng.chance(skill.eager.saturating_div(3));
+                return out;
+            }
+            Action::Attack(attack) => {
+                let t = me.table.timing(attack);
+                if self.feinting && me.ticks.saturating_add(10) >= t.hit_from && me.ticks < t.hit_from {
+                    self.feinting = false;
+                    out.guard = true;
+                } else if me.ticks == t.combo_from && self.rng.chance(skill.chain) {
+                    out.attack = true;
+                }
+                return out;
+            }
+            _ => {}
+        }
+        // An attack seen coming: decide once how to meet it.
+        let threat = match seen.action {
+            Action::Attack(attack) => {
+                let t = them.table.timing(attack);
+                // The delayed view plus the delay is where the blow is by now.
+                let now = seen.ticks.saturating_add(skill.delay);
+                if distance < 2.4 && now <= t.hit_to { Some((attack, now)) } else { None }
+            }
+            _ => None,
+        };
+        match threat {
+            Some((attack, now)) => {
+                if seen.serial != self.answered {
+                    self.answered = seen.serial;
+                    let roll = self.rng.next() % 100;
+                    let parry = skill.parry;
+                    let guard = parry.saturating_add(skill.guard);
+                    let dodge = guard.saturating_add(skill.dodge);
+                    self.answer = if attack == Move::Kick {
+                        if roll < dodge / 2 { Answer::Dodge } else { Answer::None }
+                    } else if roll < parry {
+                        Answer::Parry
+                    } else if roll < guard {
+                        Answer::Guard
+                    } else if roll < dodge {
+                        Answer::Dodge
+                    } else {
+                        Answer::None
+                    };
+                }
+                let t = them.table.timing(attack);
+                match self.answer {
+                    Answer::Parry => {
+                        // Press just before the blow, so that the window covers it.
+                        if now.saturating_add(9) >= t.hit_from {
+                            out.guard = true;
+                        }
+                        return out;
+                    }
+                    Answer::Guard => {
+                        out.guard = true;
+                        return out;
+                    }
+                    Answer::Dodge => {
+                        if now.saturating_add(12) >= t.hit_from {
+                            out.dodge = true;
+                            out.forward = -1.0;
+                            self.answer = Answer::None;
+                        }
+                        return out;
+                    }
+                    Answer::None => {}
+                }
+            }
+            None => {}
+        }
+        if me.action != Action::Ready && me.action != Action::Guard && me.action != Action::Parry {
+            self.planned = None;
+        }
+        // The breath before an attack: stand, then strike.
+        if let Some(attack) = self.planned {
+            if threat == None {
+                self.wait = self.wait.saturating_sub(1);
+                if self.wait == 0 {
+                    self.planned = None;
+                    match attack {
+                        Move::Kick => out.kick = true,
+                        Move::Thrust => out.thrust = true,
+                        Move::Heavy => out.heavy = true,
+                        _ => out.attack = true,
+                    }
+                }
+                return out;
+            }
+            self.planned = None;
+        }
+        // Punish an opening: the other is recovering or reeling.
+        let open = match seen.action {
+            Action::Parried | Action::Stagger | Action::Hit => true,
+            _ => false,
+        } || match me.action {
+            Action::Parry => true,
+            _ => false,
+        };
+        if self.strafe_left == 0 {
+            self.strafe = if self.rng.chance(60) {
+                if self.rng.chance(50) { 1.0 } else { -1.0 }
+            } else {
+                0.0
+            };
+            self.strafe_left = 30u32.saturating_add(self.rng.next() % 60);
+        }
+        self.strafe_left = self.strafe_left.saturating_sub(1);
+        out.side = self.strafe;
+        // Far: close in. Near: stand off. In range: attack or circle.
+        if distance > 1.65 {
+            out.forward = 1.0;
+            out.run = distance > 4.0;
+        } else if distance < 1.05 {
+            out.forward = -1.0;
+        }
+        self.pressed_attack = self.pressed_attack.saturating_sub(1);
+        if self.held_guard > 0 {
+            self.held_guard = self.held_guard.saturating_sub(1);
+            out.guard = true;
+            return out;
+        }
+        if distance < 2.1 && !open && self.rng.rarely(skill.wary) {
+            self.held_guard = 20u32.saturating_add(self.rng.next() % 40);
+        }
+        let eager = if open { skill.eager.saturating_mul(6) } else { skill.eager };
+        if distance < 1.85 && self.pressed_attack == 0 && self.rng.rarely(eager) {
+            self.pressed_attack = 20;
+            let guarded = match seen.action {
+                Action::Guard | Action::GuardHit => true,
+                _ => false,
+            };
+            let roll = self.rng.next() % 100;
+            let attack = if guarded && distance < 1.4 && roll < skill.chain.saturating_add(10) {
+                Move::Kick
+            } else if roll < 55 {
+                self.feinting = self.rng.chance(skill.feint);
+                Move::Slash1
+            } else if roll < 75 {
+                Move::Thrust
+            } else if roll < 95 {
+                self.feinting = self.rng.chance(skill.feint);
+                Move::Heavy
+            } else {
+                Move::Kick
+            };
+            self.planned = Some(attack);
+            // A punish comes at once.
+            self.wait = if open { 3 } else { skill.tell };
+            out.forward = 0.0;
+            out.side = 0.0;
+        }
+        out
+    }
+}
+

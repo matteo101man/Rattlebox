@@ -1,0 +1,313 @@
+//! Reflection without run-time type information: a value becomes a list of named scalars and back.
+//!
+//! A path names a field: `"position.x"`. The value itself has the empty path. An enum writes the
+//! name of its variant at its own path, and the fields of the variant below it. So the list is flat,
+//! and no function here calls itself.
+//!
+//! - [`reflect_struct!`] and [`reflect_enum!`] implement [`Reflect`] for a game's types.
+//! - [`set_path`] changes one field of a value, for tools.
+//! - [`registry!`] writes a closed list of component types that can be named at run time.
+//! - [`text`] turns [`Fields`] into `path=literal` words and back. The parser takes any input.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod macros;
+pub mod text;
+
+/// One leaf of a value.
+#[derive(Drop)]
+pub enum Scalar {
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f32),
+    Text(String),
+    /// The name of an enum variant.
+    Tag(String),
+}
+
+#[derive(Drop)]
+pub struct Entry {
+    pub path: String,
+    pub value: Scalar,
+}
+
+/// The leaves of a value, in the order in which the type writes them.
+#[derive(Drop)]
+pub struct Fields {
+    pub entries: Vec<Entry>,
+}
+
+impl Scalar {
+    pub fn copy(&self) -> Scalar {
+        match self {
+            Scalar::Bool(v) => Scalar::Bool(*v),
+            Scalar::Int(v) => Scalar::Int(*v),
+            Scalar::UInt(v) => Scalar::UInt(*v),
+            Scalar::Float(v) => Scalar::Float(*v),
+            Scalar::Text(v) => Scalar::Text(String::from(v.as_str())),
+            Scalar::Tag(v) => Scalar::Tag(String::from(v.as_str())),
+        }
+    }
+
+    pub fn same(&self, other: &Scalar) -> bool {
+        match (self, other) {
+            (Scalar::Bool(a), Scalar::Bool(b)) => *a == *b,
+            (Scalar::Int(a), Scalar::Int(b)) => *a == *b,
+            (Scalar::UInt(a), Scalar::UInt(b)) => *a == *b,
+            (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
+            (Scalar::Text(a), Scalar::Text(b)) => a.as_str() == b.as_str(),
+            (Scalar::Tag(a), Scalar::Tag(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        }
+    }
+}
+
+impl Fields {
+    pub fn new() -> Fields {
+        Fields { entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn push(&mut self, path: &str, value: Scalar) {
+        self.entries.push(Entry { path: String::from(path), value });
+    }
+
+    /// The place of the first entry with this path.
+    pub fn position(&self, path: &str) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if let Some(entry) = self.entries.get(i) {
+                if entry.path.as_str() == path {
+                    return Some(i);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    pub fn get(&self, path: &str) -> Option<&Scalar> {
+        match self.position(path) {
+            Some(i) => match self.entries.get(i) {
+                Some(entry) => Some(&entry.value),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Replaces the value at `path`. It never adds an entry: `false` if the path is not there.
+    pub fn set(&mut self, path: &str, value: Scalar) -> bool
+        ensures same_count { length self.new.entries ≡ length self.old.entries }
+    {
+        match self.position(path) {
+            Some(i) => match self.entries.get_mut(i) {
+                Some(entry) => {
+                    entry.value = value;
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Replaces the value at `path`, or adds it.
+    pub fn put(&mut self, path: &str, value: Scalar) {
+        match self.position(path) {
+            Some(i) => {
+                if let Some(entry) = self.entries.get_mut(i) {
+                    entry.value = value;
+                }
+            }
+            None => self.push(path, value),
+        }
+    }
+
+    /// Lays `patch` over this list: its paths replace or add.
+    pub fn merge(&mut self, patch: &Fields) {
+        for entry in patch.entries.as_slice() {
+            self.put(entry.path.as_str(), entry.value.copy());
+        }
+    }
+
+    pub fn copy(&self) -> Fields {
+        let mut out = Fields::new();
+        for entry in self.entries.as_slice() {
+            out.push(entry.path.as_str(), entry.value.copy());
+        }
+        out
+    }
+
+    pub fn same(&self, other: &Fields) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        for (a, b) in self.entries.as_slice().iter().zip(other.entries.as_slice().iter()) {
+            if a.path.as_str() != b.path.as_str() || !a.value.same(&b.value) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// `path.name`, or `name` if the path is empty.
+pub fn join(path: &str, name: &str) -> String {
+    let mut out = String::from(path);
+    if !path.is_empty() {
+        out.push('.');
+    }
+    out.push_str(name);
+    out
+}
+
+/// `v` a tenth up or down, for editors.
+pub fn nudge_f32(v: f32, up: bool) -> f32 {
+    if up { core::ops::Add::add(v, 0.1) } else { core::ops::Sub::sub(v, 0.1) }
+}
+
+/// A type that can be written as scalars and read again.
+pub trait Reflect {
+    fn write(&self, path: &str, out: &mut Fields);
+    /// `None` if a field is absent or has the wrong kind.
+    fn read(fields: &Fields, path: &str) -> Option<Self>;
+}
+
+impl Reflect for bool {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::Bool(*self));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<bool> {
+        match fields.get(path) {
+            Some(Scalar::Bool(v)) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+impl Reflect for u64 {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::UInt(*self));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<u64> {
+        match fields.get(path) {
+            Some(Scalar::UInt(v)) => Some(*v),
+            Some(Scalar::Int(v)) => match u64::try_from(*v) {
+                Ok(v) => Some(v),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Reflect for i64 {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::Int(*self));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<i64> {
+        match fields.get(path) {
+            Some(Scalar::Int(v)) => Some(*v),
+            Some(Scalar::UInt(v)) => match i64::try_from(*v) {
+                Ok(v) => Some(v),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Reflect for u32 {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::UInt(u64::from(*self)));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<u32> {
+        let v: u64 = Reflect::read(fields, path)?;
+        match u32::try_from(v) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Reflect for i32 {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::Int(i64::from(*self)));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<i32> {
+        let v: i64 = Reflect::read(fields, path)?;
+        match i32::try_from(v) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Reflect for f32 {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::Float(*self));
+    }
+    /// A whole number is also accepted, so that a tool can send `3` for `3.0`.
+    fn read(fields: &Fields, path: &str) -> Option<f32> {
+        match fields.get(path) {
+            Some(Scalar::Float(v)) => Some(*v),
+            Some(Scalar::UInt(v)) => match v.to_string().parse::<f32>() {
+                Ok(v) => Some(v),
+                Err(_) => None,
+            },
+            Some(Scalar::Int(v)) => match v.to_string().parse::<f32>() {
+                Ok(v) => Some(v),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Reflect for String {
+    fn write(&self, path: &str, out: &mut Fields) {
+        out.push(path, Scalar::Text(String::from(self.as_str())));
+    }
+    fn read(fields: &Fields, path: &str) -> Option<String> {
+        match fields.get(path) {
+            Some(Scalar::Text(v)) => Some(String::from(v.as_str())),
+            _ => None,
+        }
+    }
+}
+
+/// The fields of a whole value.
+pub fn to_fields<T: Reflect>(value: &T) -> Fields {
+    let mut out = Fields::new();
+    value.write("", &mut out);
+    out
+}
+
+pub fn from_fields<T: Reflect>(fields: &Fields) -> Option<T> {
+    Reflect::read(fields, "")
+}
+
+/// Changes one field of `value`. `false`, with `value` as it was, if there is no such field or the
+/// new scalar does not fit it. To change the variant of an enum, apply all fields of the new one.
+pub fn set_path<T: Reflect + Drop>(value: &mut T, path: &str, scalar: Scalar) -> bool {
+    let mut fields = to_fields(value);
+    if !fields.set(path, scalar) {
+        return false;
+    }
+    match from_fields::<T>(&fields) {
+        Some(new) => {
+            *value = new;
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;

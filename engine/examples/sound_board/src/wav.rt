@@ -1,0 +1,31 @@
+//! A 16-bit WAV file.
+
+use std::vec::Vec;
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+pub fn encode(channels: u16, samples: &[f32]) -> Vec<u8> {
+    let data = (samples.len().saturating_mul(2) & 0x7fff_ffff) as u32;
+    let block = channels.saturating_mul(2);
+    let mut out = Vec::new();
+    put(&mut out, b"RIFF");
+    put(&mut out, data.saturating_add(36).to_le_bytes().as_slice());
+    put(&mut out, b"WAVEfmt ");
+    put(&mut out, 16u32.to_le_bytes().as_slice());
+    put(&mut out, 1u16.to_le_bytes().as_slice());
+    put(&mut out, channels.to_le_bytes().as_slice());
+    put(&mut out, 48000u32.to_le_bytes().as_slice());
+    put(&mut out, 48000u32.saturating_mul(block as u32).to_le_bytes().as_slice());
+    put(&mut out, block.to_le_bytes().as_slice());
+    put(&mut out, 16u16.to_le_bytes().as_slice());
+    put(&mut out, b"data");
+    put(&mut out, data.to_le_bytes().as_slice());
+    for &s in samples {
+        put(&mut out, rb_codec::wav::pcm(s).to_le_bytes().as_slice());
+    }
+    out
+}

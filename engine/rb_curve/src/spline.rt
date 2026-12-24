@@ -1,0 +1,190 @@
+//! Cubic segments in power form, and splines made of them. A spline's parameter runs from 0 to the
+//! number of segments.
+
+use rb_math::Vec3;
+use rb_math::scalar;
+
+/// `a + b t + c t^2 + d t^3` for `t` in `0..=1`.
+#[derive(Clone, Copy, Drop)]
+pub struct Cubic {
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+}
+
+/// The sum of four points with their weights.
+fn mix(p: [Vec3; 4], w: [f32; 4]) -> Vec3 {
+    p[0].scale(w[0]) + p[1].scale(w[1]) + p[2].scale(w[2]) + p[3].scale(w[3])
+}
+
+impl Cubic {
+    /// From control points and the four rows of a basis matrix.
+    fn from_basis(p: [Vec3; 4], a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> Cubic {
+        Cubic { a: mix(p, a), b: mix(p, b), c: mix(p, c), d: mix(p, d) }
+    }
+
+    pub fn bezier(p: [Vec3; 4]) -> Cubic {
+        Cubic::from_basis(p, [1.0, 0.0, 0.0, 0.0], [-3.0, 3.0, 0.0, 0.0], [3.0, -6.0, 3.0, 0.0], [-1.0, 3.0, -3.0, 1.0])
+    }
+
+    /// Passes from `p0` with tangent `m0` to `p1` with tangent `m1`.
+    pub fn hermite(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3) -> Cubic {
+        Cubic::from_basis(
+            [p0, m0, p1, m1],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-3.0, -2.0, 3.0, -1.0],
+            [2.0, 1.0, -2.0, 1.0],
+        )
+    }
+
+    /// Goes from `p[1]` to `p[2]`, with the tangents of a Catmull-Rom spline.
+    pub fn catmull_rom(p: [Vec3; 4]) -> Cubic {
+        Cubic::hermite(p[1], (p[2] - p[0]).scale(0.5), p[2], (p[3] - p[1]).scale(0.5))
+    }
+
+    /// A uniform cubic B-spline segment: smooth to the second derivative, but it only comes near the points.
+    pub fn b_spline(p: [Vec3; 4]) -> Cubic {
+        let k: f32 = 1.0 / 6.0;
+        let h: f32 = 0.5;
+        Cubic::from_basis(p, [k, 4.0 * k, k, 0.0], [-h, 0.0, h, 0.0], [h, -1.0, h, 0.0], [-k, h, -h, k])
+    }
+
+    pub fn position(&self, t: f32) -> Vec3 {
+        self.a + (self.b + (self.c + self.d.scale(t)).scale(t)).scale(t)
+    }
+
+    pub fn velocity(&self, t: f32) -> Vec3 {
+        self.b + (self.c.scale(2.0) + self.d.scale(scalar::mul(3.0, t))).scale(t)
+    }
+
+    pub fn acceleration(&self, t: f32) -> Vec3 {
+        self.c.scale(2.0) + self.d.scale(scalar::mul(6.0, t))
+    }
+}
+
+/// Which segment holds `whole` (the whole part of the parameter): the last one past the end of an open
+/// spline, around again for a cyclic one.
+pub fn locate(whole: usize, count: usize, cyclic: bool) -> usize
+    ensures inside { 0 < count → result < count }
+{
+    if count == 0 {
+        0
+    } else if cyclic {
+        whole % count
+    } else if whole < count {
+        whole
+    } else {
+        count - 1
+    }
+}
+
+#[derive(Drop)]
+pub struct Spline {
+    segments: Vec<Cubic>,
+    pub cyclic: bool,
+}
+
+impl Spline {
+    /// A curve through every point. `None` for fewer than two.
+    pub fn catmull_rom(points: &[Vec3], cyclic: bool) -> Option<Spline> {
+        let n = points.len();
+        if n < 2 {
+            return None;
+        }
+        let at = |i: usize, back: usize| {
+            // The point `back - 1` before `i + ...`: ends of an open spline are repeated.
+            let j = if cyclic {
+                locate(i.saturating_add(n).saturating_sub(back), n, true)
+            } else {
+                locate(i.saturating_sub(back), n, false)
+            };
+            match points.get(j) {
+                Some(&p) => p,
+                None => Vec3::zero(),
+            }
+        };
+        let count = if cyclic { n } else { n - 1 };
+        let mut segments = Vec::new();
+        let mut i: usize = 0;
+        'build: while i < count {
+            let p = [
+                at(i, 1),
+                at(i, 0),
+                at(i.saturating_add(1), 0),
+                at(i.saturating_add(2), 0),
+            ];
+            segments.push(Cubic::catmull_rom(p));
+            i = i.saturating_add(1);
+        }
+        Some(Spline { segments, cyclic })
+    }
+
+    pub fn from_segments(segments: Vec<Cubic>, cyclic: bool) -> Spline {
+        Spline { segments, cyclic }
+    }
+
+    pub fn segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// The segment and the local parameter for `t`.
+    fn split(&self, t: f32) -> Option<(&Cubic, f32)> {
+        let count = self.segments.len();
+        let length = scalar::of_u32((count & 0xffff) as u32);
+        let mut t = t;
+        if self.cyclic && length > 0.0 {
+            let turns = scalar::to_i32(scalar::div(t, length));
+            t = scalar::sub(t, scalar::mul(scalar::of_u32(turns.unsigned_abs()), if turns < 0 { scalar::neg(length) } else { length }));
+            if t < 0.0 {
+                t = scalar::add(t, length);
+            }
+        }
+        let t = scalar::clamp(t, 0.0, length);
+        let index = locate(scalar::to_u32(t) as usize, count, self.cyclic);
+        match self.segments.get(index) {
+            Some(segment) => {
+                let local = if scalar::to_u32(t) as usize >= count && self.cyclic {
+                    0.0
+                } else {
+                    scalar::sub(t, scalar::of_u32((index & 0xffff) as u32))
+                };
+                Some((segment, local))
+            }
+            None => None,
+        }
+    }
+
+    pub fn position(&self, t: f32) -> Vec3 {
+        match self.split(t) {
+            Some((segment, local)) => segment.position(local),
+            None => Vec3::zero(),
+        }
+    }
+
+    pub fn velocity(&self, t: f32) -> Vec3 {
+        match self.split(t) {
+            Some((segment, local)) => segment.velocity(local),
+            None => Vec3::zero(),
+        }
+    }
+
+    /// Length of the curve, measured with `steps` chords per segment.
+    pub fn length(&self, steps: u32) -> f32 {
+        let steps = steps.max(1).min(1024);
+        let size = scalar::of_u32(steps);
+        let mut total: f32 = 0.0;
+        for &segment in self.segments.as_slice() {
+            let mut last = segment.position(0.0);
+            let mut i: u32 = 1;
+            'chords: while i <= steps {
+                let next = segment.position(scalar::div(scalar::of_u32(i), size));
+                total = scalar::add(total, (next - last).length());
+                last = next;
+                i += 1;
+            }
+        }
+        total
+    }
+}

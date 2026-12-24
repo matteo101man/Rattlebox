@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_gpu.crate.needs use validate-impl-Resources-check_list-loop-k-init-goal
+from Rattle.rb_gpu.crate.needs use validate-impl-Resources-check_list-loop-k-preserved-goal
+from Rattle.rb_gpu.specs.Live use AllFit, all-fit-none, all-fit-more
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use length-append
+
+pub ruleset default_tactic = (auto, length-append)
+
+-- No record yet: the empty claim holds.
+pub validate-impl-Resources-check_list-loop-k-init {𝓁} : validate-impl-Resources-check_list-loop-k-init-goal {𝓁}
+validate-impl-Resources-check_list-loop-k-init known = (all-fit-none _ _, omega)
+
+-- One more record that fits, and the ones before it.
+pub validate-impl-Resources-check_list-loop-k-preserved {𝓁} : validate-impl-Resources-check_list-loop-k-preserved-goal {𝓁}
+validate-impl-Resources-check_list-loop-k-preserved known =
+    let one = known.record_fits.ensures.fits (grind only (known.if-not-record_fits.is)) in
+    let more = all-fit-more _ _ _ one known.loop-k.invariant.0 in
+    (grind only (more, known.k.is), omega)

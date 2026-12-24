@@ -1,0 +1,44 @@
+//! Which cached shadow maps are still good.
+
+use rb_math::Vec3;
+
+pub const ALL_FACES: u32 = 63;
+
+/// What a cached map holds. The still casters are drawn into one map, which changes rarely; the map that is
+/// sampled is a copy of it with the moving casters drawn over.
+#[derive(Clone, Copy)]
+pub struct CubeState {
+    pub drawn: bool,
+    /// The light's place and range, or the sun's direction and 0, when it was drawn.
+    pub key: [f32; 4],
+    pub version: u32,
+    /// The sampled map holds moving casters, or is older than the still map.
+    pub stale: bool,
+    /// For a cube: the faces (a bit each) of the sampled map that differ from the still map.
+    pub dirty: u32,
+}
+
+impl CubeState {
+    pub fn new() -> CubeState {
+        CubeState { drawn: false, key: [0.0, 0.0, 0.0, 0.0], version: 0, stale: true, dirty: ALL_FACES }
+    }
+
+    /// Whether the still map must be drawn again for this light and scene version.
+    pub fn outdated(&self, place: Vec3, range: f32, version: u32) -> bool {
+        let p = place.0.to_array();
+        !(self.drawn && self.version == version && self.key[0] == p[0] && self.key[1] == p[1]
+            && self.key[2] == p[2] && self.key[3] == range)
+    }
+
+    /// The still map has been drawn.
+    pub fn now_drawn(&mut self, place: Vec3, range: f32, version: u32)
+        ensures marked { self.new.drawn ≡ true × self.new.version ≡ version × self.new.dirty ≡ 63 }
+    {
+        let p = place.0.to_array();
+        self.drawn = true;
+        self.key = [p[0], p[1], p[2], range];
+        self.version = version;
+        self.stale = true;
+        self.dirty = ALL_FACES;
+    }
+}

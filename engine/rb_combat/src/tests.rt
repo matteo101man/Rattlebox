@@ -1,0 +1,223 @@
+use crate::ai::{Brain, Level};
+use crate::camera::DuelCamera;
+use crate::lockon::choose;
+use crate::duel::Duel;
+use crate::fighter::{Action, Fighter, Intent};
+use crate::vitals::{Blow, Defence, Outcome, Swing, Vitals, land};
+use rb_math::Vec3;
+use rb_physics::World;
+use rb_physics::geom::Obb;
+
+fn blow(frontal: bool, blockable: bool) -> Blow {
+    Blow { damage: 30, posture: 40, frontal, blockable }
+}
+
+#[test]
+fn a_swing_counts_once_and_a_guard_holds()
+    panics_only_if { ⊤ }
+{
+    let attacker = Vitals::new();
+    let mut target = Vitals::new();
+    let mut swing = Swing { done: false };
+    let _ = land(attacker, &mut swing, &mut target, Defence::Open, blow(true, true));
+    let _ = land(attacker, &mut swing, &mut target, Defence::Open, blow(true, true));
+    assert!(target.health == 70);
+    let mut swing = Swing { done: false };
+    let _ = land(attacker, &mut swing, &mut target, Defence::Guarding, blow(true, true));
+    assert!(target.health == 70 && target.posture == 40);
+    let mut swing = Swing { done: false };
+    let _ = land(attacker, &mut swing, &mut target, Defence::Guarding, blow(false, true));
+    assert!(target.health == 40);
+    let dead = Vitals { health: 0, posture: 0 };
+    let mut swing = Swing { done: false };
+    let _ = land(dead, &mut swing, &mut target, Defence::Open, blow(true, true));
+    assert!(target.health == 40);
+}
+
+fn drawn() -> Duel {
+    let world = World::new();
+    let mut duel = Duel::new(1.5);
+    let mut draw = Intent::none();
+    draw.draw = true;
+    duel.step(&world, draw, draw);
+    for _ in 0..60u32 {
+        duel.step(&world, Intent::none(), Intent::none());
+    }
+    duel
+}
+
+/// Player one presses the button once; player two does what `second` says from the given tick.
+fn exchange(heavy: bool, guard_from: u32) -> Duel {
+    let world = World::new();
+    let mut duel = drawn();
+    let mut first = Intent::none();
+    first.attack = !heavy;
+    first.heavy = heavy;
+    for i in 0..90u32 {
+        let mut second = Intent::none();
+        second.guard = i >= guard_from;
+        duel.step(&world, if i == 0 { first } else { Intent::none() }, second);
+    }
+    duel
+}
+
+#[test]
+fn a_cut_wounds_one_that_does_not_guard()
+    panics_only_if { ⊤ }
+{
+    let duel = exchange(false, 1000);
+    assert!(duel.one.action == Action::Ready);
+    assert!(duel.two.vitals.health == 83);
+}
+
+#[test]
+fn an_early_guard_blocks()
+    panics_only_if { ⊤ }
+{
+    let duel = exchange(true, 0);
+    assert!(duel.two.vitals.health == 100);
+    assert!(duel.two.vitals.posture > 0);
+}
+
+#[test]
+fn a_timed_guard_parries()
+    panics_only_if { ⊤ }
+{
+    let world = World::new();
+    let mut duel = drawn();
+    let mut first = Intent::none();
+    first.attack = true;
+    let mut parried = false;
+    for i in 0..40u32 {
+        let mut second = Intent::none();
+        second.guard = i >= 10;
+        duel.step(&world, if i == 0 { first } else { Intent::none() }, second);
+        if duel.one.action == Action::Parried {
+            parried = true;
+        }
+    }
+    assert!(parried);
+    assert!(duel.two.vitals.health == 100);
+}
+
+#[test]
+fn computers_finish_a_duel_the_same_way_twice()
+    panics_only_if { ⊤ }
+{
+    let one = run(7);
+    let two = run(7);
+    assert!(one.0 != 0);
+    assert!(one.1 == two.1);
+    assert!(run(8).1 != one.1);
+}
+
+fn run(seed: u32) -> (u32, u64) {
+    let world = World::new();
+    let mut duel = Duel::new(4.0);
+    let mut a = Brain::new(Level::Master, seed);
+    let mut b = Brain::new(Level::Novice, seed.wrapping_add(1));
+    for _ in 0..10800u32 {
+        let first = a.think(duel.one, duel.two);
+        let second = b.think(duel.two, duel.one);
+        duel.step(&world, first, second);
+        if duel.over() {
+            break;
+        }
+    }
+    (duel.winner(), duel.hash(1))
+}
+
+#[test]
+fn a_kick_breaks_a_guard_and_strain_adds_up()
+    panics_only_if { ⊤ }
+{
+    let attacker = Vitals::new();
+    let mut target = Vitals::new();
+    let mut swing = Swing { done: false };
+    let kicked = land(attacker, &mut swing, &mut target, Defence::Guarding, blow(true, false));
+    assert!(match kicked {
+        Outcome::GuardBroken => true,
+        _ => false,
+    });
+    assert!(!target.strain(60));
+    assert!(target.strain(60));
+    assert!(target.posture == 0);
+}
+
+#[test]
+fn the_camera_frames_both_and_minds_a_wall()
+    panics_only_if { ⊤ }
+{
+    let open = World::new();
+    let one = Vec3::new(-1.0, 0.0, 0.0);
+    let two = Vec3::new(1.0, 0.0, 0.0);
+    let mut camera = DuelCamera::new();
+    camera.update(&open, one, two);
+    let view = (camera.focus - camera.position).normalize();
+    // Side on, and both within 35 degrees of the view's middle.
+    assert!(view.x().abs() < 0.05);
+    assert!(view.dot((one + Vec3::new(0.0, 1.0, 0.0) - camera.position).normalize()) > 0.82);
+    assert!(view.dot((two + Vec3::new(0.0, 1.0, 0.0) - camera.position).normalize()) > 0.82);
+    let mut walled = World::new();
+    walled.add(Obb::axis_aligned(Vec3::new(0.0, 1.5, 1.2), Vec3::new(6.0, 1.5, 0.1)));
+    walled.add(Obb::axis_aligned(Vec3::new(0.0, 1.5, -1.2), Vec3::new(6.0, 1.5, 0.1)));
+    let mut camera = DuelCamera::new();
+    camera.update(&walled, one, two);
+    assert!(camera.position.z().abs() < 1.11 || camera.position.x().abs() > 2.0);
+}
+
+#[test]
+fn lock_on_takes_the_near_and_front_one_and_keeps_it()
+    panics_only_if { ⊤ }
+{
+    let targets = [Some(Vec3::new(0.0, 0.0, -2.0)), Some(Vec3::new(0.0, 0.0, 2.5)), Some(Vec3::new(0.0, 0.0, 7.0))];
+    let from = Vec3::zero();
+    let ahead = Vec3::new(0.0, 0.0, 1.0);
+    assert!(choose(from, ahead, &targets, None) == Some(1));
+    assert!(choose(from, ahead, &targets, Some(2)) == Some(2));
+    let gone = [targets[0], None, targets[2]];
+    assert!(choose(from, ahead, &gone, Some(1)) == Some(0));
+}
+
+#[test]
+fn cuts_that_meet_lock_and_the_one_who_presses_wins()
+    panics_only_if { ⊤ }
+{
+    let world = World::new();
+    let mut duel = drawn();
+    let mut cut = Intent::none();
+    cut.attack = true;
+    duel.step(&world, cut, cut);
+    for _ in 0..30u32 {
+        duel.step(&world, Intent::none(), Intent::none());
+    }
+    assert!(duel.one.action == Action::Lock && duel.two.action == Action::Lock);
+    for i in 0..30u32 {
+        let first = if i % 3 == 0 { cut } else { Intent::none() };
+        duel.step(&world, first, Intent::none());
+    }
+    assert!(duel.two.action == Action::Stagger);
+    assert!(duel.one.vitals.health == 100 && duel.two.vitals.health == 100);
+}
+
+#[test]
+fn a_step_away_with_the_sword_sheathed_leaves_it_so()
+    panics_only_if { ⊤ }
+{
+    let mut fighter = Fighter::new(Vec3::zero(), 0.0);
+    let mut step = Intent::none();
+    step.dodge = true;
+    let _first = fighter.step(step);
+    assert!(match fighter.action {
+        Action::Dodge => true,
+        _ => false,
+    });
+    assert!(!fighter.sword_in_hand());
+    for _ in 0..120u32 {
+        let _next = fighter.step(Intent::none());
+    }
+    assert!(match fighter.action {
+        Action::Sheathed => true,
+        _ => false,
+    });
+}

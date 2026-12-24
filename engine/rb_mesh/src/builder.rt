@@ -1,0 +1,156 @@
+//! Vertices and triangles as they are gathered, then tangents and bounds.
+
+use rb_data::{Bounds, Mesh, Part, Vertex};
+use rb_math::{Vec2, Vec3};
+use rb_math::scalar::{div, less, more, mul, sub};
+
+#[derive(Drop)]
+pub struct Builder {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+fn pick(list: &[Vec3], i: usize) -> Vec3 {
+    match list.get(i) {
+        Some(&v) => v,
+        None => Vec3::zero(),
+    }
+}
+
+fn add_at(list: &mut [Vec3], i: usize, v: Vec3) {
+    if let Some(slot) = list.get_mut(i) {
+        *slot = *slot + v;
+    }
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder { vertices: Vec::new(), indices: Vec::new() }
+    }
+
+    /// Adds a vertex and gives its index.
+    pub fn vertex(&mut self, position: Vec3, normal: Vec3, uv: Vec2) -> u32 {
+        let index = (self.vertices.len() & 0xffff_ffff) as u32;
+        let uv = [uv.x(), uv.y()];
+        self.vertices.push(Vertex {
+            position: position.to_array(),
+            normal: normal.to_array(),
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv,
+            lightmap_uv: uv,
+        });
+        index
+    }
+
+    /// Adds a triangle if all three vertices exist; otherwise nothing changes.
+    pub fn triangle(&mut self, a: u32, b: u32, c: u32) -> bool
+        ensures whole {
+            (result ≡ true → self.new.indices ≡ self.old.indices ++ [ a, b, c ]
+                × a < length self.old.vertices × b < length self.old.vertices × c < length self.old.vertices)
+            × (result ≡ false → self.new.indices ≡ self.old.indices)
+        }
+    {
+        let count = self.vertices.len();
+        if (a as usize) < count && (b as usize) < count && (c as usize) < count {
+            self.indices.push(a);
+            self.indices.push(b);
+            self.indices.push(c);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn position(&self, i: u32) -> Vec3 {
+        match self.vertices.get(i as usize) {
+            Some(v) => Vec3::from_array(v.position),
+            None => Vec3::zero(),
+        }
+    }
+
+    /// Tangents from the direction in which `uv.x` grows, at right angles to each normal; `w` is the
+    /// handedness of the bitangent.
+    fn tangents(&mut self) {
+        let count = self.vertices.len();
+        let mut along: Vec<Vec3> = Vec::new();
+        let mut across: Vec<Vec3> = Vec::new();
+        for _ in 0..count {
+            along.push(Vec3::zero());
+            across.push(Vec3::zero());
+        }
+        let mut at: usize = 0;
+        'faces: while at < self.indices.len() {
+            let a = self.indices.get(at).copied();
+            let b = self.indices.get(at.saturating_add(1)).copied();
+            let c = self.indices.get(at.saturating_add(2)).copied();
+            at = at.saturating_add(3);
+            if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+                let (a, b, c) = (a as usize, b as usize, c as usize);
+                if let (Some(va), Some(vb), Some(vc)) = (self.vertices.get(a), self.vertices.get(b), self.vertices.get(c)) {
+                    let origin = Vec3::from_array(va.position);
+                    let e1 = Vec3::from_array(vb.position) - origin;
+                    let e2 = Vec3::from_array(vc.position) - origin;
+                    let (u1, v1) = (sub(vb.uv[0], va.uv[0]), sub(vb.uv[1], va.uv[1]));
+                    let (u2, v2) = (sub(vc.uv[0], va.uv[0]), sub(vc.uv[1], va.uv[1]));
+                    let det = sub(mul(u1, v2), mul(u2, v1));
+                    if det > 0.0 || det < 0.0 {
+                        let r = div(1.0, det);
+                        let tangent = (e1.scale(v2) - e2.scale(v1)).scale(r);
+                        let bitangent = (e2.scale(u1) - e1.scale(u2)).scale(r);
+                        add_at(&mut along, a, tangent);
+                        add_at(&mut along, b, tangent);
+                        add_at(&mut along, c, tangent);
+                        add_at(&mut across, a, bitangent);
+                        add_at(&mut across, b, bitangent);
+                        add_at(&mut across, c, bitangent);
+                    }
+                }
+            }
+        }
+        let mut i: usize = 0;
+        'write: while i < self.vertices.len() {
+            let t = pick(&along, i);
+            let b = pick(&across, i);
+            if let Some(v) = self.vertices.get_mut(i) {
+                let n = Vec3::from_array(v.normal);
+                let mut flat = t - n.scale(n.dot(t));
+                if !(flat.length_squared() > 0.000000001) {
+                    // A pole or a face without uv area: any direction at right angles will do.
+                    let other = if n.y() < 0.9 && n.y() > -0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+                    flat = other.cross(n);
+                }
+                let tangent = flat.normalize();
+                let w: f32 = if n.cross(tangent).dot(b) < 0.0 { -1.0 } else { 1.0 };
+                let [x, y, z] = tangent.to_array();
+                v.tangent = [x, y, z, w];
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// One part with material 0.
+    pub fn finish(mut self, name: &str) -> Mesh {
+        self.tangents();
+        let mut low: [f32; 3] = [0.0, 0.0, 0.0];
+        let mut high: [f32; 3] = [0.0, 0.0, 0.0];
+        let mut first = true;
+        for v in self.vertices.as_slice() {
+            let p = v.position;
+            if first {
+                low = p;
+                high = p;
+                first = false;
+            }
+            low = [less(low[0], p[0]), less(low[1], p[1]), less(low[2], p[2])];
+            high = [more(high[0], p[0]), more(high[1], p[1]), more(high[2], p[2])];
+        }
+        let index_count = (self.indices.len() & 0xffff_ffff) as u32;
+        let mut parts = Vec::new();
+        parts.push(Part { first_index: 0, index_count, material: 0, bounds: Bounds { low, high } });
+        let mut text = Vec::new();
+        for &byte in name.as_bytes() {
+            text.push(byte);
+        }
+        Mesh { name: text, vertices: self.vertices, skin: Vec::new(), indices: self.indices, parts }
+    }
+}

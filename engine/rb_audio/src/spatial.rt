@@ -1,0 +1,91 @@
+//! Where a sound is, heard by a listener: loudness from distance and a stereo position.
+
+use crate::num::{plain, real};
+use rb_math::Vec3;
+
+#[derive(Clone, Copy)]
+pub struct Listener {
+    pub position: Vec3,
+    /// A unit vector to the listener's right.
+    pub right: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub struct Placement {
+    /// From 0 to 1.
+    pub gain: f32,
+    /// From -1 (left) to 1 (right).
+    pub pan: f32,
+    /// A low-pass cutoff in Hz for the air's damping of far sounds.
+    pub cutoff: f32,
+}
+
+/// Inverse distance: full loudness up to `reference` metres, then `reference / distance` steepened by `rolloff`.
+pub fn place(listener: Listener, emitter: Vec3, reference: f32, rolloff: f32) -> Placement {
+    // Lanes, so that nothing here can panic.
+    let d = emitter.0 - listener.position.0;
+    let q = (d * d).to_array();
+    let distance = plain(real(q[0]) + real(q[1]) + real(q[2])).sqrt();
+    let beyond = if distance > reference { real(distance) - real(reference) } else { real(0.0) };
+    let divisor = plain(real(reference) + real(rolloff) * beyond);
+    let gain = if divisor > 0.0 { plain(real(reference) / real(divisor)) } else { 1.0 };
+    let pan = if distance > 0.05 {
+        let r = (d * listener.right.0).to_array();
+        plain((real(r[0]) + real(r[1]) + real(r[2])) / real(distance))
+    } else {
+        0.0
+    };
+    // A sound near the head isn't panned all the way.
+    let near = if distance < 1.0 { distance } else { 1.0 };
+    let pan = plain(real(pan) * real(near) * real(0.85));
+    let cutoff = if distance < 3.0 { 0.0 } else { plain(real(60000.0) / real(distance)) };
+    Placement { gain, pan, cutoff }
+}
+
+/// How loudness falls with distance.
+#[derive(Clone, Copy)]
+pub enum Curve {
+    /// `reference / distance`, steepened by the rolloff: what `place` uses.
+    Inverse,
+    /// Down in a straight line to silence at `far`.
+    Linear(f32),
+    /// The inverse squared.
+    InverseSquare,
+}
+
+/// The gain from 0 to 1 at a distance: full up to `reference` metres.
+pub fn attenuation(curve: Curve, distance: f32, reference: f32, rolloff: f32) -> f32 {
+    if !(distance > reference) {
+        return 1.0;
+    }
+    let beyond = real(distance) - real(reference);
+    let gain = match curve {
+        Curve::Inverse => plain(real(reference) / (real(reference) + real(rolloff) * beyond)),
+        Curve::InverseSquare => {
+            let g = real(reference) / (real(reference) + real(rolloff) * beyond);
+            plain(g * g)
+        }
+        Curve::Linear(far) => plain(real(1.0) - beyond / (real(far) - real(reference))),
+    };
+    if gain > 1.0 { 1.0 } else if gain > 0.0 { gain } else { 0.0 }
+}
+
+/// The speed of sound, metres a second.
+const SOUND: f32 = 343.0;
+
+/// The factor on a voice's pitch for a source and a listener in motion. `source_toward` is the source's
+/// speed toward the listener, `listener_toward` the listener's toward the source, in metres a second. The
+/// result stays between half and double.
+pub fn doppler(source_toward: f32, listener_toward: f32) -> f32 {
+    let source = if source_toward > 300.0 { 300.0 } else { source_toward };
+    let factor = plain((real(SOUND) + real(listener_toward)) / (real(SOUND) - real(source)));
+    if factor > 2.0 {
+        2.0
+    } else if factor > 0.5 {
+        factor
+    } else if factor <= 0.5 {
+        0.5
+    } else {
+        1.0
+    }
+}

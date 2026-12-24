@@ -1,0 +1,453 @@
+//! Layout in whole pixels. Sizes are unsigned, so none is negative, and every node is proved to lie
+//! inside its parent (`clamp_into`). One pass back measures, one pass forward places.
+
+
+use crate::style::{Align, Justify, Size, Style};
+use crate::{Kind, NONE, Ui};
+use rb_text::{Text, line_metrics};
+use std::vec::Vec;
+
+/// A rectangle in window pixels from the top left.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 {
+            return false;
+        }
+        let (x, y) = (x.unsigned_abs(), y.unsigned_abs());
+        x >= self.x && x < self.x.saturating_add(self.w) && y >= self.y && y < self.y.saturating_add(self.h)
+    }
+}
+
+/// `child` moved and cut so that it lies inside `parent`.
+#[never_panics]
+pub fn clamp_into(child: Rect, parent: Rect) -> Rect
+    ensures left { parent.x ≤ result.x }
+    ensures top { parent.y ≤ result.y }
+    ensures right { result.x + result.w ≤ parent.x + parent.w }
+    ensures bottom { result.y + result.h ≤ parent.y + parent.h }
+{
+    let right = parent.x.saturating_add(parent.w);
+    let bottom = parent.y.saturating_add(parent.h);
+    let x = if child.x < parent.x { parent.x } else if child.x > right { right } else { child.x };
+    let y = if child.y < parent.y { parent.y } else if child.y > bottom { bottom } else { child.y };
+    let room_w = right.saturating_sub(x);
+    let room_h = bottom.saturating_sub(y);
+    let w = if child.w < room_w { child.w } else { room_w };
+    let h = if child.h < room_h { child.h } else { room_h };
+    Rect { x, y, w, h }
+}
+
+/// `free * weight / total`, never more than `free`.
+#[never_panics]
+pub fn share(free: u32, weight: u32, total: u32) -> u32
+    ensures { result ≤ free }
+{
+    if total == 0 {
+        return 0;
+    }
+    let part = (free as u64).saturating_mul(weight as u64) / (total as u64);
+    if part <= free as u64 { part as u32 } else { free }
+}
+
+/// What is left of `outer` after two paddings.
+#[never_panics]
+pub fn inner(outer: u32, before: u32, after: u32) -> u32
+    ensures { result ≤ outer }
+{
+    outer.saturating_sub(before).saturating_sub(after)
+}
+
+fn pick(size: Size, content: u32, of: u32) -> u32 {
+    match size {
+        Size::Auto => content,
+        Size::Px(p) => p,
+        Size::Percent(p) => share(of, p.min(100), 100),
+    }
+}
+
+/// The size that a node with no children wants.
+fn leaf(kind: Kind, style: Style, text_width: u32) -> (u32, u32) {
+    let (_, line) = line_metrics(float(style.size));
+    match kind {
+        Kind::Label => (text_width, line),
+        Kind::Button => (text_width.saturating_add(48), line.saturating_add(18)),
+        Kind::MenuItem => (text_width.saturating_add(96), line.saturating_add(8)),
+        Kind::Slider => (360, line.saturating_add(26)),
+        Kind::Toggle => (text_width.saturating_add(70), line.saturating_add(8)),
+        Kind::Bar(_) => (360, 16),
+        Kind::Image(_, _) => (64, 64),
+        Kind::Stroke => (240, 16),
+        Kind::Circle => (96, 96),
+        Kind::Choice(_) | Kind::Key => (460, line.saturating_add(10)),
+        Kind::Seal => (64, 64),
+        Kind::Shade => (64, 64),
+        Kind::Paragraph => (text_width, line),
+        Kind::Field => (360, line.saturating_add(16)),
+        Kind::Box | Kind::Scroll => (0, 0),
+    }
+}
+
+/// A size in pixels as a float.
+pub fn float(v: u32) -> f32 {
+    (v & 0xff_ffff) as f32
+}
+
+impl Ui {
+    /// Measures and places every node in a window of `width` by `height`.
+    pub fn layout(&mut self, text: &mut Text, width: u32, height: u32) {
+        self.measure(text, width, height);
+        self.place(width, height);
+    }
+
+    fn measure(&mut self, text: &mut Text, width: u32, height: u32) {
+        let mut i = self.nodes.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let (kind, style, visible) = match self.nodes.get(i) {
+                Some(n) => (n.kind, n.style, n.visible),
+                None => break,
+            };
+            if !visible {
+                continue;
+            }
+            let text_width = match self.nodes.get(i) {
+                Some(n) => {
+                    if n.text.len() > 0 {
+                        text.width(style.face, float(style.size), style.spacing, n.text.as_str())
+                    } else {
+                        0
+                    }
+                }
+                None => 0,
+            };
+            let mut main: u32 = 0;
+            let mut cross: u32 = 0;
+            let mut count: u32 = 0;
+            if let Some(n) = self.nodes.get(i) {
+                let mut k: usize = 0;
+                while k < n.children.len() {
+                    let child = match n.children.get(k) {
+                        Some(&c) => c,
+                        None => break,
+                    };
+                    if let Some(c) = self.nodes.get(child as usize) {
+                        if c.visible && !c.style.absolute {
+                            let m = c.style.margin;
+                            let w = c.wanted.0.saturating_add(m[0]).saturating_add(m[2]);
+                            let h = c.wanted.1.saturating_add(m[1]).saturating_add(m[3]);
+                            let (along, across) = if style.row { (w, h) } else { (h, w) };
+                            main = main.saturating_add(along);
+                            cross = cross.max(across);
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    k = k.saturating_add(1);
+                }
+            }
+            if style.columns > 0 {
+                let (w, h) = self.grid_size(i, style);
+                main = if style.row { w } else { h };
+                cross = if style.row { h } else { w };
+                count = count.min(1);
+            }
+            let gaps = style.gap.saturating_mul(count.saturating_sub(1));
+            main = main.saturating_add(gaps);
+            let content = if count == 0 {
+                leaf(kind, style, text_width)
+            } else if style.row {
+                (main, cross)
+            } else {
+                (cross, main)
+            };
+            let p = style.padding;
+            let content = (
+                content.0.saturating_add(p[0]).saturating_add(p[2]),
+                content.1.saturating_add(p[1]).saturating_add(p[3]),
+            );
+            let wide = pick(style.width, content.0, width);
+            // A paragraph of a given width is as high as its lines.
+            let content = match kind {
+                Kind::Paragraph => {
+                    let lines = match self.nodes.get(i) {
+                        Some(n) => {
+                            let room = inner(wide, p[0], p[2]);
+                            let (_, lines) = crate::rich::flow(text, style.face, float(style.size), style.spacing,
+                                style.color, n.text.as_str(), room);
+                            lines
+                        }
+                        None => 0,
+                    };
+                    let (_, line) = line_metrics(float(style.size));
+                    (content.0, lines.saturating_mul(line).saturating_add(p[1]).saturating_add(p[3]))
+                }
+                _ => content,
+            };
+            let wanted = (wide, pick(style.height, content.1, height));
+            if let Some(n) = self.nodes.get_mut(i) {
+                n.wanted = wanted;
+            }
+        }
+    }
+
+    fn place(&mut self, width: u32, height: u32) {
+        if let Some(root) = self.nodes.get_mut(0) {
+            root.rect = Rect { x: 0, y: 0, w: width, h: height };
+            root.shown = root.visible;
+        }
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            let (style, rect, shown, parent) = match self.nodes.get(i) {
+                Some(n) => (n.style, n.rect, n.shown, n.parent),
+                None => break,
+            };
+            let _parent = parent == NONE;
+            let p = style.padding;
+            let room = Rect {
+                x: rect.x.saturating_add(p[0].min(rect.w)),
+                y: rect.y.saturating_add(p[1].min(rect.h)),
+                w: inner(rect.w, p[0], p[2]),
+                h: inner(rect.h, p[1], p[3]),
+            };
+            let room = clamp_into(room, rect);
+            let (kind, scroll, lift, cut) = match self.nodes.get(i) {
+                Some(n) => (n.kind, n.scroll, n.lift, n.cut),
+                None => break,
+            };
+            // A scroll box places its children in a room as high as all of them, and remembers how far to
+            // move them when they are drawn.
+            let scrolling = matches!(kind, Kind::Scroll);
+            let mut room = room;
+            let mut child_lift = lift;
+            let mut child_cut = cut;
+            if scrolling {
+                let content = self.content_height(i, style, room.h);
+                let most = content.saturating_sub(room.h);
+                let by = scroll.min(most);
+                if let Some(n) = self.nodes.get_mut(i) {
+                    n.content = content;
+                    n.scroll = by;
+                }
+                let window = Rect { y: room.y.saturating_sub(lift), ..room };
+                child_cut = Some(match cut {
+                    Some(outer) => clamp_into(window, outer),
+                    None => window,
+                });
+                child_lift = lift.saturating_add(by);
+                room.h = content.max(room.h);
+            }
+            let mut children: Vec<u32> = Vec::new();
+            if let Some(n) = self.nodes.get(i) {
+                for &c in n.children.as_slice() {
+                    children.push(c);
+                }
+            }
+            // What the flow's children want, along the direction.
+            let mut total: u32 = 0;
+            let mut count: u32 = 0;
+            let mut weights: u32 = 0;
+            for &c in children.as_slice() {
+                if let Some(c) = self.nodes.get(c as usize) {
+                    if c.visible && !c.style.absolute {
+                        let m = c.style.margin;
+                        let wanted = if style.row {
+                            pick(c.style.width, c.wanted.0, room.w).saturating_add(m[0]).saturating_add(m[2])
+                        } else {
+                            pick(c.style.height, c.wanted.1, room.h).saturating_add(m[1]).saturating_add(m[3])
+                        };
+                        total = total.saturating_add(wanted);
+                        weights = weights.saturating_add(c.style.grow);
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            let total = total.saturating_add(style.gap.saturating_mul(count.saturating_sub(1)));
+            let along_room = if style.row { room.w } else { room.h };
+            let free = along_room.saturating_sub(total);
+            let mut cursor: u32 = if weights > 0 {
+                0
+            } else if style.justify == Justify::Center {
+                free / 2
+            } else if style.justify == Justify::End {
+                free
+            } else {
+                0
+            };
+            let between = if style.justify == Justify::Between && weights == 0 && count > 1 {
+                free / count.saturating_sub(1).max(1)
+            } else {
+                0
+            };
+            for &id in children.as_slice() {
+                let (c, visible, wanted) = match self.nodes.get(id as usize) {
+                    Some(n) => (n.style, n.visible, n.wanted),
+                    None => continue,
+                };
+                let placed = if c.absolute {
+                    let w = pick(c.width, wanted.0, room.w);
+                    let h = pick(c.height, wanted.1, room.h);
+                    Rect {
+                        x: anchored(room.x, room.w, w, c.anchor.0, c.offset.0),
+                        y: anchored(room.y, room.h, h, c.anchor.1, c.offset.1),
+                        w,
+                        h,
+                    }
+                } else if !visible {
+                    Rect { x: room.x, y: room.y, w: 0, h: 0 }
+                } else {
+                    let m = c.margin;
+                    let extra = if weights > 0 { share(free, c.grow, weights) } else { 0 };
+                    let across_room = if style.row {
+                        inner(room.h, m[1], m[3])
+                    } else {
+                        inner(room.w, m[0], m[2])
+                    };
+                    let across_wanted = if style.row {
+                        pick(c.height, wanted.1, room.h)
+                    } else {
+                        pick(c.width, wanted.0, room.w)
+                    };
+                    let across = if style.align == Align::Stretch { across_room } else { across_wanted.min(across_room) };
+                    let slack = across_room.saturating_sub(across);
+                    let shift = if style.align == Align::Center {
+                        slack / 2
+                    } else if style.align == Align::End {
+                        slack
+                    } else {
+                        0
+                    };
+                    let along = if style.row { pick(c.width, wanted.0, room.w) } else { pick(c.height, wanted.1, room.h) };
+                    let along = along.saturating_add(extra);
+                    let before = if style.row { m[0] } else { m[1] };
+                    let after = if style.row { m[2] } else { m[3] };
+                    let start = cursor.saturating_add(before);
+                    cursor = start.saturating_add(along).saturating_add(after).saturating_add(style.gap).saturating_add(between);
+                    if style.row {
+                        Rect {
+                            x: room.x.saturating_add(start),
+                            y: room.y.saturating_add(m[1]).saturating_add(shift),
+                            w: along,
+                            h: across,
+                        }
+                    } else {
+                        Rect {
+                            x: room.x.saturating_add(m[0]).saturating_add(shift),
+                            y: room.y.saturating_add(start),
+                            w: across,
+                            h: along,
+                        }
+                    }
+                };
+                let placed = clamp_into(placed, room);
+                if let Some(n) = self.nodes.get_mut(id as usize) {
+                    n.lift = child_lift;
+                    n.cut = child_cut;
+                    n.rect = placed;
+                    n.shown = shown && n.visible;
+                }
+            }
+            if style.columns > 0 {
+                self.place_grid(i, style, room);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// The children in the flow: their number.
+    fn flowing(&self, i: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(n) = self.nodes.get(i) {
+            for &c in n.children.as_slice() {
+                if let Some(child) = self.nodes.get(c as usize) {
+                    if child.visible && !child.style.absolute {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn content_height(&self, i: usize, style: Style, height: u32) -> u32 {
+        let mut total: u32 = 0;
+        let mut count: u32 = 0;
+        for &c in self.flowing(i).as_slice() {
+            if let Some(n) = self.nodes.get(c as usize) {
+                let m = n.style.margin;
+                total = total.saturating_add(pick(n.style.height, n.wanted.1, height).saturating_add(m[1]).saturating_add(m[3]));
+                count = count.saturating_add(1);
+            }
+        }
+        total.saturating_add(style.gap.saturating_mul(count.saturating_sub(1)))
+    }
+
+    /// The widest and the highest child.
+    fn largest(&self, ids: &[u32]) -> (u32, u32) {
+        let mut most: (u32, u32) = (0, 0);
+        for &c in ids {
+            if let Some(n) = self.nodes.get(c as usize) {
+                most = (most.0.max(n.wanted.0), most.1.max(n.wanted.1));
+            }
+        }
+        most
+    }
+
+    /// The size a grid wants: all columns as wide as the widest child, all rows as high as the highest.
+    fn grid_size(&self, i: usize, style: Style) -> (u32, u32) {
+        let ids = self.flowing(i);
+        let (w, h) = self.largest(ids.as_slice());
+        let columns = style.columns.max(1);
+        let n = (ids.len() & 0xffff) as u32;
+        let rows = n.saturating_add(columns - 1) / columns;
+        (
+            w.saturating_mul(columns).saturating_add(style.gap.saturating_mul(columns - 1)),
+            h.saturating_mul(rows).saturating_add(style.gap.saturating_mul(rows.saturating_sub(1))),
+        )
+    }
+
+    fn place_grid(&mut self, i: usize, style: Style, room: Rect) {
+        let ids = self.flowing(i);
+        let (_, high) = self.largest(ids.as_slice());
+        let columns = style.columns.max(1);
+        let wide = room.w.saturating_sub(style.gap.saturating_mul(columns - 1)) / columns;
+        let mut k: u32 = 0;
+        for &c in ids.as_slice() {
+            let cell = Rect {
+                x: room.x.saturating_add((k % columns).saturating_mul(wide.saturating_add(style.gap))),
+                y: room.y.saturating_add((k / columns).saturating_mul(high.saturating_add(style.gap))),
+                w: wide,
+                h: high,
+            };
+            let cell = clamp_into(cell, room);
+            if let Some(n) = self.nodes.get_mut(c as usize) {
+                n.rect = cell;
+            }
+            k = k.saturating_add(1);
+        }
+    }
+}
+
+/// The start of a box of `size` inside `start..start + length`, held at an edge or the middle.
+fn anchored(start: u32, length: u32, size: u32, anchor: u8, offset: i32) -> u32 {
+    let slack = length.saturating_sub(size);
+    let base = if anchor == 1 {
+        slack / 2
+    } else if anchor == 2 {
+        slack
+    } else {
+        0
+    };
+    let base = start.saturating_add(base);
+    if offset >= 0 {
+        base.saturating_add(offset.unsigned_abs())
+    } else {
+        base.saturating_sub(offset.unsigned_abs())
+    }
+}

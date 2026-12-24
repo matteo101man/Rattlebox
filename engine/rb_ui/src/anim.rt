@@ -1,0 +1,69 @@
+//! Easing and tweens, in thousandths.
+
+#[derive(Clone, Copy)]
+pub enum Ease {
+    Linear,
+    /// Slow to start.
+    In,
+    /// Slow to stop.
+    Out,
+    /// Both.
+    Smooth,
+}
+
+/// The eased place of `t` of 1000.
+#[never_panics]
+pub fn ease(curve: Ease, t: u32) -> u32
+    ensures bounded { result ≤ 1000 }
+{
+    let t = t.min(1000);
+    let rest = 1000 - t;
+    let v = match curve {
+        Ease::Linear => t,
+        Ease::In => t.saturating_mul(t) / 1000,
+        Ease::Out => 1000u32.saturating_sub(rest.saturating_mul(rest) / 1000),
+        Ease::Smooth => {
+            if t < 500 {
+                t.saturating_mul(t) / 500
+            } else {
+                1000u32.saturating_sub(rest.saturating_mul(rest) / 500)
+            }
+        }
+    };
+    v.min(1000)
+}
+
+/// A value on its way from one number to another.
+#[derive(Clone, Copy)]
+pub struct Tween {
+    pub from: u32,
+    pub to: u32,
+    pub millis: u32,
+    pub elapsed: u32,
+    pub curve: Ease,
+}
+
+impl Tween {
+    pub fn new(from: u32, to: u32, millis: u32, curve: Ease) -> Tween {
+        Tween { from, to, millis, elapsed: 0, curve }
+    }
+
+    pub fn advance(&mut self, millis: u32) {
+        self.elapsed = self.elapsed.saturating_add(millis).min(self.millis);
+    }
+
+    pub fn done(&self) -> bool {
+        self.elapsed >= self.millis
+    }
+
+    pub fn value(&self) -> u32 {
+        if self.millis == 0 || self.elapsed >= self.millis {
+            return self.to;
+        }
+        let t = ((self.elapsed as u64).saturating_mul(1000) / (self.millis as u64)).min(1000) as u32;
+        let e = ease(self.curve, t) as u64;
+        let (low, high, up) = if self.to >= self.from { (self.from, self.to, true) } else { (self.to, self.from, false) };
+        let part = (((high.saturating_sub(low)) as u64).saturating_mul(e) / 1000).min(0xffff_ffff) as u32;
+        if up { self.from.saturating_add(part) } else { self.from.saturating_sub(part) }
+    }
+}

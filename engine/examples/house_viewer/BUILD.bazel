@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "house_viewer",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_anim",
+        "//rb_asset",
+        "//rb_color",
+        "//rb_data",
+        "//rb_gpu",
+        "//rb_math",
+        "//rb_pbr",
+        "//rb_platform",
+        "//rb_render",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,202 @@
+//! Radiance HDR pictures (`.hdr`, RGBE): flat, the old run-length form and the newer one per channel.
+//! Only the usual `-Y height +X width` order; `XYZE` is `Unsupported`.
+
+use std::vec::Vec;
+
+use crate::Error;
+use crate::png::{MAX_PIXELS, MAX_SIDE};
+
+/// Linear RGB, three values a pixel, row by row from the top.
+#[derive(Drop)]
+pub struct Hdr {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<f32>,
+}
+
+/// The line from `at`, without its newline, and where the next one starts.
+fn line(data: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let rest = data.get(at..)?;
+    let n = rest.iter().position(|&b| b == b'\n')?;
+    Some((rest.get(..n)?, at.saturating_add(n).saturating_add(1)))
+}
+
+fn number(text: &[u8]) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    for &b in text {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add(b.wrapping_sub(b'0') as usize);
+    }
+    Some(n)
+}
+
+/// `-Y 16 +X 32`.
+fn size(text: &[u8]) -> Result<(usize, usize), Error> {
+    let mut words: Vec<&[u8]> = Vec::new();
+    for word in text.split(|&b| b == b' ') {
+        words.push(word);
+    }
+    let (Some(&a), Some(&h), Some(&b), Some(&w)) = (words.get(0), words.get(1), words.get(2), words.get(3)) else {
+        return Err(Error::Invalid)
+    };
+    if a != b"-Y" || b != b"+X" {
+        return Err(Error::Unsupported);
+    }
+    match (number(h), number(w)) {
+        (Some(h), Some(w)) if h > 0 && w > 0 => Ok((w, h)),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn pixel(data: &[u8], at: usize) -> Option<[u8; 4]> {
+    let s = data.get(at..)?;
+    Some(*s.first_chunk::<4>()?)
+}
+
+/// One scanline into `row` (RGBE quadruples). Returns where the next one starts.
+fn scanline(data: &[u8], mut at: usize, row: &mut [[u8; 4]]) -> Result<usize, Error> {
+    let width = row.len();
+    let Some(head) = pixel(data, at) else { return Err(Error::Truncated) };
+    let packed = width >= 8
+        && width < 32768
+        && head[0] == 2
+        && head[1] == 2
+        && (head[2] as usize).wrapping_mul(256).wrapping_add(head[3] as usize) == width;
+    if packed {
+        at = at.saturating_add(4);
+        for channel in 0..4usize {
+            let mut x = 0usize;
+            while x < width {
+                let Some(&code) = data.get(at) else { return Err(Error::Truncated) };
+                at = at.saturating_add(1);
+                let repeat = code > 128;
+                let count = if repeat { code.wrapping_sub(128) as usize } else { code as usize };
+                if count == 0 || count > width.saturating_sub(x) {
+                    return Err(Error::Invalid);
+                }
+                for _ in 0..count {
+                    let Some(&value) = data.get(at) else { return Err(Error::Truncated) };
+                    if !repeat {
+                        at = at.saturating_add(1);
+                    }
+                    if let Some(p) = row.get_mut(x) {
+                        if let Some(slot) = p.get_mut(channel) {
+                            *slot = value;
+                        }
+                    }
+                    x = x.saturating_add(1);
+                }
+                if repeat {
+                    at = at.saturating_add(1);
+                }
+            }
+        }
+        return Ok(at);
+    }
+    let mut x = 0usize;
+    let mut last = [0u8; 4];
+    let mut shift = 0u32;
+    while x < width {
+        let Some(p) = pixel(data, at) else { return Err(Error::Truncated) };
+        at = at.saturating_add(4);
+        if p[0] == 1 && p[1] == 1 && p[2] == 1 {
+            // A run of the pixel before; consecutive runs give higher digits of the count.
+            let count = (p[3] as usize) << (shift & 31);
+            shift = shift.saturating_add(8).min(24);
+            if x == 0 || count > width.saturating_sub(x) {
+                return Err(Error::Invalid);
+            }
+            for _ in 0..count {
+                if let Some(slot) = row.get_mut(x) {
+                    *slot = last;
+                }
+                x = x.saturating_add(1);
+            }
+        } else {
+            shift = 0;
+            last = p;
+            if let Some(slot) = row.get_mut(x) {
+                *slot = p;
+            }
+            x = x.saturating_add(1);
+        }
+    }
+    Ok(at)
+}
+
+/// `mantissa * 2^(exponent - 136)` as a float, put together from its bits. A zero exponent is black, and so
+/// is what would be below the smallest normal float.
+fn scaled(mantissa: u8, exponent: u8) -> f32 {
+    if mantissa == 0 || exponent == 0 {
+        return 0.0;
+    }
+    let m = mantissa as u32;
+    // The place of the highest set bit, 0 to 7.
+    let top = 31u32.wrapping_sub(m.leading_zeros()) & 7;
+    let biased = (exponent as u32).wrapping_add(top);
+    if biased <= 9 {
+        return 0.0;
+    }
+    let fraction = (m << (23u32.wrapping_sub(top) & 31)) & 0x7f_ffff;
+    f32::from_bits((biased.wrapping_sub(9) << 23) | fraction)
+}
+
+pub fn decode(data: &[u8]) -> Result<Hdr, Error>
+    ensures sized {
+        (image : _) → result ≡ Ok image → length image.pixels ≡ image.width * image.height * 3
+    }
+{
+    if !(data.starts_with(b"#?RADIANCE") || data.starts_with(b"#?RGBE")) {
+        return Err(Error::Invalid);
+    }
+    let mut at = 0usize;
+    let mut seen_end = false;
+    while !seen_end {
+        let Some((text, next)) = line(data, at) else { return Err(Error::Truncated) };
+        if next <= at {
+            return Err(Error::Invalid);
+        }
+        at = next;
+        if text.starts_with(b"FORMAT=") && text != b"FORMAT=32-bit_rle_rgbe" {
+            return Err(Error::Unsupported);
+        }
+        seen_end = text.is_empty();
+    }
+    let Some((text, next)) = line(data, at) else { return Err(Error::Truncated) };
+    at = next;
+    let (w, h) = size(text)?;
+    if w > MAX_SIDE as usize || h > MAX_SIDE as usize || w.saturating_mul(h) > MAX_PIXELS / 4 {
+        return Err(Error::TooLarge);
+    }
+    // Each scanline takes four bytes at least, so a short file cannot ask for a large picture.
+    if data.len().saturating_sub(at) / 4 < h {
+        return Err(Error::Truncated);
+    }
+    let width = (w & 0xffff) as u32;
+    let height = (h & 0xffff) as u32;
+    let Some(size) = (width as usize).checked_mul(height as usize).and_then(|a| a.checked_mul(3)) else {
+        return Err(Error::TooLarge)
+    };
+    let mut pixels: Vec<f32> = Vec::with_capacity(size);
+    let mut row: Vec<[u8; 4]> = Vec::new();
+    for _ in 0..width {
+        row.push([0; 4]);
+    }
+    for _ in 0..height {
+        at = scanline(data, at, row.as_mut_slice())?;
+        for &p in row.as_slice() {
+            pixels.push(scaled(p[0], p[3]));
+            pixels.push(scaled(p[1], p[3]));
+            pixels.push(scaled(p[2], p[3]));
+        }
+    }
+    if pixels.len() != size {
+        return Err(Error::Invalid);
+    }
+    Ok(Hdr { width, height, pixels })
+}

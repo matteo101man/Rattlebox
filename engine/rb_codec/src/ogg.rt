@@ -1,0 +1,126 @@
+//! The Ogg container: pages with CRCs, holding the packets of one logical stream.
+
+use std::vec::Vec;
+
+use crate::Error;
+
+/// The packets of the first stream, back to back in `data`; `ends` holds where each one stops.
+#[derive(Drop)]
+pub struct Packets {
+    pub data: Vec<u8>,
+    pub ends: Vec<usize>,
+    /// The granule position of the last page that has one: for audio, the number of samples.
+    pub granule: Option<u64>,
+}
+
+impl Packets {
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let start = match i.checked_sub(1) {
+            Some(before) => match self.ends.get(before) {
+                Some(&s) => s,
+                None => return None,
+            },
+            None => 0,
+        };
+        let Some(&end) = self.ends.get(i) else { return None };
+        self.data.get(start..end)
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+}
+
+/// Ogg's CRC: polynomial 0x04c11db7, not reflected, no inversion.
+fn crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    for n in 0..256usize {
+        let mut c = ((n & 0xff) as u32) << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 };
+        }
+        table[n & 0xff] = c;
+    }
+    table
+}
+
+fn feed(table: &[u32; 256], mut c: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        c = (c << 8) ^ table[(((c >> 24) ^ b as u32) & 0xff) as usize];
+    }
+    c
+}
+
+pub fn packets(file: &[u8]) -> Result<Packets, Error> {
+    let table = crc_table();
+    let mut out = Packets { data: Vec::new(), ends: Vec::new(), granule: None };
+    let mut serial: Option<u32> = None;
+    let mut pos = 0usize;
+    let mut open = false;
+    while pos < file.len() {
+        let Some(page) = file.get(pos..) else { return Err(Error::Truncated) };
+        let Some(head) = page.first_chunk::<27>() else { return Err(Error::Truncated) };
+        if head[0] != b'O' || head[1] != b'g' || head[2] != b'g' || head[3] != b'S' || head[4] != 0 {
+            return Err(Error::Invalid);
+        }
+        let flags = head[5];
+        let granule = u64::from_le_bytes([
+            head[6], head[7], head[8], head[9], head[10], head[11], head[12], head[13],
+        ]);
+        let stream = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
+        let sum = u32::from_le_bytes([head[22], head[23], head[24], head[25]]);
+        let segments = head[26] as usize;
+        let Some(lacing) = page.get(27..27usize.saturating_add(segments)) else { return Err(Error::Truncated) };
+        let mut body_len = 0usize;
+        for &l in lacing {
+            body_len = body_len.saturating_add(l as usize);
+        }
+        let start = 27usize.saturating_add(segments);
+        let end = start.saturating_add(body_len);
+        let Some(body) = page.get(start..end) else { return Err(Error::Truncated) };
+        let Some(before) = page.get(..22) else { return Err(Error::Truncated) };
+        let Some(after) = page.get(26..end) else { return Err(Error::Truncated) };
+        let zero = [0u8; 4];
+        if feed(&table, feed(&table, feed(&table, 0, before), &zero), after) != sum {
+            return Err(Error::Checksum);
+        }
+        pos = pos.saturating_add(end);
+        let ours = match serial {
+            Some(s) => s == stream,
+            None => {
+                serial = Some(stream);
+                true
+            }
+        };
+        if !ours {
+            continue;
+        }
+        // A packet that goes on from a page that was never seen is dropped.
+        let mut skip = flags & 1 != 0 && !open;
+        let mut at = 0usize;
+        for &l in lacing {
+            let next = at.saturating_add(l as usize);
+            if !skip {
+                if let Some(piece) = body.get(at..next) {
+                    out.data.extend_from_slice(piece);
+                }
+                open = true;
+            }
+            at = next;
+            if l < 255 {
+                if !skip {
+                    out.ends.push(out.data.len());
+                }
+                skip = false;
+                open = false;
+            }
+        }
+        if granule != u64::MAX {
+            out.granule = Some(granule);
+        }
+        if flags & 4 != 0 {
+            break;
+        }
+    }
+    Ok(out)
+}

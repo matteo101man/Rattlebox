@@ -1,0 +1,83 @@
+use crate::{CubeState, GeometryBuilder, MaterialDesc};
+use rb_data::{Alpha, Bounds, Material, Mesh, Part, SkinVertex, Vertex};
+use rb_math::Vec3;
+use std::vec::Vec;
+
+fn triangle(skinned: bool) -> Mesh {
+    let mut vertices = Vec::new();
+    let mut skin = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..3u32 {
+        vertices.push(Vertex {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            lightmap_uv: [0.0, 0.0],
+        });
+        if skinned {
+            skin.push(SkinVertex { joints: [7, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] });
+        }
+        indices.push(i);
+    }
+    let mut parts = Vec::new();
+    let bounds = Bounds { low: [0.0, 0.0, 0.0], high: [1.0, 1.0, 1.0] };
+    parts.push(Part { first_index: 0, index_count: 3, material: 0, bounds });
+    Mesh { name: Vec::new(), vertices, skin, indices, parts }
+}
+
+#[test]
+fn joined_meshes_have_rebased_indices_and_the_hosts_vertex_size()
+    panics_only_if { ⊤ }
+{
+    let materials = [9u32];
+    let mut fixed = GeometryBuilder::new(false);
+    assert!(fixed.add(&triangle(false), &materials) == (0, 1));
+    assert!(fixed.add(&triangle(false), &materials) == (1, 1));
+    assert!(fixed.vertex_bytes() == 6 * 56);
+    let indices = fixed.index_bytes();
+    assert!(indices.len() == 24);
+    // The second mesh's first index is 3, and its part starts at index 3.
+    assert!(indices.get(12) == Some(&3) && indices.get(13) == Some(&0));
+    assert!(fixed.part(1) == Some((3, 3, 9)));
+
+    let mut moved = GeometryBuilder::new(true);
+    let _range = moved.add(&triangle(true), &materials);
+    assert!(moved.vertex_bytes() == 3 * 80);
+}
+
+#[test]
+fn a_cached_shadow_map_is_redrawn_only_when_its_light_or_the_still_scene_changes()
+    panics_only_if { ⊤ }
+{
+    let mut state = CubeState::new();
+    let place = Vec3::new(1.0, 2.0, 3.0);
+    assert!(state.outdated(place, 8.0, 1));
+    state.now_drawn(place, 8.0, 1);
+    assert!(!state.outdated(place, 8.0, 1));
+    assert!(state.outdated(place, 8.0, 2));
+    assert!(state.outdated(place, 9.0, 1));
+    assert!(state.outdated(Vec3::new(1.0, 2.5, 3.0), 8.0, 1));
+}
+
+#[test]
+fn a_masked_material_keeps_its_cutoff()
+    panics_only_if { ⊤ }
+{
+    let loaded = Material {
+        name: Vec::new(),
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.7,
+        emissive: [0.0, 0.0, 0.0],
+        base_color_image: None,
+        normal_image: None,
+        metal_rough_image: None,
+        emissive_image: None,
+        occlusion_image: None,
+        alpha: Alpha::Mask(0.25),
+        double_sided: true,
+    };
+    let made = MaterialDesc::of(&loaded);
+    assert!(made.masked && made.cutoff == 0.25 && made.double_sided && !made.translucent);
+}

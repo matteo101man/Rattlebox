@@ -1,0 +1,44 @@
+//! The zlib format, through the verified codec of `rattle/examples/zlib` (Apache-2.0, see NOTICE).
+
+use std::vec::Vec;
+
+use crate::Error;
+
+ghost { use Rattle.format.specs.Zlib as twin };
+
+/// The most that `inflate_exact` and `deflate` handle.
+pub const LIMIT: usize = 1 << 30;
+
+/// Decompresses a stream that must give exactly `len` bytes. The room is bounded by what the stream could give.
+pub fn inflate_exact(stream: &[u8], len: usize) -> Result<Vec<u8>, Error>
+    ensures sized { (out : _) → result ≡ Ok out → length out ≡ len }
+    ensures decodes { (out : _) → result ≡ Ok out → twin.decode stream.now ≡ Some out }
+{
+    if len > LIMIT || len > stream.len().saturating_mul(1100).saturating_add(64) {
+        return Err(Error::TooLarge);
+    }
+    let mut out = Vec::zeroed(len);
+    match zip::decompress(stream, &mut out) {
+        Ok(n) => {
+            if n != len {
+                return Err(Error::Invalid);
+            }
+            out.truncate(n);
+            Ok(out)
+        }
+        Err(_) => Err(Error::Invalid),
+    }
+}
+
+/// Compresses `data` into a new zlib stream. Level 0 stores, 1 is fast, 10 is small.
+pub fn deflate(data: &[u8], level: u8) -> Result<Vec<u8>, Error>
+    ensures { (out : _) → result ≡ Ok out → twin.decode out ≡ Some data.now }
+{
+    if data.len() > LIMIT {
+        return Err(Error::TooLarge);
+    }
+    let mut out = Vec::zeroed(zip::compress_bound(data.len()));
+    let len = zip::compress(data, level, &mut out);
+    out.truncate(len);
+    Ok(out)
+}

@@ -1,0 +1,32 @@
+use rb_math::scalar::{div, sub, to_u32};
+
+use crate::shape::Vector;
+
+/// The number of cell `value` of a row of `count`: itself, or the last one.
+pub fn grid_index(value: u32, count: u32) -> u32
+    ensures inside { 0 < count → result < count }
+{
+    if value < count { value } else { count.saturating_sub(1) }
+}
+
+/// Square cells over a field, to look only at what is near.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    /// The corner with the least x and y.
+    pub origin: Vector,
+    pub cell: f32,
+    pub columns: u32,
+    pub rows: u32,
+}
+
+impl Grid {
+    /// The column and row that hold `p`; a point outside goes to the nearest cell.
+    pub fn cell_of(&self, p: Vector) -> (u32, u32)
+        ensures column { 0 < self.now.columns → result.0 < self.now.columns }
+        ensures row { 0 < self.now.rows → result.1 < self.now.rows }
+    {
+        let x = to_u32(div(sub(p[0], self.origin[0]), self.cell));
+        let y = to_u32(div(sub(p[1], self.origin[1]), self.cell));
+        (grid_index(x, self.columns), grid_index(y, self.rows))
+    }
+}

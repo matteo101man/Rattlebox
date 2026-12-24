@@ -1,0 +1,144 @@
+//! The sounds the director plays, by name.
+
+use rb_audio::clip::{Bank, Clip};
+use rb_audio::effects::{self, Effects};
+use rb_audio::synth;
+use std::vec::Vec;
+
+/// Handles into the mixer's bank.
+#[derive(Clone, Copy)]
+pub struct Library {
+    pub effects: Effects,
+    pub step_gravel: [u32; 3],
+    pub draw_blade: u32,
+    pub small_bell: u32,
+    pub koto: u32,
+    pub flute: u32,
+}
+
+/// The names a user's folder can replace, each as `NAME.wav`.
+pub const NAMES: [&str; 33] = [
+    "swing_1", "swing_2", "swing_3", "clash_1", "clash_2", "clash_3", "parry", "flesh_1", "flesh_2",
+    "cloth_1", "cloth_2", "step_tatami_1", "step_tatami_2", "step_tatami_3", "step_wood_1", "step_wood_2",
+    "step_wood_3", "break_wood", "break_paper", "door_slide", "wind", "insects", "temple_bell", "taiko",
+    "click", "confirm", "step_gravel_1", "step_gravel_2", "step_gravel_3", "draw_blade", "small_bell",
+    "koto", "flute",
+];
+
+fn add(bank: &mut Bank, samples: Vec<f32>) -> u32 {
+    bank.add(Clip::mono(samples))
+}
+
+impl Library {
+    /// Makes every sound into `bank`.
+    pub fn new(bank: &mut Bank) -> Library {
+        Library {
+            effects: effects::make(bank),
+            step_gravel: [
+                add(bank, synth::step_gravel(1301)),
+                add(bank, synth::step_gravel(1302)),
+                add(bank, synth::step_gravel(1303)),
+            ],
+            draw_blade: add(bank, synth::draw_blade(1401)),
+            small_bell: add(bank, synth::small_bell()),
+            koto: add(bank, synth::koto(21, 146.83, 3.2)),
+            flute: add(bank, synth::shakuhachi(22, 293.66, 3.4)),
+        }
+    }
+
+    /// Uses the clip `handle` wherever the sound of this name was used. False for a name that isn't known.
+    pub fn replace(&mut self, name: &str, handle: u32) -> bool {
+        let e = &mut self.effects;
+        if name == "swing_1" {
+            e.swing[0] = handle;
+        } else if name == "swing_2" {
+            e.swing[1] = handle;
+        } else if name == "swing_3" {
+            e.swing[2] = handle;
+        } else if name == "clash_1" {
+            e.clash[0] = handle;
+        } else if name == "clash_2" {
+            e.clash[1] = handle;
+        } else if name == "clash_3" {
+            e.clash[2] = handle;
+        } else if name == "parry" {
+            e.parry = handle;
+        } else if name == "flesh_1" {
+            e.flesh[0] = handle;
+        } else if name == "flesh_2" {
+            e.flesh[1] = handle;
+        } else if name == "cloth_1" {
+            e.cloth[0] = handle;
+        } else if name == "cloth_2" {
+            e.cloth[1] = handle;
+        } else if name == "step_tatami_1" {
+            e.step_tatami[0] = handle;
+        } else if name == "step_tatami_2" {
+            e.step_tatami[1] = handle;
+        } else if name == "step_tatami_3" {
+            e.step_tatami[2] = handle;
+        } else if name == "step_wood_1" {
+            e.step_wood[0] = handle;
+        } else if name == "step_wood_2" {
+            e.step_wood[1] = handle;
+        } else if name == "step_wood_3" {
+            e.step_wood[2] = handle;
+        } else if name == "break_wood" {
+            e.break_wood = handle;
+        } else if name == "break_paper" {
+            e.break_paper = handle;
+        } else if name == "door_slide" {
+            e.door_slide = handle;
+        } else if name == "wind" {
+            e.wind = handle;
+        } else if name == "insects" {
+            e.insects = handle;
+        } else if name == "temple_bell" {
+            e.temple_bell = handle;
+        } else if name == "taiko" {
+            e.taiko = handle;
+        } else if name == "click" {
+            e.click = handle;
+        } else if name == "confirm" {
+            e.confirm = handle;
+        } else if name == "step_gravel_1" {
+            self.step_gravel[0] = handle;
+        } else if name == "step_gravel_2" {
+            self.step_gravel[1] = handle;
+        } else if name == "step_gravel_3" {
+            self.step_gravel[2] = handle;
+        } else if name == "draw_blade" {
+            self.draw_blade = handle;
+        } else if name == "small_bell" {
+            self.small_bell = handle;
+        } else if name == "koto" {
+            self.koto = handle;
+        } else if name == "flute" {
+            self.flute = handle;
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// For every name with a readable WAV file `NAME.wav` in `folder`, adds it to the bank and uses it in
+/// place of the built-in sound. A missing or broken file leaves the built-in one. Gives how many were
+/// replaced. Call it before the mixer goes to the audio thread.
+#[unconfined]
+#[partial]
+pub fn load_folder(folder: &str, bank: &mut Bank, library: &mut Library) -> u32 {
+    let mut replaced: u32 = 0;
+    for name in NAMES {
+        let path = format!("{}/{}.wav", folder, name);
+        if let Ok(bytes) = std::fs::read(path.as_str()) {
+            if let Ok(sound) = rb_codec::wav::decode(bytes.as_slice()) {
+                let handle = bank.add(Clip::from_sound(&sound));
+                if library.replace(name, handle) {
+                    replaced = replaced.saturating_add(1);
+                }
+            }
+        }
+    }
+    replaced
+}

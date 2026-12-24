@@ -1,0 +1,192 @@
+//! Puts a finished frame in the window so that it is never seen half drawn: over an X connection of its
+//! own, the rows go into an off-screen pixmap, and one `CopyArea` puts the whole pixmap in the window.
+//! Pure Rattle over the X server's unix socket.
+
+use rb_platform::wire::{get_input_focus, put_u16, put_u32, put_u8, setup};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+/// The bytes of a `PutImage` before its pixels.
+pub const HEAD_BYTES: usize = 24;
+
+fn word_at(bytes: &[u8], at: usize) -> u32 {
+    match rb_gpu::command::word(bytes, at) {
+        Some(w) => w,
+        None => 0,
+    }
+}
+
+#[derive(Drop)]
+pub struct Screen {
+    stream: UnixStream,
+    gc: u32,
+    pixmap: u32,
+    window: u32,
+    pub width: u32,
+    pub height: u32,
+    /// A `GetInputFocus` has been sent and its reply not read.
+    waiting: bool,
+    /// Errors of the server printed so far.
+    errors: u32,
+}
+
+/// The server's socket for `DISPLAY`, such as `:0`.
+fn socket_path() -> &'static str {
+    match std::env::var_bytes(b"DISPLAY") {
+        Some(b":1") => "/tmp/.X11-unix/X1",
+        Some(b":2") => "/tmp/.X11-unix/X2",
+        _ => "/tmp/.X11-unix/X0",
+    }
+}
+
+impl Screen {
+    /// Connects to the server for a window of this size. `None` if the server can't be reached.
+    #[partial]
+    #[unconfined]
+    pub fn open(window: u32, width: u32, height: u32) -> Option<Screen> {
+        let mut stream = match UnixStream::connect(socket_path()) {
+            Ok(stream) => stream,
+            Err(_) => return None,
+        };
+        let mut out = Vec::new();
+        setup(&mut out);
+        if stream.write_all(out.as_slice()).is_err() {
+            return None;
+        }
+        let mut head = [0u8; 8];
+        if stream.read_exact(&mut head).is_err() || head[0] != 1 {
+            return None;
+        }
+        let size = (head[6] as usize | (head[7] as usize) << 8).wrapping_mul(4);
+        let mut body = vec![0u8; size & 0xf_ffff];
+        if stream.read_exact(body.as_mut_slice()).is_err() {
+            return None;
+        }
+        let base = word_at(body.as_slice(), 4);
+        let mut screen = Screen { stream, gc: base | 1, pixmap: base | 2, window, width: 0, height: 0, waiting: false, errors: 0 };
+        let mut out = Vec::new();
+        // CreateGC with graphics-exposures off, so that CopyArea sends no events.
+        put_u8(&mut out, 55);
+        put_u8(&mut out, 0);
+        put_u16(&mut out, 5);
+        put_u32(&mut out, screen.gc);
+        put_u32(&mut out, window);
+        put_u32(&mut out, 0x10000);
+        put_u32(&mut out, 0);
+        screen.send(out.as_slice());
+        screen.resize(width, height);
+        Some(screen)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send(&mut self, bytes: &[u8]) {
+        if self.stream.write_all(bytes).is_err() {
+            eprintln!("rb_gpu_host: the X server has gone");
+            std::process::exit(1);
+        }
+    }
+
+    /// Makes the pixmap anew at this size.
+    #[partial]
+    #[unconfined]
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let mut out = Vec::new();
+        if self.width != 0 {
+            // FreePixmap.
+            put_u8(&mut out, 54);
+            put_u8(&mut out, 0);
+            put_u16(&mut out, 2);
+            put_u32(&mut out, self.pixmap);
+        }
+        self.width = width;
+        self.height = height;
+        // CreatePixmap, depth 24.
+        put_u8(&mut out, 53);
+        put_u8(&mut out, 24);
+        put_u16(&mut out, 4);
+        put_u32(&mut out, self.pixmap);
+        put_u32(&mut out, self.window);
+        put_u16(&mut out, (width & 0xffff) as u16);
+        put_u16(&mut out, (height & 0xffff) as u16);
+        self.send(out.as_slice());
+    }
+
+    /// The most rows one request holds.
+    pub fn band_rows(&self) -> u32 {
+        let width = if self.width == 0 { 1 } else { self.width };
+        let rows = 65528 / width;
+        if rows == 0 { 1 } else { rows }
+    }
+
+    /// Writes the head of a `PutImage` of `rows` rows from `top` into the first `HEAD_BYTES` of `band`.
+    fn head(&self, band: &mut [u8], top: u32, rows: u32) {
+        let mut out = Vec::new();
+        put_u8(&mut out, 72);
+        // ZPixmap.
+        put_u8(&mut out, 2);
+        put_u16(&mut out, (self.width.wrapping_mul(rows).wrapping_add(6) & 0xffff) as u16);
+        put_u32(&mut out, self.pixmap);
+        put_u32(&mut out, self.gc);
+        put_u16(&mut out, (self.width & 0xffff) as u16);
+        put_u16(&mut out, (rows & 0xffff) as u16);
+        put_u16(&mut out, 0);
+        put_u16(&mut out, (top & 0xffff) as u16);
+        put_u8(&mut out, 0);
+        put_u8(&mut out, 24);
+        put_u16(&mut out, 0);
+        for i in 0..HEAD_BYTES {
+            if let (Some(place), Some(&b)) = (band.get_mut(i), out.as_slice().get(i)) {
+                *place = b;
+            }
+        }
+    }
+
+    /// Sends one band into the pixmap. `band` is `HEAD_BYTES` of room and then the rows, BGRX, top first.
+    #[partial]
+    #[unconfined]
+    pub fn put(&mut self, band: &mut [u8], top: u32, rows: u32) {
+        self.head(band, top, rows);
+        self.send(band);
+    }
+
+    /// Waits until the server has done the last `show`, so that at most one frame queues up.
+    #[partial]
+    #[unconfined]
+    pub fn settle(&mut self) {
+        while self.waiting {
+            let mut message = [0u8; 32];
+            if self.stream.read_exact(&mut message).is_err() {
+                eprintln!("rb_gpu_host: the X server has gone");
+                std::process::exit(1);
+            }
+            if message[0] == 1 {
+                self.waiting = false;
+            } else if message[0] == 0 && self.errors < 8 {
+                self.errors = self.errors.saturating_add(1);
+                eprintln!("rb_gpu_host: X error {} from request {}", message[1], message[10]);
+            }
+        }
+    }
+
+    /// Puts the pixmap in the window, in one request.
+    #[partial]
+    #[unconfined]
+    pub fn show(&mut self) {
+        let mut out = Vec::new();
+        // CopyArea.
+        put_u8(&mut out, 62);
+        put_u8(&mut out, 0);
+        put_u16(&mut out, 7);
+        put_u32(&mut out, self.pixmap);
+        put_u32(&mut out, self.window);
+        put_u32(&mut out, self.gc);
+        put_u32(&mut out, 0);
+        put_u32(&mut out, 0);
+        put_u16(&mut out, (self.width & 0xffff) as u16);
+        put_u16(&mut out, (self.height & 0xffff) as u16);
+        get_input_focus(&mut out);
+        self.send(out.as_slice());
+        self.waiting = true;
+    }
+}

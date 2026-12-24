@@ -1,0 +1,150 @@
+//! A `key = value` text file with defaults. Lines that are empty or start with `#` are ignored. The
+//! defaults say which keys exist and in what order they are written; reading and writing the file
+//! itself is the caller's.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[derive(Drop)]
+pub struct Setting {
+    pub key: String,
+    pub value: String,
+    default: String,
+}
+
+#[derive(Drop)]
+pub struct Settings {
+    items: Vec<Setting>,
+}
+
+/// `value` moved into `low..=high`.
+pub fn clamp_to(value: u64, low: u64, high: u64) -> u64
+    ensures inside { low ≤ high → low ≤ result × result ≤ high }
+{
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings { items: Vec::new() }
+    }
+
+    /// Declares a key. A second declaration of the same key is ignored.
+    pub fn declare(&mut self, key: &str, default: &str) {
+        if self.find(key).is_none() {
+            self.items.push(Setting { key: String::from(key), value: String::from(default), default: String::from(default) });
+        }
+    }
+
+    fn find(&self, key: &str) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.items.len() {
+            if let Some(item) = self.items.get(i) {
+                if item.key.as_str() == key {
+                    return Some(i);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        for item in self.items.as_slice() {
+            if item.key.as_str() == key {
+                return Some(item.value.as_str());
+            }
+        }
+        None
+    }
+
+    /// `false` for an undeclared key or a value with a line break.
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        if value.contains('\n') {
+            return false;
+        }
+        match self.find(key) {
+            Some(i) => match self.items.get_mut(i) {
+                Some(item) => {
+                    item.value = String::from(value.trim());
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The value as a number within `low..=high`; `low` if it is missing or not a number.
+    pub fn int(&self, key: &str, low: u64, high: u64) -> u64
+        ensures inside { low ≤ high → low ≤ result × result ≤ high }
+    {
+        let parsed: u64 = match self.get(key) {
+            Some(text) => match text.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => low,
+            },
+            None => low,
+        };
+        clamp_to(parsed, low, high)
+    }
+
+    pub fn flag(&self, key: &str) -> bool {
+        match self.get(key) {
+            Some(text) => text == "true",
+            None => false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let mut i: usize = 0;
+        while i < self.items.len() {
+            if let Some(item) = self.items.get_mut(i) {
+                item.value = item.default.clone();
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// Reads a file's text over the current values. Returns the numbers, from 1, of the lines that
+    /// could not be used: no `=`, or an undeclared key.
+    pub fn load(&mut self, text: &str) -> Vec<u32> {
+        let mut bad = Vec::new();
+        let mut number: u32 = 0;
+        for line in text.lines() {
+            number = number.saturating_add(1);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let ok = match line.split_once('=') {
+                Some((key, value)) => self.set(key.trim(), value),
+                None => false,
+            };
+            if !ok {
+                bad.push(number);
+            }
+        }
+        bad
+    }
+
+    pub fn save(&self) -> String {
+        let mut out = String::new();
+        for item in self.items.as_slice() {
+            out.push_str(item.key.as_str());
+            out.push_str(" = ");
+            out.push_str(item.value.as_str());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;

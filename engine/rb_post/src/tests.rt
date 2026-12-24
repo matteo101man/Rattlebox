@@ -1,0 +1,30 @@
+use crate::ui::{MAX_QUADS, quad_bytes};
+use rb_render::{UiList, UiQuad};
+
+#[test]
+fn quads_are_80_bytes_and_a_missing_texture_is_none()
+    panics_only_if { ⊤ }
+{
+    let mut list = UiList::new();
+    let mut quad = UiQuad::new(1.0, 2.0, 3.0, 4.0, [10, 20, 30, 40]);
+    quad.texture = 2;
+    list.push(quad);
+    let present = [false, true, false, false, false, false, false];
+    let with = quad_bytes(list.quads.as_slice(), present);
+    assert!(with.len() == 80);
+    assert!(with.get(48) == Some(&10) && with.get(51) == Some(&40));
+    assert!(with.get(60) == Some(&2));
+    let without = quad_bytes(list.quads.as_slice(), [false; 7]);
+    assert!(without.get(60) == Some(&0));
+}
+
+#[test]
+fn quads_past_the_buffer_are_left_out()
+    panics_only_if { ⊤ }
+{
+    let mut list = UiList::new();
+    for _ in 0..MAX_QUADS + 3 {
+        list.rect(0.0, 0.0, 1.0, 1.0, [0, 0, 0, 255]);
+    }
+    assert!(quad_bytes(list.quads.as_slice(), [false; 7]).len() == 655360);
+}

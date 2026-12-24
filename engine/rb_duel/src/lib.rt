@@ -1,0 +1,19 @@
+//! The duel as a game plays it, without a renderer, a window or sound: the house and its breakables, two
+//! fighters with their skeletons, rounds, the computer's way through the rooms, and a list of events for
+//! sound, sparks, splinters, camera shake and the HUD. A game wires `Scene` to its own entities.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod character;
+pub mod director;
+pub mod house;
+pub mod nav;
+pub mod scene;
+
+#[cfg(test)]
+mod tests;
+
+pub use character::{Actor, Rig};
+pub use house::{HouseData, ItemData};
+pub use scene::{Phase, Scene, SceneEvent, SceneKind};

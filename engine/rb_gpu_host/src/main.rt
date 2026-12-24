@@ -1,0 +1,154 @@
+//! Reads rb_gpu commands from a unix socket and draws them into the window that `Open` names.
+//! Usage: rb_gpu_host SOCKET [--sync-timers] [--fps=30] [--no-limit] [--at-once] [--counter] [--stats]. It serves one client and ends when that closes.
+//!
+//! Every command goes through `rb_gpu::Resources::accept` first; a refused one is reported to the client
+//! with an `ERROR` reply and not executed. After each `Present` the host sends a `FRAME` reply.
+//!
+//! `--sync-timers` is for profiling: GL timestamps are constant on WSL's D3D12 driver, so passes are then
+//! timed with `glFinish` and the CPU's clock, which includes submission and stops the pipelining.
+
+#![targets("x86_64-linux")]
+
+mod execute;
+mod present;
+mod screen;
+mod send;
+
+use rb_gpu::command::{Command, decode, word};
+use rb_gpu::consts::{HEAD, MAX_PAYLOAD};
+use rb_gpu::{Resources, reply};
+use std::io::{BufReader, Read};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+#[partial]
+#[unconfined]
+fn fail(why: &str) -> ! {
+    eprintln!("rb_gpu_host: {}", why);
+    std::process::exit(1);
+}
+
+/// Puts the next whole command's bytes in `message`. False when the client has gone.
+#[partial]
+#[unconfined]
+fn receive(stream: &mut BufReader<UnixStream>, message: &mut Vec<u8>) -> bool {
+    let mut head = [0u8; HEAD];
+    if stream.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let length = match word(head.as_slice(), 4) {
+        Some(length) => length as usize,
+        None => return false,
+    };
+    if length > MAX_PAYLOAD {
+        fail("a command is too long");
+    }
+    let mut next = vec![0u8; length.saturating_add(HEAD)];
+    match (next.as_mut_slice().get_mut(..HEAD), head.as_slice()) {
+        (Some(place), from) => {
+            let mut i = 0;
+            while i < HEAD {
+                if let (Some(p), Some(&b)) = (place.get_mut(i), from.get(i)) {
+                    *p = b;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        _ => return false,
+    }
+    match next.as_mut_slice().get_mut(HEAD..) {
+        Some(rest) => {
+            if stream.read_exact(rest).is_err() {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    *message = next;
+    true
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let path = match arguments.next_bytes() {
+        Some(bytes) => match core::str::from_utf8(bytes) {
+            Ok(path) => path,
+            Err(_) => fail("the path isn't UTF-8"),
+        },
+        None => fail("usage: rb_gpu_host SOCKET"),
+    };
+    let _absent = std::fs::remove_file(path);
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(_) => fail("can't listen"),
+    };
+    let stream = match listener.accept() {
+        Ok((stream, _peer)) => stream,
+        Err(_) => fail("can't accept"),
+    };
+    let mut stream = BufReader::new(stream);
+
+    let mut resources = Resources::new();
+    let mut host = execute::Host::new();
+    let mut more: u32 = 0;
+    while more < 8 {
+        match arguments.next_bytes() {
+            Some(flag) => {
+                if flag == b"--sync-timers" {
+                    host.sync = true;
+                } else if flag == b"--no-limit" {
+                    host.options.period_us = 0;
+                } else if flag == b"--fps=30" {
+                    host.options.period_us = 33_333;
+                } else if flag == b"--at-once" {
+                    host.options.at_once = true;
+                } else if flag == b"--counter" {
+                    host.options.counter = true;
+                } else if flag == b"--stats" {
+                    host.options.stats = true;
+                } else {
+                    fail("options: --sync-timers --fps=30 --no-limit --at-once --counter --stats");
+                }
+            }
+            None => more = 8,
+        }
+        more = more.saturating_add(1);
+    }
+    let mut message = Vec::new();
+    let mut number: u32 = 0;
+    let mut errors: u32 = 0;
+    while receive(&mut stream, &mut message) {
+        number = number.wrapping_add(1);
+        let opcode = match word(message.as_slice(), 0) {
+            Some(opcode) => opcode,
+            None => 0,
+        };
+        let command = match decode(message.as_slice()) {
+            Ok((command, _used)) => command,
+            Err(_) => {
+                errors = errors.saturating_add(1);
+                if errors <= 32 {
+                    send::error(stream.get_mut(), reply::ERROR_DECODE, opcode, number, b"can't be decoded");
+                }
+                continue;
+            }
+        };
+        if let Err(why) = resources.accept(command) {
+            errors = errors.saturating_add(1);
+            if errors <= 32 {
+                send::error(stream.get_mut(), reply::ERROR_REFUSED, opcode, number, send::refusal(why));
+            }
+            eprintln!("rb_gpu_host: command {} (opcode {}) refused", number, opcode);
+            // The client waits for an answer to these.
+            match command {
+                Command::Present(_) => send::frame(stream.get_mut(), &Vec::new()),
+                _ => {}
+            }
+            continue;
+        }
+        host.execute(command, number, stream.get_mut());
+    }
+    host.close();
+}

@@ -1,0 +1,212 @@
+//! Balls fall and bounce on a floor, headless and deterministic. Uses `rb_ecs`, `rb_app`, `rb_tasks`
+//! and `rb_transform`. It runs the same simulation twice and compares the state hashes.
+
+#![targets("x86_64-linux")]
+
+use rb_app::{App, Stage, State, StateValue, Time, Transition, system, timed_world};
+use rb_ecs::{Component, Cursor, Entity, Hasher, StateHash, query, world};
+use rb_math::Vec3;
+use rb_tasks::par_chunks;
+use rb_transform::{GlobalTransform, Transform, propagate};
+
+const BALLS: u32 = 64;
+const FRAMES: u64 = 600;
+const BOUNCES_EACH: u32 = 5;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Velocity(pub Vec3);
+
+/// A ball and how often it has hit the floor.
+#[derive(Clone, Copy, Drop)]
+pub struct Ball {
+    pub bounces: u32,
+}
+
+/// A marker hung above each ball, to show that children follow their parents.
+#[derive(Clone, Copy, Drop)]
+pub struct Marker;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Bounced {
+    pub ball: Entity,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Retired {
+    pub ball: Entity,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Score {
+    pub bounces: u32,
+    pub retired: u32,
+    pub read: Cursor,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Phase {
+    Running,
+    Done,
+}
+
+impl StateValue for Phase {
+    fn code(self) -> u32 {
+        match self {
+            Phase::Running => 0,
+            Phase::Done => 1,
+        }
+    }
+}
+
+impl StateHash for Velocity {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_f32(self.0.x());
+        hasher.write_f32(self.0.y());
+        hasher.write_f32(self.0.z());
+    }
+}
+
+fn count_retired(world: &mut World, _event: &Retired) {
+    world.score.retired = world.score.retired.saturating_add(1);
+}
+
+world! {
+    pub struct World {
+        components { transform: Transform, global: GlobalTransform, velocity: Velocity, ball: Ball, marker: Marker, }
+        resources { time: Time, score: Score, phase: State<Phase>, }
+        messages { bounced: Bounced, }
+        events { Retired => [count_retired], }
+        hashed { transform, velocity, global, }
+    }
+}
+
+timed_world!(World, time);
+
+fn spawn_balls(world: &mut World) {
+    for i in 0..BALLS {
+        let column = Vec3::new(1.0, 0.0, 0.0).scale(small(i % 8));
+        let row = Vec3::new(0.0, 0.0, 1.0).scale(small(i / 8));
+        let height = Vec3::new(0.0, 1.0, 0.0).scale(small(2 + i % 5));
+        let ball = world.spawn((
+            Transform::from_translation(column + row + height),
+            Velocity(Vec3::zero()),
+            Ball { bounces: 0 },
+        ));
+        let marker = world.spawn((Transform::from_xyz(0.0, 0.5, 0.0), Marker));
+        let _ = world.set_parent(marker, ball);
+    }
+}
+
+/// A small whole number as a float, without a cast.
+fn small(n: u32) -> f32 {
+    let mut x = Vec3::zero();
+    let step = Vec3::new(1.0, 0.0, 0.0);
+    for _ in 0..n {
+        x = x + step;
+    }
+    x.x()
+}
+
+/// Gravity touches only velocities, so it can run over the column in parallel.
+fn gravity(world: &mut World) {
+    let pull = Vec3::new(0.0, -9.81, 0.0).scale(world.time.delta_secs());
+    par_chunks(world.velocity.values_mut(), 4, &move |_first: usize, chunk: &mut [Velocity]| {
+        for v in chunk {
+            v.0 = v.0 + pull;
+        }
+    });
+}
+
+fn integrate(world: &mut World) {
+    let dt = world.time.delta_secs();
+    query!(world, (entity, t: mut transform, v: ref velocity) filter(with ball) {
+        t.translation = t.translation + v.0.scale(dt);
+    });
+}
+
+fn bounce(world: &mut World) {
+    query!(world, (entity, t: mut transform, v: mut velocity, ball: mut ball) {
+        if t.translation.y() < 0.0 && v.0.y() < 0.0 {
+            t.translation = t.translation * Vec3::new(1.0, -1.0, 1.0);
+            v.0 = v.0 * Vec3::new(1.0, -0.8, 1.0);
+            ball.bounces = ball.bounces.saturating_add(1);
+            world.bounced.send(Bounced { ball: entity });
+        }
+    });
+}
+
+/// Reads each bounce once, and retires a ball (with its marker) after its last.
+fn score(world: &mut World) {
+    let mut read = world.score.read;
+    while let Some(&message) = world.bounced.next(&mut read) {
+        world.score.bounces = world.score.bounces.saturating_add(1);
+        let done = match world.ball.get(message.ball) {
+            Some(ball) => ball.bounces == BOUNCES_EACH,
+            None => false,
+        };
+        if done {
+            world.trigger(Retired { ball: message.ball });
+            world.commands.despawn(message.ball);
+        }
+    }
+    world.score.read = read;
+}
+
+fn transforms(world: &mut World) {
+    propagate(&world.child_of, &world.children, &world.transform, &mut world.global);
+}
+
+fn finish(world: &mut World) {
+    if world.ball.len() == 0 {
+        world.phase.set_if_neq(Phase::Done);
+    }
+}
+
+fn running(world: &World) -> bool {
+    world.phase.is(Phase::Running)
+}
+
+fn drive(world: &mut World) -> Option<Transition> {
+    world.phase.apply()
+}
+
+fn over(world: &World) -> bool {
+    world.phase.is(Phase::Done)
+}
+
+fn build() -> App<World> {
+    let score_at_start = Score { bounces: 0, retired: 0, read: Cursor::new() };
+    let mut app = App::new(World::new(Time::new(), score_at_start, State::new(Phase::Running)));
+    let _ = app.add_state(drive);
+    app.add_system(Stage::Startup, spawn_balls);
+    app.add(Stage::Fixed, system(gravity).run_if(running));
+    app.add(Stage::Fixed, system(integrate).run_if(running));
+    app.add(Stage::Fixed, system(bounce).run_if(running));
+    app.add_system(Stage::Update, score);
+    app.add_system(Stage::PostUpdate, transforms);
+    app.add_system(Stage::Last, finish);
+    app
+}
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut first = build();
+    first.run(FRAMES, 16_666_667, over);
+    let mut second = build();
+    second.run(FRAMES, 16_666_667, over);
+    let score = first.world.score;
+    println!(
+        "frames {} fixed_steps {} system_runs {}",
+        first.diagnostics.frames, first.diagnostics.fixed_steps, first.diagnostics.system_runs
+    );
+    println!(
+        "bounces {} retired {} balls_left {} entities {}",
+        score.bounces,
+        score.retired,
+        first.world.ball.len(),
+        first.world.entities.len()
+    );
+    println!("hash {:016x}", first.state_hash());
+    println!("repeat {:016x} equal {}", second.state_hash(), first.state_hash() == second.state_hash());
+}

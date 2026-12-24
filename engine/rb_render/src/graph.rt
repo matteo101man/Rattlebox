@@ -1,0 +1,42 @@
+//! A small render graph. A pass reads and writes sets of resources (bits). `plan` keeps the passes that
+//! the wanted resources depend on, in the order they were added, so that switching off an effect also
+//! drops the passes that only fed it.
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub struct Pass {
+    /// Which pass it is, for its owner.
+    pub tag: u32,
+    pub reads: u64,
+    pub writes: u64,
+}
+
+/// Whether each pass is needed for `wanted`. A pass is needed if it writes something that is wanted or
+/// that a later needed pass reads.
+pub fn plan(passes: &[Pass], wanted: u64) -> Vec<bool>
+    ensures { length result ≡ length passes.now }
+{
+    let mut needed = Vec::new();
+    for _ in 0..passes.len() {
+        needed.push(false);
+    }
+    let mut live = wanted;
+    let mut left = passes.len();
+    while left > 0 {
+        left = left.wrapping_sub(1);
+        let pass = match passes.get(left) {
+            Some(&pass) => pass,
+            None => Pass { tag: 0, reads: 0, writes: 0 },
+        };
+        let used = pass.writes & live != 0;
+        if used {
+            live = live | pass.reads;
+        }
+        match needed.as_mut_slice().get_mut(left) {
+            Some(place) => *place = used,
+            None => {}
+        }
+    }
+    needed
+}

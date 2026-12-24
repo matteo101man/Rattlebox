@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_render.crate.given use graph-plan-given
+from RattleGenerated.Prelude use length, ◌≡◌
+
+abbrev pub graph-plan {𝓁} : graph-plan-given {𝓁, _}
+graph-plan = record {
+  loop-needed = λ now. length now.needed ≡ now.for-counter;
+  loop-left = λ now. length now.needed ≡ length now.passes.now;
+}

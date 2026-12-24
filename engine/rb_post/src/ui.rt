@@ -1,0 +1,152 @@
+//! The user interface's quads, over whatever is on the screen.
+
+use crate::source;
+use rb_gpu::consts::*;
+use rb_gpu::{Bind, Texture, Update, encode};
+use rb_render::{Clipped, Gpu, UI_TEXTURES, UiList};
+use std::vec::Vec;
+
+const VERTEX: &str = include_str!("shaders/ui.vert");
+const FRAGMENT: &str = include_str!("shaders/ui.frag");
+
+/// The most quads in a frame; further ones are not drawn.
+pub const MAX_QUADS: usize = 8192;
+const QUAD_BYTES: usize = 80;
+
+#[derive(Drop)]
+pub struct UiPass {
+    pipeline: u32,
+    quads: u32,
+    uniforms: u32,
+    /// The texture for handles 1 to 7.
+    textures: [u32; 7],
+}
+
+fn put4(out: &mut Vec<u8>, v: [f32; 4])
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    encode::put_f32(out, v[0]);
+    encode::put_f32(out, v[1]);
+    encode::put_f32(out, v[2]);
+    encode::put_f32(out, v[3]);
+}
+
+/// One quad as the vertex shader reads it: 80 bytes.
+pub fn pack(out: &mut Vec<u8>, c: Clipped, texture: u32)
+    ensures { length out.new ≡ length out.old + 80 }
+{
+    let q = c.quad;
+    put4(out, q.rect);
+    put4(out, q.uv);
+    put4(out, c.clip);
+    encode::put_u32(out, u32::from_le_bytes(q.color));
+    encode::put_u32(out, u32::from_le_bytes(q.color_bottom));
+    encode::put_u32(out, u32::from_le_bytes(q.border_color));
+    encode::put_u32(out, texture);
+    put4(out, [q.radius, q.border, q.rotation, 0.0]);
+}
+
+/// The quad buffer's contents: whole quads, and never more than the buffer's `MAX_QUADS * 80` bytes.
+/// `present[h - 1]` says whether handle `h` has a texture; a quad with any other handle is drawn untextured.
+pub fn quad_bytes(quads: &[Clipped], present: [bool; 7]) -> Vec<u8>
+    ensures fits { length result ≤ 655360 }
+{
+    let mut data = Vec::new();
+    let mut count: usize = 0;
+    for &c in quads {
+        if count >= MAX_QUADS {
+            break;
+        }
+        let texture = c.quad.texture;
+        let known = texture >= 1 && texture <= UI_TEXTURES && present[((texture - 1) & 7) as usize % 7];
+        pack(&mut data, c, if known { texture } else { 0 });
+        count = count.wrapping_add(1);
+    }
+    data
+}
+
+impl UiPass {
+    pub fn new(gpu: &mut Gpu) -> UiPass {
+        let pipeline = gpu.id();
+        let vertex = source(b"", &[VERTEX.as_bytes()]);
+        let fragment = source(b"", &[FRAGMENT.as_bytes()]);
+        encode::pipeline(&mut gpu.out, pipeline, BLEND_ALPHA, vertex.as_slice(), fragment.as_slice());
+        let quads = gpu.id();
+        encode::buffer(&mut gpu.out, quads, 8192 * 80);
+        let uniforms = gpu.id();
+        encode::buffer(&mut gpu.out, uniforms, 256);
+        UiPass { pipeline, quads, uniforms, textures: [0; 7] }
+    }
+
+    /// Makes the texture of a handle from 1 to 7. A second call for a handle replaces the texture.
+    #[partial]
+    #[unconfined]
+    pub fn texture(&mut self, gpu: &mut Gpu, handle: u32, width: u32, height: u32, rgba: &[u8]) {
+        self.make(gpu, handle, width, height, rgba, TEXTURE_CLAMP);
+    }
+
+    /// The same, sampled without smoothing: for pixel art.
+    #[partial]
+    #[unconfined]
+    pub fn texture_nearest(&mut self, gpu: &mut Gpu, handle: u32, width: u32, height: u32, rgba: &[u8]) {
+        self.make(gpu, handle, width, height, rgba, TEXTURE_CLAMP | TEXTURE_NEAREST);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn make(&mut self, gpu: &mut Gpu, handle: u32, width: u32, height: u32, rgba: &[u8], flags: u32) {
+        if handle == 0 || handle > UI_TEXTURES {
+            return;
+        }
+        let slot = ((handle - 1) & 7) as usize;
+        if slot >= 7 {
+            return;
+        }
+        if self.textures[slot] != 0 {
+            encode::destroy(&mut gpu.out, self.textures[slot]);
+        }
+        let id = gpu.id();
+        self.textures[slot] = id;
+        encode::texture(&mut gpu.out, Texture { id, format: FORMAT_RGBA8, flags, width, height, pixels: rgba });
+        gpu.flush_if_large();
+    }
+
+    /// Changes a part of a handle's texture.
+    pub fn update(&self, gpu: &mut Gpu, handle: u32, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) {
+        if handle == 0 || handle > UI_TEXTURES {
+            return;
+        }
+        let slot = ((handle - 1) & 7) as usize;
+        if slot < 7 && self.textures[slot] != 0 {
+            encode::update_texture(&mut gpu.out, Update { id: self.textures[slot], x, y, width, height, pixels: rgba });
+        }
+    }
+
+    /// Draws the list into the current pass, which is the screen's.
+    pub fn draw(&self, gpu: &mut Gpu, list: &UiList, width: u32, height: u32) {
+        let mut present = [false; 7];
+        for i in 0..7usize {
+            present[i] = self.textures[i] != 0;
+        }
+        let data = quad_bytes(list.quads.as_slice(), present);
+        let count = ((data.len() / QUAD_BYTES) & 0xffff) as u32;
+        if count == 0 {
+            return;
+        }
+        let mut screen = Vec::new();
+        let (w, h) = (f32::from((width & 0xffff) as u16), f32::from((height & 0xffff) as u16));
+        put4(&mut screen, [w, h, 0.0, 0.0]);
+        encode::write_buffer(&mut gpu.out, self.uniforms, 0, screen.as_slice());
+        encode::write_buffer(&mut gpu.out, self.quads, 0, data.as_slice());
+        encode::bind_buffer(&mut gpu.out, Bind { kind: UNIFORM, point: 0, id: self.uniforms, offset: 0, size: 16 });
+        let size = (data.len() & 0xfff_ffff) as u32;
+        encode::bind_buffer(&mut gpu.out, Bind { kind: STORAGE, point: 3, id: self.quads, offset: 0, size });
+        for i in 0..7usize {
+            let id = self.textures[i];
+            if id != 0 {
+                encode::bind_texture(&mut gpu.out, 9u32.wrapping_add((i & 7) as u32), id);
+            }
+        }
+        encode::draw_arrays(&mut gpu.out, self.pipeline, count.wrapping_mul(6), 1);
+    }
+}

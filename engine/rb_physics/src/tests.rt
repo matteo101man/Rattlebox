@@ -1,0 +1,214 @@
+use crate::cloth::{Cloth, ClothParams};
+use crate::controller::Character;
+use crate::debris::{Body, Debris};
+use crate::geom::{Capsule, Obb, closest_between_segments, ray_box, ray_capsule, sweep_blade_box, sweep_blade_capsule};
+use rb_math::scalar::abs;
+use rb_math::scalar::sub;
+use crate::world::World;
+use rb_math::{Quat, Vec3};
+
+fn near(a: f32, b: f32) -> bool {
+    abs(sub(a, b)) < 0.01
+}
+
+fn v(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn wall() -> Obb {
+    Obb::axis_aligned(v(2.0, 1.0, 0.0), v(0.1, 1.0, 3.0))
+}
+
+#[test]
+fn segments_and_rays()
+    panics_only_if { ⊤ }
+{
+    let (a, b) = closest_between_segments(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.5, 1.0, -1.0), v(0.5, 1.0, 1.0));
+    assert!(near(a.x(), 0.5) && near(b.y(), 1.0));
+    let t = match ray_capsule(v(-2.0, 0.5, 0.0), v(1.0, 0.0, 0.0), Capsule { a: v(0.0, 0.0, 0.0), b: v(0.0, 1.0, 0.0), radius: 0.5 }) {
+        Some(t) => t,
+        None => -1.0,
+    };
+    assert!(near(t, 1.5));
+    let hit = match ray_box(v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0), wall(), 0.0) {
+        Some(hit) => (hit.t, hit.normal.x()),
+        None => (-1.0, 0.0),
+    };
+    assert!(near(hit.0, 1.9) && near(hit.1, -1.0));
+}
+
+#[test]
+fn a_fast_blade_does_not_miss()
+    panics_only_if { ⊤ }
+{
+    // The blade jumps from one side of the body to the other in one frame.
+    let body = Capsule { a: v(0.0, 0.3, 0.0), b: v(0.0, 1.5, 0.0), radius: 0.2 };
+    let hit = sweep_blade_capsule(v(-1.0, 1.0, -0.5), v(-1.0, 1.0, 0.5), v(1.0, 1.0, -0.5), v(1.0, 1.0, 0.5), body);
+    assert!(match hit {
+        Some((t, _)) => t > 0.3 && t < 0.5,
+        None => false,
+    });
+    let thin = Obb::axis_aligned(v(0.0, 1.0, 0.0), v(0.02, 1.0, 1.0));
+    let hit = sweep_blade_box(v(-1.0, 1.0, -0.5), v(-1.0, 1.0, 0.5), v(1.0, 1.0, -0.5), v(1.0, 1.0, 0.5), thin, 0.02);
+    assert!(match hit {
+        Some(_h) => true,
+        None => false,
+    });
+}
+
+#[test]
+fn a_character_slides_and_steps_up()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    world.add(wall());
+    world.add(Obb::axis_aligned(v(-2.0, 0.1, 0.0), v(0.5, 0.1, 1.0)));
+    let mut one = Character::new(v(0.0, 0.0, 0.0));
+    for _ in 0..120u32 {
+        one.advance(&world, v(0.05, 0.0, 0.01), 0.016);
+    }
+    // Stopped by the wall at x = 1.9 - radius, and it slid along it in z.
+    assert!(near(one.position.x(), 1.598));
+    assert!(one.position.z() > 1.0);
+    let mut two = Character::new(v(-0.8, 0.0, 0.0));
+    for _ in 0..24u32 {
+        two.advance(&world, v(-0.05, 0.0, 0.0), 0.016);
+    }
+    assert!(near(two.position.y(), 0.2) && two.grounded);
+    for _ in 0..50u32 {
+        two.advance(&world, v(-0.05, 0.0, 0.0), 0.016);
+    }
+    assert!(near(two.position.y(), 0.0));
+}
+
+#[test]
+fn casts_in_a_world()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    let index = world.add(wall());
+    assert!(world.blocked(v(0.0, 1.0, 0.0), v(4.0, 1.0, 0.0)));
+    let body = Capsule { a: v(0.0, 0.5, 0.0), b: v(0.0, 1.5, 0.0), radius: 0.3 };
+    let t = match world.capsule_cast(body, v(1.0, 0.0, 0.0), 5.0) {
+        Some(hit) => hit.t,
+        None => -1.0,
+    };
+    assert!(near(t, 1.6));
+    world.set_enabled(index, false);
+    assert!(!world.blocked(v(0.0, 1.0, 0.0), v(4.0, 1.0, 0.0)));
+}
+
+fn dropped() -> Debris {
+    let world = World::new();
+    let mut debris = Debris::new(8);
+    debris.spawn(Body::new(v(0.0, 0.5, 0.0), Quat::identity(), v(0.1, 0.1, 0.1), 0));
+    debris.spawn(Body::new(v(0.02, 1.0, 0.0), Quat::identity(), v(0.1, 0.1, 0.1), 0));
+    for _ in 0..600u32 {
+        debris.step(&world, 1.0 / 60.0);
+    }
+    debris
+}
+
+fn heights(debris: &Debris) -> (f32, f32) {
+    let mut low: f32 = 9.0;
+    let mut high: f32 = 0.0;
+    for b in debris.bodies.as_slice() {
+        low = low.min(b.position.y());
+        high = high.max(b.position.y());
+    }
+    (low, high)
+}
+
+#[test]
+fn debris_sleeps()
+    panics_only_if { ⊤ }
+{
+    assert!(dropped().sleeping() == 2);
+}
+
+#[test]
+fn debris_rests_on_the_floor()
+    panics_only_if { ⊤ }
+{
+    let (low, _) = heights(&dropped());
+    assert!(low > 0.08);
+    assert!(low < 0.12);
+}
+
+#[test]
+fn debris_piles_up()
+    panics_only_if { ⊤ }
+{
+    let (_, high) = heights(&dropped());
+    assert!(high > 0.24);
+    assert!(high < 0.34);
+}
+
+#[test]
+fn paper_holds_and_a_blade_cuts_it()
+    panics_only_if { ⊤ }
+{
+    let mut paper = Cloth::sheet(v(-0.5, 2.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, -1.0, 0.0), 9, 9, true, ClothParams::paper());
+    for _ in 0..120u32 {
+        paper.step(&[]);
+    }
+    assert!(paper.torn() == 0);
+    let cut = paper.slash(v(-0.4, 1.5, -0.5), v(-0.4, 1.5, 0.5), v(0.4, 1.5, -0.5), v(0.4, 1.5, 0.5));
+    assert!(cut > 5);
+}
+
+#[test]
+fn a_limp_body_settles_on_a_table_and_the_floor()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    world.add(Obb::axis_aligned(v(0.0, 0.2, 0.0), v(0.3, 0.2, 0.3)));
+    let mut doll = crate::ragdoll::Ragdoll::new();
+    doll.node(v(0.0, 1.2, 0.0), Vec3::zero(), 0.1);
+    doll.node(v(0.8, 1.2, 0.0), Vec3::zero(), 0.1);
+    doll.tie(0, 1, 1.0, 1.0);
+    for _ in 0..400u32 {
+        doll.step(&world);
+    }
+    assert!(doll.asleep);
+    let (a, b) = match (doll.nodes.first(), doll.nodes.get(1)) {
+        (Some(a), Some(b)) => (a.position, b.position),
+        _ => (Vec3::zero(), Vec3::zero()),
+    };
+    assert!(near(a.y(), 0.5));
+    assert!(b.y() > 0.08);
+    assert!(near((a - b).length(), 0.8));
+}
+
+#[test]
+fn a_walker_pushes_debris_out_of_the_way()
+    panics_only_if { ⊤ }
+{
+    let mut debris = Debris::new(4);
+    debris.spawn(Body::new(v(0.1, 0.1, 0.0), Quat::identity(), v(0.05, 0.05, 0.05), 0));
+    let body = Capsule { a: v(0.0, 0.3, 0.0), b: v(0.0, 1.5, 0.0), radius: 0.3 };
+    assert!(debris.shove(body, v(1.5, 0.0, 0.0)) == 1);
+    let world = World::new();
+    for _ in 0..30u32 {
+        debris.step(&world, 1.0 / 60.0);
+    }
+    assert!(match debris.bodies.first() {
+        Some(b) => b.position.x() > 0.3,
+        None => false,
+    });
+}
+
+#[test]
+fn a_walker_climbs_out_of_the_garden()
+    panics_only_if { ⊤ }
+{
+    let mut world = World::new();
+    world.set_ground(-0.5);
+    world.add(Obb::axis_aligned(v(3.0, -0.25, 0.0), v(2.0, 0.25, 2.0)));
+    let mut walker = Character::new(v(0.0, -0.5, 0.0));
+    for _ in 0..180u32 {
+        walker.advance(&world, v(0.02, 0.0, 0.0), 1.0 / 60.0);
+    }
+    assert!(walker.position.x() > 2.0);
+    assert!(near(walker.position.y(), 0.0));
+}

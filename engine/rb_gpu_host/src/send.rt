@@ -1,0 +1,66 @@
+//! Writing replies. A client that has gone ends the host.
+
+use rb_gpu::encode::{put_bytes, put_u32};
+use rb_gpu::reply::{ERROR, FRAME, HELLO, PIXELS};
+use rb_gpu::Refusal;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+
+#[partial]
+#[unconfined]
+fn send(stream: &mut UnixStream, kind: u32, first: &[u8], rest: &[u8]) {
+    let mut head = Vec::new();
+    put_u32(&mut head, kind);
+    let length = first.len().saturating_add(rest.len());
+    put_u32(&mut head, (length & 0x7fff_ffff) as u32);
+    put_bytes(&mut head, first);
+    if stream.write_all(head.as_slice()).is_err() || stream.write_all(rest).is_err() {
+        eprintln!("rb_gpu_host: the client has gone");
+        std::process::exit(1);
+    }
+}
+
+pub fn refusal(why: Refusal) -> &'static [u8] {
+    match why {
+        Refusal::BadId => b"bad id",
+        Refusal::InUse => b"id in use",
+        Refusal::BadSize => b"bad size",
+        Refusal::BadValue => b"bad value",
+        Refusal::NotOpen => b"not open",
+        Refusal::AlreadyOpen => b"already open",
+        Refusal::Dead => b"a resource that is not live, or of the wrong kind",
+        Refusal::OutOfRange => b"out of range",
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn hello(stream: &mut UnixStream, text: &[u8]) {
+    send(stream, HELLO, &[], text);
+}
+
+#[partial]
+#[unconfined]
+pub fn frame(stream: &mut UnixStream, records: &Vec<u8>) {
+    send(stream, FRAME, &[], records.as_slice());
+}
+
+#[partial]
+#[unconfined]
+pub fn pixels(stream: &mut UnixStream, width: u32, height: u32, rgba: &[u8]) {
+    let mut size = Vec::new();
+    put_u32(&mut size, width);
+    put_u32(&mut size, height);
+    send(stream, PIXELS, size.as_slice(), rgba);
+}
+
+#[partial]
+#[unconfined]
+pub fn error(stream: &mut UnixStream, code: u32, opcode: u32, number: u32, text: &[u8]) {
+    let mut head = Vec::new();
+    put_u32(&mut head, code);
+    put_u32(&mut head, opcode);
+    put_u32(&mut head, number);
+    eprintln!("rb_gpu_host: error {} at command {} (opcode {})", code, number, opcode);
+    send(stream, ERROR, head.as_slice(), text);
+}

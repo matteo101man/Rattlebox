@@ -1,0 +1,91 @@
+//! A one-line text field: typed characters, a cursor, and the editing keys.
+
+use crate::event;
+use crate::state::InputState;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct TextField {
+    /// Unicode code points.
+    pub chars: Vec<u32>,
+    pub cursor: usize,
+    pub most: usize,
+}
+
+impl TextField {
+    pub fn new(most: usize) -> TextField {
+        TextField { chars: Vec::new(), cursor: 0, most }
+    }
+
+    /// Puts a character before the cursor, if there is room.
+    fn insert(&mut self, c: u32) {
+        let n = self.chars.len();
+        if n >= self.most || n >= 4096 {
+            return;
+        }
+        let at = self.cursor.min(n);
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i <= n {
+            if i == at {
+                out.push(c);
+            }
+            if let Some(&old) = self.chars.get(i) {
+                out.push(old);
+            }
+            i = i.saturating_add(1);
+        }
+        self.chars = out;
+        self.cursor = at.saturating_add(1);
+    }
+
+    fn delete_at(&mut self, at: usize) {
+        let n = self.chars.len();
+        if at >= n {
+            return;
+        }
+        let mut i = at;
+        while i < n {
+            let following = match self.chars.get(i.saturating_add(1)) {
+                Some(&c) => c,
+                None => 0,
+            };
+            if let Some(slot) = self.chars.get_mut(i) {
+                *slot = following;
+            }
+            i = i.saturating_add(1);
+        }
+        self.chars.truncate(n.saturating_sub(1));
+    }
+
+    /// Applies one frame's input. Returns true where Enter was pressed.
+    pub fn update(&mut self, input: &InputState) -> bool {
+        let mut i: usize = 0;
+        while i < input.typed.len() {
+            if let Some(&c) = input.typed.get(i) {
+                self.insert(c);
+            }
+            i = i.saturating_add(1);
+        }
+        if input.pressed(event::BACKSPACE) && self.cursor > 0 {
+            self.cursor = self.cursor.saturating_sub(1);
+            self.delete_at(self.cursor);
+        }
+        if input.pressed(event::DELETE) {
+            self.delete_at(self.cursor);
+        }
+        if input.pressed(event::LEFT) {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        if input.pressed(event::RIGHT) {
+            self.cursor = self.cursor.saturating_add(1).min(self.chars.len());
+        }
+        if input.pressed(event::HOME) {
+            self.cursor = 0;
+        }
+        if input.pressed(event::END) {
+            self.cursor = self.chars.len();
+        }
+        input.pressed(event::ENTER)
+    }
+}

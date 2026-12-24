@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_scene",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_ecs",
+        "//rb_reflect",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_scene_test",
+    size = "small",
+    crate = ":rb_scene",
+)

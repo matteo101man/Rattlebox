@@ -1,0 +1,20 @@
+use crate as rb_fuzzy;
+use rb_fuzzy::{matching, search};
+
+#[test]
+fn letters_in_order_match() panics_only_if { ⊤ } {
+    let Some(hit) = matching("pl", "Player Light") else { panic!("match") };
+    assert!(hit.places.len() == 2);
+    assert!(matching("lp", "plain").is_none());
+    assert!(matching("", "anything").is_some() && matching("aa", "a").is_none());
+}
+
+#[test]
+fn the_best_match_comes_first() panics_only_if { ⊤ } {
+    let names = ["spawn_enemy", "spawn_player", "set_palette", "despawn"];
+    let hits = search("spl", &names, 10);
+    let Some(first) = hits.as_slice().get(0) else { panic!("hit") };
+    // Two letters at word starts beat two letters next to each other.
+    assert!(first.index == 2);
+    assert!(search("sp", &names, 2).len() == 2 && search("zz", &names, 2).len() == 0);
+}

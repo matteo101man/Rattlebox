@@ -1,0 +1,122 @@
+use super::*;
+use crate::encode;
+use std::vec::Vec;
+
+#[test]
+fn open_round_trips()
+    panics_only_if { ⊤ }
+{
+    let mut out = Vec::new();
+    encode::open(&mut out, 77, 640, 480);
+    match decode(out.as_slice()) {
+        Ok((Command::Open(window, width, height), used)) => {
+            assert!(window == 77 && width == 640 && height == 480 && used == 20);
+        }
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn refuses_junk()
+    panics_only_if { ⊤ }
+{
+    assert!(decode(&[]).is_err());
+    assert!(decode(&[99, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    assert!(decode(&[1, 0, 0, 0, 255, 255, 255, 255]).is_err());
+}
+
+#[test]
+fn refuses_before_open()
+    panics_only_if { ⊤ }
+{
+    let mut resources = Resources::new();
+    assert!(resources.accept(Command::Present(0)).is_err());
+}
+
+fn opened() -> Resources
+    panics_only_if { ⊤ }
+{
+    let mut r = Resources::new();
+    assert!(r.accept(Command::Open(1, 64, 64)).is_ok());
+    r
+}
+
+/// A mesh of one triangle: 3 static vertices and the indices 0, 1, 2.
+fn triangle(r: &mut Resources, id: u32, last: u8) -> bool
+    panics_only_if { ⊤ }
+{
+    let vertices = [0u8; 168];
+    let indices = [0u8, 0, 0, 0, 1, 0, 0, 0, last, 0, 0, 0];
+    r.accept(Command::Mesh(id, STATIC_VERTEX, &vertices, &indices)).is_ok()
+}
+
+#[test]
+fn draws_stay_in_their_mesh()
+    panics_only_if { ⊤ }
+{
+    let mut r = opened();
+    assert!(!triangle(&mut r, 2, 3));
+    assert!(triangle(&mut r, 2, 2));
+    assert!(!triangle(&mut r, 2, 2));
+    assert!(r.accept(Command::Pipeline(3, 0, b"v", b"f")).is_ok());
+    let d = Draw { pipeline: 3, mesh: 2, first: 0, count: 3, instances: 1, base_instance: 0 };
+    assert!(r.accept(Command::Draw(d)).is_ok());
+    assert!(r.accept(Command::Draw(Draw { first: 1, ..d })).is_err());
+    assert!(r.accept(Command::Draw(Draw { mesh: 3, ..d })).is_err());
+    assert!(r.accept(Command::Draw(Draw { pipeline: 2, ..d })).is_err());
+    let good = [3u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let bad = [3u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    assert!(r.accept(Command::DrawList(3, 2, &good)).is_ok());
+    assert!(r.accept(Command::DrawList(3, 2, &bad)).is_err());
+    assert!(r.accept(Command::Destroy(2)).is_ok());
+    assert!(r.accept(Command::Draw(d)).is_err());
+    assert!(r.accept(Command::Destroy(2)).is_err());
+}
+
+#[test]
+fn writes_stay_in_their_buffer()
+    panics_only_if { ⊤ }
+{
+    let mut r = opened();
+    assert!(r.accept(Command::Buffer(5, 512)).is_ok());
+    assert!(r.accept(Command::WriteBuffer(5, 508, &[0; 4])).is_ok());
+    assert!(r.accept(Command::WriteBuffer(5, 509, &[0; 4])).is_err());
+    assert!(r.accept(Command::WriteBuffer(6, 0, &[0; 4])).is_err());
+    let b = Bind { kind: UNIFORM, point: 0, id: 5, offset: 256, size: 256 };
+    assert!(r.accept(Command::BindBuffer(b)).is_ok());
+    assert!(r.accept(Command::BindBuffer(Bind { size: 257, ..b })).is_err());
+}
+
+#[test]
+fn textures_and_passes()
+    panics_only_if { ⊤ }
+{
+    let mut r = opened();
+    let pixels = [0u8; 16];
+    let t = Texture { id: 2, format: FORMAT_RGBA8, flags: 0, width: 2, height: 2, pixels: &pixels };
+    assert!(r.accept(Command::Texture(t)).is_ok());
+    assert!(r.accept(Command::Texture(Texture { id: 3, width: 3, ..t })).is_err());
+    let u = Update { id: 2, x: 1, y: 1, width: 1, height: 1, pixels: &[0; 4] };
+    assert!(r.accept(Command::UpdateTexture(u)).is_ok());
+    assert!(r.accept(Command::UpdateTexture(Update { x: 2, ..u })).is_err());
+    assert!(r.accept(Command::BindTexture(0, 2)).is_ok());
+    assert!(r.accept(Command::BindTexture(0, 3)).is_err());
+    let shadow = Target { id: 4, format: FORMAT_DEPTH32F, kind: KIND_CUBES, flags: TARGET_COMPARE, width: 64, height: 64, layers: 2, samples: 1 };
+    assert!(r.accept(Command::Target(shadow)).is_ok());
+    let pass = Pass { flags: PASS_CLEAR_DEPTH, color: 0, depth: 4, color_layer: 0, depth_layer: 11, clear: [0; 4] };
+    assert!(r.accept(Command::BeginPass(pass)).is_ok());
+    assert!(r.accept(Command::BeginPass(Pass { depth_layer: 12, ..pass })).is_err());
+    assert!(r.accept(Command::BeginPass(Pass { depth: 2, ..pass })).is_err());
+}
+
+#[test]
+fn replies_decode()
+    panics_only_if { ⊤ }
+{
+    let bytes = [3u8, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 8, 7, 6];
+    match decode_reply(&bytes) {
+        Some((Reply::Pixels(w, h, rgba), used)) => assert!(w == 1 && h == 1 && rgba.len() == 4 && used == 20),
+        _ => assert!(false),
+    }
+    assert!(decode_reply(&bytes[..19]).is_none());
+}

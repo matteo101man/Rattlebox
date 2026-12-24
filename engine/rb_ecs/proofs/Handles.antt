@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Handles ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_ecs.specs use Stale
+from RattleGenerated.Prelude use length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, refl, ◌∷◌, ◌++◌, []
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_set_other, at_set_same
+from native.List use get_elem?, set
+from std.List use List
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Appending a slot keeps every stale handle stale.
+pub stale_append : (generations : List ℕ) (value index generation : ℕ)
+    → Stale generations index generation → Stale (generations ++ [ value ]) index generation
+stale_append generations value index generation stale =
+    (stale.0, at_front generations [ value ] index (at_bound generations index stale.1) ∙ stale.1, stale.2)
+
+-- Raising one slot keeps every stale handle stale, and makes the handle of that slot's last generation stale.
+pub stale_raise : (generations : List ℕ) (at before after index generation : ℕ)
+    → get_elem? generations at ≡ some before
+    → before < after
+    → Stale generations index generation → Stale (set generations at after) index generation
+stale_raise generations at before after index generation is raised stale =
+    let cases : (index ≡ at) ⊎ (index ≢ at) = grind in
+    elim cases
+      [ inl same ↦
+          let found : get_elem? generations at ≡ some stale.0 = ap (get_elem? generations) (sym same) ∙ stale.1 in
+          let equal : stale.0 ≡ before = grind only (found, is) in
+          let below : generation < after = omega only (equal, raised, stale.2) in
+          let written : get_elem? (set generations at after) at ≡ some after
+              = at_set_same generations at after (at_bound generations at is) in
+          (after, ap (get_elem? (set generations at after)) same ∙ written, below)
+      | inr other ↦ (stale.0, at_set_other generations at index after other ∙ stale.1, stale.2) ]

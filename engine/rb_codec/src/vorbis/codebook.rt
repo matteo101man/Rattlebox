@@ -1,0 +1,272 @@
+//! Codebooks: Huffman codes, and for some of them a vector for each entry.
+
+use std::vec::Vec;
+
+use core::num::MaybeNan;
+
+use super::bits::{Bits, ilog};
+use crate::Error;
+
+pub type R = MaybeNan<f32>;
+
+pub fn r(x: f32) -> R {
+    MaybeNan::<f32>::new(x)
+}
+
+/// Marks a child that is an entry rather than another node.
+const LEAF: u32 = 0x8000_0000;
+/// No child.
+const NONE: u32 = 0;
+
+#[derive(Drop)]
+pub struct Book {
+    pub dimensions: usize,
+    pub entries: usize,
+    /// Two children for each node; node 0 is the root.
+    tree: Vec<u32>,
+    /// `entries * dimensions` values, or empty for a book without vectors.
+    pub vectors: Vec<R>,
+}
+
+const MAX_ENTRIES: usize = 1 << 16;
+const MAX_DIMENSIONS: usize = 256;
+const MAX_VALUES: usize = 1 << 20;
+
+impl Book {
+    /// Reads one code and gives its entry.
+    pub fn decode(&self, bits: &mut Bits<'_>) -> Result<usize, Error> {
+        let mut node = 0usize;
+        for _ in 0..33 {
+            let side = bits.read(1)? as usize & 1;
+            let Some(&child) = self.tree.get(node.saturating_mul(2).saturating_add(side)) else {
+                return Err(Error::Invalid)
+            };
+            if child & LEAF != 0 {
+                return Ok((child & !LEAF) as usize);
+            }
+            if child == NONE {
+                return Err(Error::Invalid);
+            }
+            node = child as usize;
+        }
+        Err(Error::Invalid)
+    }
+
+    /// The vector of `entry`.
+    pub fn vector(&self, entry: usize) -> Result<&[R], Error> {
+        let start = entry.saturating_mul(self.dimensions);
+        match self.vectors.get(start..start.saturating_add(self.dimensions)) {
+            Some(v) => {
+                if self.vectors.len() == 0 {
+                    Err(Error::Invalid)
+                } else {
+                    Ok(v)
+                }
+            }
+            None => Err(Error::Invalid),
+        }
+    }
+}
+
+fn set(tree: &mut Vec<u32>, i: usize, v: u32) {
+    if let Some(slot) = tree.get_mut(i) {
+        *slot = v;
+    }
+}
+
+/// Gives each entry, in order, the lowest code of its length that is still free, and puts it in the tree.
+fn tree(lengths: &[u8]) -> Result<Vec<u32>, Error> {
+    let mut marker = [0u32; 33];
+    let mut tree: Vec<u32> = Vec::new();
+    tree.push(NONE);
+    tree.push(NONE);
+    let mut used = 0usize;
+    let mut last = 0usize;
+    for (entry, &length) in lengths.iter().enumerate() {
+        let length = length as usize;
+        if length == 0 || length > 32 {
+            continue;
+        }
+        used = used.saturating_add(1);
+        last = entry;
+        let mut code = match marker.get(length) {
+            Some(&c) => c,
+            None => return Err(Error::Invalid),
+        };
+        if length < 32 && (code >> (length & 31)) != 0 {
+            return Err(Error::Invalid);
+        }
+        // Into the tree, high bit first.
+        let mut node = 0usize;
+        for depth in 0..length {
+            let side = ((code >> (length.saturating_sub(1).saturating_sub(depth) & 31)) & 1) as usize;
+            let slot = node.saturating_mul(2).saturating_add(side);
+            let Some(&child) = tree.get(slot) else { return Err(Error::Invalid) };
+            if depth.saturating_add(1) == length {
+                if child != NONE {
+                    return Err(Error::Invalid);
+                }
+                set(&mut tree, slot, LEAF | (entry & 0xffff) as u32);
+            } else if child == NONE {
+                let next = tree.len() / 2;
+                tree.push(NONE);
+                tree.push(NONE);
+                set(&mut tree, slot, (next & 0x3fff_ffff) as u32);
+                node = next;
+            } else {
+                if child & LEAF != 0 {
+                    return Err(Error::Invalid);
+                }
+                node = child as usize;
+            }
+        }
+        // Move the marks of this length and of the lengths around it past the code.
+        let mut j = length;
+        while j > 0 {
+            let m = marker.get(j).copied().unwrap_or(0);
+            if m & 1 != 0 {
+                let above = marker.get(j.saturating_sub(1)).copied().unwrap_or(0);
+                if let Some(slot) = marker.get_mut(j) {
+                    *slot = if j == 1 { m.wrapping_add(1) } else { above << 1 };
+                }
+                break;
+            }
+            if let Some(slot) = marker.get_mut(j) {
+                *slot = m.wrapping_add(1);
+            }
+            j = j.saturating_sub(1);
+        }
+        for j in length.saturating_add(1)..33 {
+            let m = marker.get(j).copied().unwrap_or(0);
+            if (m >> 1) != code {
+                break;
+            }
+            code = m;
+            let above = marker.get(j.saturating_sub(1)).copied().unwrap_or(0);
+            if let Some(slot) = marker.get_mut(j) {
+                *slot = above << 1;
+            }
+        }
+    }
+    // A book of one entry is read with one bit, whatever that bit is.
+    if used == 1 {
+        let leaf = LEAF | (last & 0xffff) as u32;
+        set(&mut tree, 0, leaf);
+        set(&mut tree, 1, leaf);
+    }
+    Ok(tree)
+}
+
+/// Vorbis's own 32-bit float: 21 bits of mantissa, 10 of exponent.
+fn unpack(x: u32) -> R {
+    let low = (x & 0xffff) as u16;
+    let high = ((x >> 16) & 0x1f) as u16;
+    let mantissa = r(f32::from(high)) * r(65536.0) + r(f32::from(low));
+    let exponent = ((x >> 21) & 0x3ff) as u16;
+    let scale = r((r(f32::from(exponent)) - r(788.0)).plain().exp2());
+    let v = mantissa * scale;
+    if x & 0x8000_0000 != 0 { r(0.0) - v } else { v }
+}
+
+trait Plain {
+    fn plain(self) -> f32;
+}
+
+impl Plain for R {
+    fn plain(self) -> f32 {
+        f32::from_bits(self.to_bits())
+    }
+}
+
+/// The largest `v` with `v ^ dimensions <= entries`.
+fn lookup1_values(entries: usize, dimensions: usize) -> usize {
+    let mut v = 0usize;
+    while v < entries {
+        let next = v.saturating_add(1);
+        let mut power = 1usize;
+        for _ in 0..dimensions {
+            power = power.saturating_mul(next);
+            if power > entries {
+                return v;
+            }
+        }
+        v = next;
+    }
+    v
+}
+
+pub fn read(bits: &mut Bits<'_>) -> Result<Book, Error> {
+    if bits.read(24)? != 0x564342 {
+        return Err(Error::Invalid);
+    }
+    let dimensions = bits.count(16)?;
+    let entries = bits.count(24)?;
+    if dimensions == 0 || dimensions > MAX_DIMENSIONS || entries == 0 || entries > MAX_ENTRIES {
+        return Err(Error::Unsupported);
+    }
+    let mut lengths: Vec<u8> = Vec::with_capacity(entries.min(MAX_ENTRIES));
+    if bits.bit()? {
+        let mut length = bits.read(5)?.wrapping_add(1);
+        while lengths.len() < entries {
+            let left = entries.saturating_sub(lengths.len());
+            let number = bits.count(ilog((left & 0xff_ffff) as u32))?;
+            if number > left || length > 32 {
+                return Err(Error::Invalid);
+            }
+            for _ in 0..number {
+                lengths.push((length & 0x3f) as u8);
+            }
+            length = length.wrapping_add(1);
+        }
+    } else {
+        let sparse = bits.bit()?;
+        for _ in 0..entries {
+            if sparse && !bits.bit()? {
+                lengths.push(0);
+            } else {
+                lengths.push(((bits.read(5)? & 0x1f) as u8).wrapping_add(1));
+            }
+        }
+    }
+    let tree = tree(&lengths)?;
+    let kind = bits.read(4)?;
+    let mut vectors: Vec<R> = Vec::new();
+    if kind == 1 || kind == 2 {
+        let low = unpack(bits.read(32)?);
+        let delta = unpack(bits.read(32)?);
+        let width = bits.read(4)?.wrapping_add(1);
+        let sequence = bits.bit()?;
+        let size = entries.saturating_mul(dimensions);
+        if size > MAX_VALUES {
+            return Err(Error::Unsupported);
+        }
+        let count = if kind == 1 { lookup1_values(entries, dimensions) } else { size };
+        let mut values: Vec<R> = Vec::with_capacity(count.min(MAX_VALUES));
+        for _ in 0..count {
+            let v = bits.read(width)?;
+            values.push(r(f32::from((v & 0xffff) as u16)) * delta + low);
+        }
+        vectors = Vec::with_capacity(size.min(MAX_VALUES));
+        for entry in 0..entries {
+            let mut last = r(0.0);
+            let mut divisor = 1usize;
+            for i in 0..dimensions {
+                let at = if kind == 1 {
+                    (entry / divisor.max(1)) % count.max(1)
+                } else {
+                    entry.saturating_mul(dimensions).saturating_add(i)
+                };
+                let Some(&value) = values.get(at) else { return Err(Error::Invalid) };
+                let v = value + last;
+                if sequence {
+                    last = v;
+                }
+                vectors.push(v);
+                divisor = divisor.saturating_mul(count.max(1));
+            }
+        }
+    } else if kind != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(Book { dimensions, entries, tree, vectors })
+}

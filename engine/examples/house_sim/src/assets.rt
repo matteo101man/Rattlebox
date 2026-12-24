@@ -1,0 +1,205 @@
+//! The animation system on the real files.
+
+use rb_anim::bind::rebind;
+use rb_anim::manifest::{LOGICAL, Manifest};
+use rb_anim::pose::{Model, Skeleton, Transform, model_space, palette, same_name};
+use rb_anim::sample::sample;
+use rb_asset::characters::Characters;
+use rb_data::Model as Glb;
+use rb_duel::character::{Rig, same_table, table_from};
+use rb_combat::Table;
+use rb_math::Vec3;
+use rb_math::scalar::{add, div, mul, of_u32, sub, to_u32};
+
+/// Clips in which the left hand is off the hilt by design (validate.py).
+const ONE_HANDED: [&str; 7] = ["idle_sheathed", "draw", "sheathe", "stagger", "death_front", "death_back", "victory"];
+
+/// Speed along x and z of the in-place walk clips, the stance share, and validation.txt's mean and max slip.
+const LOCOMOTION: [(&str, f32, f32, f32, f32, f32); 5] = [
+    ("walk_f", 0.0, 1.30, 0.60, 0.027, 0.088),
+    ("walk_b", 0.0, -1.10, 0.60, 0.015, 0.078),
+    ("strafe_l", 1.00, 0.0, 0.60, 0.018, 0.092),
+    ("strafe_r", -1.00, 0.0, 0.60, 0.018, 0.092),
+    ("run_f", 0.0, 4.0, 0.30, 0.074, 0.365),
+];
+
+/// A phase below 2, brought below 1.
+fn turn(x: f32) -> f32 {
+    if x >= 1.0 { sub(x, 1.0) } else { x }
+}
+
+#[unconfined]
+#[partial]
+fn fail(failures: &mut u32, what: &str) {
+    println!("  FAIL {what}");
+    *failures = failures.saturating_add(1);
+}
+
+#[unconfined]
+#[partial]
+fn pose_at(rig: &Rig, clip: usize, time: f32, pose: &mut Vec<Transform>, models: &mut Vec<Model>) {
+    pose.clear();
+    for t in rig.skeleton.rest.iter() {
+        pose.push(*t);
+    }
+    if let Some(clip) = rig.clips.get(clip) {
+        sample(clip, time, false, pose.as_mut_slice());
+    }
+    model_space(&rig.skeleton, pose.as_slice(), models);
+}
+
+fn at(models: &[Model], joint: usize) -> Model {
+    match models.get(joint) {
+        Some(&m) => m,
+        None => Model::identity(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn find(rig: &Rig, name: &str) -> usize {
+    rig.skeleton.find(name).expect("joint")
+}
+
+#[unconfined]
+#[partial]
+fn local(of: Model, world: Vec3) -> Vec3 {
+    of.rotation.conjugate().rotate(world - of.position)
+}
+
+#[unconfined]
+#[partial]
+fn is_named(name: &[u8], list: &[&str]) -> bool {
+    list.iter().any(|n| same_name(name, n.as_bytes()))
+}
+
+#[unconfined]
+#[partial]
+pub fn check(label: &str, character: &Glb, animations: &Glb, data: &Characters) -> u32 {
+    let mut failures: u32 = 0;
+    let rig = Rig::new(character, animations, data);
+    println!("{label}: {} joints, {} clips, {} hurt capsules", rig.skeleton.names.len(), rig.clips.len(), rig.capsules.len());
+    let manifest = Manifest::new(rig.clips.as_slice(), &[]);
+    for entry in LOGICAL.iter() {
+        let name = entry.0;
+        let have = rig.clips.iter().any(|c| same_name(c.name.as_slice(), name.as_bytes()));
+        if !have {
+            fail(&mut failures, &format!("no clip {name}"));
+        }
+        if manifest.clip(name).is_none() {
+            fail(&mut failures, &format!("manifest has nothing for {name}"));
+        }
+    }
+    let _ = Skeleton::from_nodes(character.nodes.as_slice());
+
+    let mut pose: Vec<Transform> = Vec::new();
+    let mut models: Vec<Model> = Vec::new();
+    let mut matrices: Vec<[f32; 16]> = Vec::new();
+
+    // Where the weapon sits in each hand, from the rest pose.
+    for t in rig.skeleton.rest.iter() {
+        pose.push(*t);
+    }
+    model_space(&rig.skeleton, pose.as_slice(), &mut models);
+    let (hand_r, hand_l) = (find(&rig, "hand_r"), find(&rig, "hand_l"));
+    let right_local = local(at(&models, hand_r), at(&models, rig.hand_right).position);
+    let left_local = local(at(&models, hand_l), at(&models, rig.hand_left).position);
+
+    let mut frames_checked: u32 = 0;
+    let (mut worst_right, mut worst_left, mut worst_loop) = (0.0f32, 0.0f32, 0.0f32);
+    for c in 0..rig.clips.len() {
+        let Some(clip) = rig.clips.get(c) else { continue };
+        let name = clip.name.as_slice();
+        let duration = clip.duration;
+        let frames = to_u32(add(mul(duration, 30.0), 0.5));
+        let info = data.clips.iter().find(|i| same_name(i.name.as_slice(), name)).expect("clip data");
+        for f in 0..=frames {
+            let time = div(of_u32(f), 30.0);
+            pose_at(&rig, c, time, &mut pose, &mut models);
+            for skin in character.skins.iter() {
+                palette(models.as_slice(), skin, &mut matrices);
+                if matrices.iter().any(|m| m.iter().any(|v| !v.is_finite())) {
+                    fail(&mut failures, &format!("palette not finite in {}", String::from_utf8_lossy(name)));
+                }
+            }
+            frames_checked = frames_checked.saturating_add(1);
+            let sword = at(&models, rig.hand_right);
+            let gripping = if same_name(name, b"idle_sheathed") {
+                false
+            } else if same_name(name, b"draw") {
+                time >= add(div(of_u32(rig.table.draw_in_hand), 60.0), 0.01)
+            } else if same_name(name, b"sheathe") {
+                time < sub(div(of_u32(rig.table.sheathe_away), 60.0), 0.01)
+            } else {
+                true
+            };
+            if gripping {
+                worst_right = worst_right.max((at(&models, hand_r).point(right_local) - sword.position).length());
+            }
+            if !is_named(name, &ONE_HANDED) {
+                worst_left = worst_left.max((at(&models, hand_l).point(left_local) - sword.point(rig.left_grip)).length());
+            }
+        }
+        if info.looping {
+            pose_at(&rig, c, 0.0, &mut pose, &mut models);
+            let first: Vec<Model> = models.iter().copied().collect();
+            pose_at(&rig, c, duration, &mut pose, &mut models);
+            for (a, b) in first.iter().zip(models.iter()) {
+                worst_loop = worst_loop.max((a.position - b.position).length());
+            }
+        }
+    }
+    println!(
+        "  {frames_checked} frames, palettes of {} skin(s); hilt off right hand {:.1} mm, left {:.1} mm; loop gap {:.2} mm",
+        character.skins.len(),
+        mul(worst_right, 1000.0),
+        mul(worst_left, 1000.0),
+        mul(worst_loop, 1000.0)
+    );
+    if worst_right > 0.012 || worst_left > 0.015 {
+        fail(&mut failures, "a hand leaves the hilt");
+    }
+    if worst_loop > 0.003 {
+        fail(&mut failures, "a loop does not close");
+    }
+
+    let toes = [(find(&rig, "toe_r"), 0.0f32), (find(&rig, "toe_l"), 0.5f32)];
+    for &(clip_name, vx, vz, duty, mean_wanted, max_wanted) in LOCOMOTION.iter() {
+        let c = rig.clips.iter().position(|c| same_name(c.name.as_slice(), clip_name.as_bytes())).expect("walk clip");
+        let duration = match rig.clips.get(c) {
+            Some(clip) => clip.duration,
+            None => 0.0,
+        };
+        let frames = to_u32(add(mul(duration, 30.0), 0.5));
+        let (mut sum, mut count, mut max) = (0.0f32, 0u32, 0.0f32);
+        for &(toe, phase) in toes.iter() {
+            for f in 0..frames {
+                let p0 = turn(add(div(of_u32(f), of_u32(frames)), phase));
+                let p1 = turn(add(div(of_u32(f.saturating_add(1)), of_u32(frames)), phase));
+                if p0 < sub(duty, 1.0e-6) && p1 <= add(duty, 1.0e-6) && p1 > p0 {
+                    pose_at(&rig, c, div(of_u32(f), 30.0), &mut pose, &mut models);
+                    let from = at(&models, toe).position;
+                    pose_at(&rig, c, div(of_u32(f.saturating_add(1)), 30.0), &mut pose, &mut models);
+                    let to = at(&models, toe).position;
+                    let moved = (to - from).scale(30.0) + Vec3::new(vx, 0.0, vz);
+                    let slip = Vec3::new(moved.x(), 0.0, moved.z()).length();
+                    sum = add(sum, slip);
+                    count = count.saturating_add(1);
+                    max = max.max(slip);
+                }
+            }
+        }
+        let mean = div(sum, of_u32(count.max(1)));
+        println!("  foot slip {clip_name}: mean {mean:.3} max {max:.3} m/s (validation.txt {mean_wanted:.3} / {max_wanted:.3})");
+        if count == 0 || mean > add(mean_wanted, 0.01) || max > add(max_wanted, 0.04) {
+            fail(&mut failures, &format!("foot slip of {clip_name}"));
+        }
+    }
+
+    if same_table(table_from(data), Table::builtin()) {
+        println!("  timings from characters.json agree with the built-in table");
+    } else {
+        fail(&mut failures, "timings from characters.json differ from the built-in table");
+    }
+    failures
+}

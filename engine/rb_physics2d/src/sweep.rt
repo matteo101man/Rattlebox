@@ -1,0 +1,95 @@
+use rb_math::scalar::{add, div, mul, neg, sub};
+
+use crate::shape::{Circle, Rect, Vector, dot, minus, unit};
+
+/// Where a motion first touches: after `time` of it (0 to 1), on a surface with this unit normal.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub time: f32,
+    pub normal: Vector,
+}
+
+/// The times at which one axis of a moving point enters and leaves the slab -half..half.
+fn slab(at: f32, motion: f32, half: f32) -> Option<(f32, f32)> {
+    if motion == 0.0 {
+        return if at > neg(half) && at < half { Some((f32::NEG_INFINITY, f32::INFINITY)) } else { None };
+    }
+    let a = div(sub(neg(half), at), motion);
+    let b = div(sub(half, at), motion);
+    Some(if a < b { (a, b) } else { (b, a) })
+}
+
+/// A point that moves by `motion` against a box.
+pub fn sweep_point_rect(from: Vector, motion: Vector, target: Rect) -> Option<Hit> {
+    let d = minus(from, target.center);
+    let (enter_x, leave_x) = slab(d[0], motion[0], target.half[0])?;
+    let (enter_y, leave_y) = slab(d[1], motion[1], target.half[1])?;
+    let enter = if enter_x > enter_y { enter_x } else { enter_y };
+    let leave = if leave_x < leave_y { leave_x } else { leave_y };
+    if !(enter < leave && enter >= 0.0 && enter <= 1.0) {
+        return None;
+    }
+    let normal = if enter_x > enter_y {
+        [if motion[0] > 0.0 { neg(1.0) } else { 1.0 }, 0.0]
+    } else {
+        [0.0, if motion[1] > 0.0 { neg(1.0) } else { 1.0 }]
+    };
+    Some(Hit { time: enter, normal })
+}
+
+/// A circle that moves by `motion` against a circle that stands.
+pub fn sweep_circle_circle(moving: Circle, motion: Vector, target: Circle) -> Option<Hit> {
+    let d = minus(moving.center, target.center);
+    let reach = add(moving.radius, target.radius);
+    let a = dot(motion, motion);
+    let b = dot(d, motion);
+    let c = sub(dot(d, d), mul(reach, reach));
+    if !(a > 0.0 && b < 0.0 && c >= 0.0) {
+        return None;
+    }
+    let under = sub(mul(b, b), mul(a, c));
+    if !(under >= 0.0) {
+        return None;
+    }
+    let time = div(sub(neg(b), under.sqrt()), a);
+    if !(time >= 0.0 && time <= 1.0) {
+        return None;
+    }
+    let (normal, _) = unit([add(d[0], mul(motion[0], time)), add(d[1], mul(motion[1], time))]);
+    Some(Hit { time, normal })
+}
+
+/// A box that moves by `motion` against a box that stands.
+pub fn sweep_rect_rect(moving: Rect, motion: Vector, target: Rect) -> Option<Hit> {
+    let grown = Rect {
+        center: target.center,
+        half: [add(target.half[0], moving.half[0]), add(target.half[1], moving.half[1])],
+    };
+    sweep_point_rect(moving.center, motion, grown)
+}
+
+/// A circle that moves by `motion` against a box that stands. Corners are round, so the normal there turns.
+pub fn sweep_circle_rect(moving: Circle, motion: Vector, target: Rect) -> Option<Hit> {
+    let r = moving.radius;
+    // The box grown by the radius along one axis at a time, then its four corners as circles.
+    let wide = Rect { center: target.center, half: [add(target.half[0], r), target.half[1]] };
+    let tall = Rect { center: target.center, half: [target.half[0], add(target.half[1], r)] };
+    let mut best = sweep_point_rect(moving.center, motion, wide);
+    best = earlier(best, sweep_point_rect(moving.center, motion, tall));
+    let point = Circle { center: moving.center, radius: r };
+    for k in 0..4u32 {
+        let x = if k & 1 == 0 { neg(target.half[0]) } else { target.half[0] };
+        let y = if k & 2 == 0 { neg(target.half[1]) } else { target.half[1] };
+        let corner = Circle { center: [add(target.center[0], x), add(target.center[1], y)], radius: 0.0 };
+        best = earlier(best, sweep_circle_circle(point, motion, corner));
+    }
+    best
+}
+
+fn earlier(a: Option<Hit>, b: Option<Hit>) -> Option<Hit> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if y.time < x.time { y } else { x }),
+        (Some(x), None) => Some(x),
+        (None, other) => other,
+    }
+}

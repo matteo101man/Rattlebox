@@ -1,0 +1,166 @@
+//! The code of docs/guide/assets.md, compiled and run. Each block of the guide is the text between a
+//! `// [name]` and its `// [end]`.
+
+use std::vec::Vec;
+
+use crate as rb_asset;
+
+use rb_asset::characters::Characters;
+use rb_asset::{AssetServer, Change, Error, Handle, LoadState, all_of};
+use rb_data::{Model, Sound};
+
+// [model]
+/// A model of yours: where it is drawn from and what to play on it.
+#[derive(Drop)]
+pub struct Lantern {
+    pub model: Handle<Model>,
+    pub ring: Handle<Sound>,
+}
+
+#[unconfined]
+#[partial]
+pub fn request(server: &mut AssetServer) -> Lantern {
+    Lantern {
+        model: server.load_model("assets/props/lantern.glb"),
+        ring: server.load_sound("assets/props/ring.wav"),
+    }
+}
+// [end]
+
+// [state]
+/// Loaded only when every part is.
+pub fn state(server: &AssetServer, lantern: &Lantern) -> LoadState {
+    all_of(&[server.models.state(lantern.model), server.sounds.state(lantern.ring)])
+}
+// [end]
+
+// [spawn]
+/// The node numbers and meshes to draw, or nothing while the model is loading.
+pub fn drawables(server: &AssetServer, lantern: &Lantern) -> Vec<rb_asset::spawn::Instance> {
+    match server.models.get(lantern.model) {
+        Some(model) => rb_asset::spawn::instances(model),
+        None => Vec::new(),
+    }
+}
+// [end]
+
+// [find]
+/// The node called "flame" in Blender, with everything below it.
+pub fn flame(model: &Model) -> Vec<u32> {
+    match rb_asset::spawn::find_node(model, b"flame") {
+        Some(node) => rb_asset::spawn::subtree(model, node),
+        None => Vec::new(),
+    }
+}
+// [end]
+
+// [events]
+/// Once a frame: take over finished loads and look at what changed. The number of models to upload to the GPU.
+pub fn frame(server: &mut AssetServer) -> usize {
+    server.update();
+    let mut changes = Vec::new();
+    server.models.drain(&mut changes);
+    let mut uploads = 0usize;
+    for change in changes.as_slice() {
+        match change {
+            Change::Added(_) | Change::Modified(_) => uploads = uploads.saturating_add(1),
+            Change::Removed(_) | Change::Failed(_, _) => {}
+        }
+    }
+    uploads
+}
+// [end]
+
+// [release]
+/// Give back what `request` gave. The model goes when nothing else holds it.
+pub fn done(server: &mut AssetServer, lantern: &Lantern) {
+    server.models.release(lantern.model);
+    server.sounds.release(lantern.ring);
+}
+// [end]
+
+// [reload]
+/// Call about once a second while developing: a file that you saved again is loaded again.
+#[unconfined]
+#[partial]
+pub fn watch(server: &mut AssetServer) {
+    server.reload_changed();
+}
+// [end]
+
+// [embedded]
+/// Bytes that are part of the program, under a path of your choice.
+#[unconfined]
+#[partial]
+pub fn embedded(server: &mut AssetServer, bytes: &[u8]) -> Handle<Model> {
+    server.insert_memory("embedded/cube.glb", bytes);
+    server.load_model("embedded/cube.glb")
+}
+// [end]
+
+// [scene]
+/// Cameras, lights, `extras` and morph targets of a file.
+pub fn door_nodes(bytes: &[u8]) -> Result<Vec<u32>, Error> {
+    let scene = rb_asset::load_scene(bytes)?;
+    let mut out = Vec::new();
+    for node in 0..scene.model.nodes.len() {
+        let node = (node & 0xffff_ffff) as u32;
+        let kind = scene.extras(node).and_then(|e| e.get("kind")).and_then(|k| k.as_bytes());
+        if kind == Some(b"door") {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+// [end]
+
+// [music]
+/// A long WAV file, a quarter of a second at a time.
+#[unconfined]
+#[partial]
+pub fn play(path: &str) -> Result<usize, Error> {
+    let mut stream = rb_asset::files::open_wav(path)?;
+    let step = (stream.rate() / 4) as usize;
+    let mut block = Vec::new();
+    let mut frames = 0usize;
+    loop {
+        let n = stream.read(step, &mut block)?;
+        if n == 0 {
+            return Ok(frames);
+        }
+        frames = frames.saturating_add(n);
+        // Hand `block` to the mixer here.
+    }
+}
+// [end]
+
+// [roles]
+/// The joint of a character that holds the weapon, whatever its file calls it.
+pub fn weapon_hand(model: &Model, characters: &Characters) -> Option<u32> {
+    rb_asset::spawn::find_node(model, characters.joint(b"hand_r_weapon"))
+}
+// [end]
+
+#[test]
+#[unconfined]
+#[partial]
+fn the_guide_runs() {
+    let mut server = AssetServer::new();
+    let bytes = crate::tests::glb("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"flame\"}]}", &[]);
+    server.insert_memory("assets/props/lantern.glb", &bytes);
+    server.insert_memory("assets/props/ring.wav", b"no sound");
+    let lantern = request(&mut server);
+    server.wait();
+    assert!(matches!(state(&server, &lantern), LoadState::Failed(_)));
+    assert!(drawables(&server, &lantern).len() == 0);
+    assert!(matches!(server.models.get(lantern.model), Some(m) if flame(m).len() == 1));
+    assert!(frame(&mut server) == 1);
+    watch(&mut server);
+    done(&mut server, &lantern);
+    assert!(matches!(server.models.state(lantern.model), LoadState::Unknown));
+    let cube = embedded(&mut server, &bytes);
+    server.wait();
+    assert!(matches!(server.models.state(cube), LoadState::Loaded));
+    assert!(matches!(door_nodes(&bytes), Ok(v) if v.len() == 0));
+    assert!(matches!(play("/nonexistent.wav"), Err(Error::Io)));
+}

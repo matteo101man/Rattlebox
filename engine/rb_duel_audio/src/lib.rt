@@ -1,0 +1,22 @@
+//! The duel's sound director: what happens in the duel goes in, commands for the mixer come out.
+//!
+//! - `Director::update` takes the moment (phase, ears, feet) and the moment's events, and appends
+//!   commands: effects with variation, placed by distance and side, with a little of the room; footsteps by
+//!   the floor underfoot; wind, insects and a far bell; music that follows the fight; and the hush and
+//!   low-pass of the slow final blow.
+//! - `Library` holds the handles of the sounds, all made from code. `Library::replace` puts another clip in
+//!   the place of a named one, and `load_folder` does so for every `NAME.wav` in a folder of the user's own
+//!   sounds (the game may point it at its private assets, which never enter the repository).
+//!
+//! It depends on no game crate. `Kind` mirrors `rb_duel::SceneKind`, so the adapter in a game is one match.
+
+#![targets("x86_64-linux")]
+
+pub mod director;
+pub mod library;
+
+pub use director::{Director, Event, Frame, Kind, Phase, Surface};
+pub use library::{Library, load_folder};
+
+#[cfg(test)]
+mod tests;

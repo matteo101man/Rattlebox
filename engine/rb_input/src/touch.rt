@@ -1,0 +1,72 @@
+//! Touches: where each finger is, and what began and ended in this frame.
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+}
+
+#[derive(Clone, Copy)]
+pub struct Touch {
+    pub id: u32,
+    pub start: (i32, i32),
+    pub at: (i32, i32),
+    pub phase: TouchPhase,
+}
+
+#[derive(Drop)]
+pub struct Touches {
+    pub list: Vec<Touch>,
+}
+
+/// The most fingers that are followed.
+const MOST: usize = 16;
+
+impl Touches {
+    pub fn new() -> Touches {
+        Touches { list: Vec::new() }
+    }
+
+    /// Drops the touches that ended. Call it before a frame's touches.
+    pub fn begin_frame(&mut self) {
+        let mut kept: usize = 0;
+        let mut i: usize = 0;
+        while i < self.list.len() {
+            let t = match self.list.get(i) {
+                Some(&t) => t,
+                None => break,
+            };
+            if t.phase != TouchPhase::Ended {
+                if let Some(slot) = self.list.get_mut(kept) {
+                    *slot = t;
+                }
+                kept = kept.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        self.list.truncate(kept);
+    }
+
+    pub fn feed(&mut self, id: u32, x: i32, y: i32, phase: TouchPhase) {
+        let mut i: usize = 0;
+        while i < self.list.len() {
+            if let Some(t) = self.list.get_mut(i) {
+                if t.id == id && t.phase != TouchPhase::Ended {
+                    t.at = (x, y);
+                    // A finger that came and moved in one frame still began in it.
+                    if !(t.phase == TouchPhase::Began && phase == TouchPhase::Moved) {
+                        t.phase = phase;
+                    }
+                    return;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if phase == TouchPhase::Began && self.list.len() < MOST {
+            self.list.push(Touch { id, start: (x, y), at: (x, y), phase });
+        }
+    }
+}

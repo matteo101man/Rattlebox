@@ -1,0 +1,317 @@
+//! `run.sh play [SECONDS]` plays; `run.sh shots DIR` lets the built-in player play and saves pictures from the
+//! GPU. `--silent` after either leaves the sound off.
+
+#![targets("x86_64-linux")]
+
+use blocks_game::{ART_TEXTURE, ATLAS_SIZE, Cue, GLYPH_TEXTURE, Game, Screen, atlas_pixels, autoplay, draw};
+use rb_audio::clip::Bank;
+use rb_audio::mixer::{Bus, Command, Mixer, Play};
+use rb_audio::{effects, music};
+use rb_audio_device::Speaker;
+use rb_gpu::consts::{PASS_CLEAR_COLOR, PASS_SCREEN};
+use rb_gpu::{Pass, encode};
+use rb_input::{Input, event};
+use rb_platform::{Clock, Event, Window};
+use rb_post::UiPass;
+use rb_render::{Gpu, UiList};
+use rb_sprite::Canvas;
+use rb_text::Text;
+use std::vec::Vec;
+
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 960;
+const GLYPHS: u32 = 1024;
+
+#[derive(Drop)]
+struct Screenful {
+    gpu: Gpu,
+    ui: UiPass,
+    text: Text,
+    canvas: Canvas,
+    list: UiList,
+    glyphs_made: bool,
+}
+
+impl Screenful {
+    #[unconfined]
+    #[partial]
+    fn open(socket: &str, window: u32) -> Option<Screenful> {
+        let mut gpu = Gpu::connect(socket)?;
+        if !gpu.open(window, WIDTH, HEIGHT) {
+            return None;
+        }
+        let mut ui = UiPass::new(&mut gpu);
+        let art = atlas_pixels();
+        ui.texture(&mut gpu, ART_TEXTURE, ATLAS_SIZE, ATLAS_SIZE, art.as_slice());
+        Some(Screenful { gpu, ui, text: Text::new(GLYPHS, GLYPHS), canvas: Canvas::new(), list: UiList::new(), glyphs_made: false })
+    }
+
+    /// Lays out the frame, uploads new glyphs and draws the list. `present` comes after.
+    #[unconfined]
+    #[partial]
+    fn draw(&mut self, game: &mut Game) {
+        draw(&mut game.app.world, &mut self.text, &mut self.canvas, &mut self.list);
+        if let Some((from, rows)) = self.text.atlas.take_dirty() {
+            let width = self.text.atlas.width;
+            let (first, count) = if self.glyphs_made { (from, rows) } else { (0, self.text.atlas.height) };
+            // White, with the glyph's coverage as alpha.
+            let mut pixels: Vec<u8> = Vec::new();
+            let start = (first as usize).saturating_mul(width as usize);
+            let end = start.saturating_add((count as usize).saturating_mul(width as usize));
+            if let Some(coverage) = self.text.atlas.pixels.as_slice().get(start..end) {
+                for &a in coverage {
+                    pixels.extend_from_slice(&[255, 255, 255, a]);
+                }
+            }
+            if self.glyphs_made {
+                self.ui.update(&mut self.gpu, GLYPH_TEXTURE, 0, first, width, count, pixels.as_slice());
+            } else {
+                self.ui.texture(&mut self.gpu, GLYPH_TEXTURE, width, count, pixels.as_slice());
+                self.glyphs_made = true;
+            }
+        }
+        let pass = Pass {
+            flags: PASS_SCREEN | PASS_CLEAR_COLOR,
+            color: 0,
+            depth: 0,
+            color_layer: 0,
+            depth_layer: 0,
+            clear: [0; 4],
+        };
+        encode::begin_pass(&mut self.gpu.out, pass);
+        self.ui.draw(&mut self.gpu, &self.list, WIDTH, HEIGHT);
+    }
+
+    /// Draws the frame and saves what the GPU made of it.
+    #[unconfined]
+    #[partial]
+    fn shoot(&mut self, game: &mut Game, dir: &str, name: &str) {
+        self.draw(game);
+        self.gpu.present();
+        self.draw(game);
+        let capture = self.gpu.present_and_capture();
+        // The capture's rows go from the bottom up.
+        let stride = (WIDTH as usize).saturating_mul(4);
+        let mut upright: Vec<u8> = Vec::new();
+        for row in 0..HEIGHT {
+            let from = (HEIGHT.saturating_sub(1).saturating_sub(row) as usize).saturating_mul(stride);
+            if let Some(line) = capture.as_slice().get(from..from.saturating_add(stride)) {
+                for (i, &v) in line.iter().enumerate() {
+                    upright.push(if i % 4 == 3 { 255 } else { v });
+                }
+            }
+        }
+        let path = format!("{}/{}.png", dir, name);
+        match rb_asset::files::save_screenshot(&path, WIDTH, HEIGHT, upright.as_slice()) {
+            Ok(()) => println!("{}: {} quads", path, self.list.len()),
+            Err(_) => println!("could not save {}", path),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Sounds {
+    speaker: Speaker,
+    fx: effects::Effects,
+}
+
+impl Sounds {
+    #[unconfined]
+    #[partial]
+    fn start() -> Sounds {
+        let mut bank = Bank::new();
+        let fx = effects::make(&mut bank);
+        let score = music::compose(&mut bank);
+        let mut mixer = Mixer::new(bank);
+        mixer.score = score;
+        let mut speaker = Speaker::start(mixer);
+        speaker.send(Command::Score(true, 0.2));
+        Sounds { speaker, fx }
+    }
+
+    fn play(&mut self, cue: Cue) {
+        let fx = &self.fx;
+        let (clip, gain, pitch) = match cue {
+            Cue::Move => (fx.click, 0.6, 1.0),
+            Cue::Confirm => (fx.confirm, 0.7, 1.0),
+            Cue::Paddle => (fx.step_wood[0], 0.9, 1.4),
+            Cue::Wall => (fx.step_wood[1], 0.5, 1.8),
+            Cue::Tick => (fx.step_wood[2], 0.8, 2.0),
+            Cue::Steel => (fx.clash[1], 0.35, 1.3),
+            Cue::Break => (fx.break_wood, 0.45, 1.3),
+            Cue::Lost => (fx.taiko, 0.9, 0.8),
+            Cue::Cleared => (fx.temple_bell, 0.7, 1.0),
+            Cue::Power => (fx.parry, 0.5, 1.2),
+        };
+        let mut play = Play::new(clip, Bus::Sfx);
+        play.gain = gain;
+        play.pitch = pitch;
+        let _ = self.speaker.play(play);
+    }
+}
+
+fn number(text: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
+        }
+    }
+    n
+}
+
+#[unconfined]
+#[partial]
+fn play(socket: &str, seconds: u32, silent: bool) -> std::io::Result<()> {
+    let mut window = Window::open(1280, 960, b"Lantern Blocks")?;
+    let Some(mut screen) = Screenful::open(socket, window.id()) else {
+        println!("no GPU host at {}", socket);
+        std::process::exit(1);
+    };
+    let mut sounds = if silent { None } else { Some(Sounds::start()) };
+    let mut game = Game::new(WIDTH, HEIGHT);
+    let clock = Clock::start();
+    let start = clock.micros();
+    let mut last = start;
+    let mut frames = 0u64;
+    let mut open = true;
+    let limit = (seconds as u64).saturating_mul(1_000_000);
+    while open && screen.gpu.alive && !game.app.world.quit && clock.micros().saturating_sub(start) < limit {
+        let mut inputs: Vec<Input> = Vec::new();
+        for &e in window.poll().as_slice() {
+            if let Event::Close = e {
+                open = false;
+            }
+            if let Some(i) = event::from_event(e) {
+                inputs.push(i);
+            }
+        }
+        let now = clock.micros();
+        let ns = now.saturating_sub(last).saturating_mul(1000);
+        last = now;
+        game.frame(inputs.as_slice(), ns);
+        if let Some(s) = &mut sounds {
+            for &cue in game.app.world.cues.as_slice() {
+                s.play(cue);
+            }
+        }
+        screen.draw(&mut game);
+        screen.gpu.present();
+        frames = frames.saturating_add(1);
+    }
+    let total = clock.micros().saturating_sub(start).max(1);
+    println!("frames {}  per second {}", frames, frames.saturating_mul(1_000_000) / total);
+    screen.gpu.finish();
+    println!("host errors {}", screen.gpu.errors);
+    if let Some(s) = sounds {
+        let stats = s.speaker.stats();
+        println!("sound: connected {}  playing {}  underflows {}  frames {}", stats.connected, stats.playing,
+            stats.underflows, stats.frames);
+        s.speaker.stop();
+    }
+    Ok(())
+}
+
+/// The built-in player plays with fixed frame times; a picture at each moment worth one.
+#[unconfined]
+#[partial]
+fn shots(socket: &str, dir: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let window = Window::open(1280, 960, b"Lantern Blocks pictures")?;
+    let Some(mut screen) = Screenful::open(socket, window.id()) else {
+        println!("no GPU host at {}", socket);
+        std::process::exit(1);
+    };
+    let step = 16_666_667u64;
+    let mut game = Game::new(WIDTH, HEIGHT);
+    game.frame(&[], step);
+    screen.shoot(&mut game, dir, "1_menu");
+    game.frame(&[Input::Down(event::ENTER)], step);
+    game.frame(&[Input::Up(event::ENTER)], step);
+    screen.shoot(&mut game, dir, "2_serve");
+    let mut frame = 0u32;
+    let mut level = 0u32;
+    let mut wide_taken = false;
+    while frame < 120_000 {
+        let inputs = autoplay(&mut game.app.world, frame);
+        game.frame(inputs.as_slice(), step);
+        frame = frame.saturating_add(1);
+        if frame == 420 {
+            screen.shoot(&mut game, dir, "3_play");
+            game.frame(&[Input::Down(event::ESCAPE)], step);
+            game.frame(&[Input::Up(event::ESCAPE)], step);
+            screen.shoot(&mut game, dir, "4_paused");
+            game.frame(&[Input::Down(event::ESCAPE)], step);
+            game.frame(&[Input::Up(event::ESCAPE)], step);
+        }
+        if !wide_taken && game.app.world.wide > 600 {
+            wide_taken = true;
+            screen.shoot(&mut game, dir, "5_wide");
+        }
+        if matches!(game.screen(), Screen::Cleared) {
+            if level == 0 {
+                screen.shoot(&mut game, dir, "6_cleared");
+            }
+            game.frame(&[Input::Down(event::SPACE)], step);
+            game.frame(&[Input::Up(event::SPACE)], step);
+            level = level.saturating_add(1);
+            for _ in 0..90u32 {
+                let inputs = autoplay(&mut game.app.world, frame);
+                game.frame(inputs.as_slice(), step);
+                frame = frame.saturating_add(1);
+            }
+            if level == 1 {
+                screen.shoot(&mut game, dir, "7_level_2");
+            } else if level == 2 {
+                screen.shoot(&mut game, dir, "8_level_3");
+            }
+        }
+        if matches!(game.screen(), Screen::Won | Screen::Over) {
+            screen.shoot(&mut game, dir, "9_end");
+            break;
+        }
+    }
+    if !matches!(game.screen(), Screen::Won | Screen::Over) {
+        screen.shoot(&mut game, dir, "9_end");
+    }
+    screen.gpu.finish();
+    println!("frames {}  score {}  host errors {}", frame, game.app.world.score, screen.gpu.errors);
+    if screen.gpu.errors > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut args = std::env::args();
+    let _program = args.next();
+    let mut words: Vec<std::string::String> = Vec::new();
+    let mut silent = false;
+    while let Some(a) = args.next() {
+        if a.as_bytes() == b"--silent" {
+            silent = true;
+        } else {
+            words.push(a);
+        }
+    }
+    let result = match (words.as_slice().get(0), words.as_slice().get(1), words.as_slice().get(2)) {
+        (Some(mode), Some(socket), third) if mode.as_bytes() == b"play" => {
+            let seconds = match third {
+                Some(t) => number(t.as_bytes()),
+                None => 36000,
+            };
+            play(socket.as_str(), seconds, silent)
+        }
+        (Some(mode), Some(socket), Some(dir)) if mode.as_bytes() == b"shots" => shots(socket.as_str(), dir.as_str()),
+        _ => {
+            println!("usage: lantern_blocks play SOCKET [SECONDS] | shots SOCKET DIR   [--silent]; run.sh passes SOCKET");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = result {
+        println!("error: {}", e);
+        std::process::exit(1);
+    }
+}

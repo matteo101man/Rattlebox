@@ -1,0 +1,121 @@
+//! Ogg Vorbis (I specification) into 16-bit samples. Floor type 1 only; floor 0, which no encoder of the last
+//! twenty years writes, is `Unsupported`.
+
+mod bits;
+mod codebook;
+mod decode;
+mod imdct;
+mod setup;
+
+use std::vec::Vec;
+
+use rb_data::Sound;
+
+use crate::{Error, ogg, wav};
+use codebook::{R, r};
+use decode::{Decoder, Overlap};
+use imdct::Plan;
+
+/// The most samples of one channel: an hour and a half at 48 kHz would be far more.
+const MAX_SAMPLES: usize = 1 << 25;
+
+fn le32(data: &[u8], at: usize) -> Option<u32> {
+    let s = data.get(at..)?;
+    Some(u32::from_le_bytes(*s.first_chunk::<4>()?))
+}
+
+/// A header packet's body: the type and the word "vorbis" come first.
+fn header(packet: Option<&[u8]>, kind: u8) -> Result<&[u8], Error> {
+    let Some(p) = packet else { return Err(Error::Truncated) };
+    let Some((&first, rest)) = p.split_first() else { return Err(Error::Truncated) };
+    let Some((word, body)) = rest.split_first_chunk::<6>() else { return Err(Error::Truncated) };
+    if first != kind || word != b"vorbis" {
+        return Err(Error::Invalid);
+    }
+    Ok(body)
+}
+
+/// The amplitude of each of the floor's 256 steps, from -140 dB to 0 dB.
+fn decibels() -> Vec<R> {
+    let mut out: Vec<R> = Vec::new();
+    for i in 0..256u32 {
+        let below = f32::from((255u32.wrapping_sub(i) & 0xff) as u16);
+        let power = r(below) * r(-0.06296128);
+        out.push(r(f32::from_bits(power.to_bits()).exp()));
+    }
+    out
+}
+
+/// Decodes a whole Ogg Vorbis file.
+pub fn decode(file: &[u8]) -> Result<Sound, Error>
+    ensures channels { (s : _) → result ≡ Ok s → (1 ≤ s.channels) × (s.channels ≤ 8) }
+{
+    let packets = ogg::packets(file)?;
+    let id = header(packets.get(0), 1)?;
+    if le32(id, 0) != Some(0) {
+        return Err(Error::Unsupported);
+    }
+    let Some(&[count, ..]) = id.get(4..) else { return Err(Error::Truncated) };
+    let Some(rate) = le32(id, 5) else { return Err(Error::Truncated) };
+    let Some(&[sizes, framing]) = id.get(21..) else { return Err(Error::Invalid) };
+    let short = sizes & 15;
+    let long = sizes >> 4;
+    if count == 0 || rate == 0 || framing & 1 != 1 || short < 6 || long > 13 || short > long {
+        return Err(Error::Invalid);
+    }
+    let channels = count as u32;
+    if !(1 <= channels && channels <= 8) {
+        return Err(Error::Unsupported);
+    }
+    header(packets.get(1), 3)?;
+    let setup = setup::read(header(packets.get(2), 5)?, count as usize)?;
+    let short = Plan::new(1usize << (short & 15));
+    let long = Plan::new(1usize << (long & 15));
+    let db = decibels();
+    let decoder = Decoder { setup: &setup, short: &short, long: &long, db: &db, channels: count as usize };
+    let mut planes: Vec<Vec<R>> = Vec::new();
+    for _ in 0..count {
+        planes.push(Vec::new());
+    }
+    let mut overlap = Overlap::new();
+    let limit = match packets.granule {
+        Some(g) => {
+            if g > MAX_SAMPLES as u64 {
+                return Err(Error::TooLarge);
+            }
+            (g & 0xffff_ffff) as usize
+        }
+        None => MAX_SAMPLES,
+    };
+    // Bounds the whole output: an empty packet must not make a long block.
+    let allowed = file.len().saturating_mul(4096).min(MAX_SAMPLES);
+    for i in 3..packets.len() {
+        let Some(packet) = packets.get(i) else { break };
+        decoder.packet(packet, &mut overlap, &mut planes)?;
+        let made = match planes.get(0) {
+            Some(p) => p.len(),
+            None => 0,
+        };
+        if made >= limit {
+            break;
+        }
+        if made.saturating_mul(count as usize) > allowed {
+            return Err(Error::TooLarge);
+        }
+    }
+    let frames = match planes.get(0) {
+        Some(p) => p.len().min(limit),
+        None => 0,
+    };
+    let mut samples: Vec<i16> = Vec::with_capacity(frames.saturating_mul(count as usize).min(MAX_SAMPLES));
+    for i in 0..frames {
+        for p in &planes {
+            let x = match p.get(i) {
+                Some(&x) => f32::from_bits(x.to_bits()),
+                None => 0.0,
+            };
+            samples.push(wav::pcm(x));
+        }
+    }
+    Ok(Sound { rate, channels, samples })
+}

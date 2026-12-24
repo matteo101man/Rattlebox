@@ -1,0 +1,72 @@
+use crate::{Cubic, Ease, Spline, locate};
+use rb_math::Vec3;
+
+fn near(a: f32, b: f32) -> bool {
+    let d = rb_math::scalar::sub(a, b);
+    d < 0.002 && d > -0.002
+}
+
+#[test]
+fn easings_start_at_zero_and_end_at_one() panics_only_if { ⊤ } {
+    let all = [
+        Ease::Linear, Ease::QuadIn, Ease::QuadOut, Ease::QuadInOut, Ease::CubicIn, Ease::CubicOut,
+        Ease::CubicInOut, Ease::QuartIn, Ease::QuartOut, Ease::QuartInOut, Ease::SineIn, Ease::SineOut,
+        Ease::SineInOut, Ease::CircularIn, Ease::CircularOut, Ease::ExpoIn, Ease::ExpoOut, Ease::BackIn,
+        Ease::BackOut, Ease::ElasticOut, Ease::BounceOut, Ease::SmoothStep, Ease::SmootherStep,
+        Ease::Steps(4),
+    ];
+    for &ease in &all {
+        assert!(ease.apply(0.0) == 0.0 && ease.apply(1.0) == 1.0);
+        // Close to the ends the value is close to the end values.
+        let early = ease.apply(0.0001);
+        let late = ease.apply(0.9999);
+        match ease {
+            Ease::Steps(_) => {}
+            Ease::CircularIn | Ease::CircularOut => assert!(early < 0.02 && late > 0.98),
+            _ => assert!(early < 0.01 && early > -0.01 && late > 0.99 && late < 1.01),
+        }
+    }
+    assert!(near(Ease::QuadInOut.apply(0.5), 0.5));
+    assert!(near(Ease::QuadIn.apply(0.5), 0.25));
+    assert!(near(Ease::Steps(4).apply(0.6), 0.5));
+    assert!(near(Ease::ExpoIn.apply(0.5), 0.0308));
+    assert!(Ease::BackIn.apply(0.2) < 0.0);
+}
+
+#[test]
+fn segments_meet_their_control_points() panics_only_if { ⊤ } {
+    let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 0.0), Vec3::new(3.0, 2.0, 0.0), Vec3::new(4.0, 0.0, 0.0)];
+    let bezier = Cubic::bezier(p);
+    assert!(near(bezier.position(0.0).x(), 0.0) && near(bezier.position(1.0).x(), 4.0));
+    assert!(near(bezier.position(0.5).x(), 2.0) && near(bezier.position(0.5).y(), 1.5));
+    assert!(near(bezier.velocity(0.0).x(), 3.0) && near(bezier.velocity(0.0).y(), 6.0));
+    let catmull = Cubic::catmull_rom(p);
+    assert!(near(catmull.position(0.0).x(), 1.0) && near(catmull.position(1.0).x(), 3.0));
+    assert!(near(Cubic::b_spline(p).position(0.0).y(), 1.6667));
+}
+
+#[test]
+fn a_cyclic_spline_goes_around() panics_only_if { ⊤ } {
+    let points = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)];
+    match Spline::catmull_rom(&points, true) {
+        Some(ring) => {
+            assert!(ring.segments() == 4);
+            assert!(near(ring.position(1.0).z(), 1.0));
+            assert!(near(ring.position(4.0).x(), 1.0));
+            assert!(near(ring.position(5.0).z(), 1.0));
+            assert!(near(ring.position(-1.0).z(), -1.0));
+            let length = ring.length(64);
+            assert!(length > 5.6 && length < 6.5);
+        }
+        None => assert!(false),
+    }
+    match Spline::catmull_rom(&points, false) {
+        Some(open) => {
+            assert!(open.segments() == 3);
+            assert!(near(open.position(3.0).z(), -1.0) && near(open.position(9.0).z(), -1.0));
+        }
+        None => assert!(false),
+    }
+    assert!(Spline::catmull_rom(&[Vec3::zero()], false).is_none());
+    assert!(locate(7, 3, false) == 2 && locate(7, 3, true) == 1);
+}

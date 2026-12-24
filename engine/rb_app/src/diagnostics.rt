@@ -1,0 +1,163 @@
+//! A store of named measurements and a bounded log, both plain resources.
+
+#[derive(Clone, Copy, Drop)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Drop)]
+pub struct Entry {
+    pub level: Level,
+    pub frame: u64,
+    pub text: String,
+}
+
+/// The last `capacity` messages.
+#[derive(Drop)]
+pub struct Log {
+    entries: Vec<Entry>,
+    start: usize,
+    capacity: usize,
+    /// How many of each level have ever been written.
+    pub warnings: u64,
+    pub errors: u64,
+}
+
+impl Log {
+    pub fn new(capacity: usize) -> Log {
+        Log { entries: Vec::new(), start: 0, capacity, warnings: 0, errors: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn write(&mut self, level: Level, frame: u64, text: &str) {
+        match level {
+            Level::Warn => self.warnings = self.warnings.saturating_add(1),
+            Level::Error => self.errors = self.errors.saturating_add(1),
+            Level::Info => {}
+        }
+        if self.capacity == 0 {
+            return;
+        }
+        let entry = Entry { level, frame, text: String::from(text) };
+        if self.entries.len() < self.capacity {
+            self.entries.push(entry);
+        } else {
+            if let Some(slot) = self.entries.get_mut(self.start) {
+                *slot = entry;
+            }
+            let next = self.start.saturating_add(1);
+            self.start = if next < self.capacity { next } else { 0 };
+        }
+    }
+
+    /// The `i`-th kept message, oldest first.
+    pub fn get(&self, i: usize) -> Option<&Entry> {
+        let count = self.entries.len();
+        if i >= count {
+            return None;
+        }
+        let to_end = count.saturating_sub(self.start);
+        let at = if i < to_end { self.start.saturating_add(i) } else { i.saturating_sub(to_end) };
+        self.entries.get(at)
+    }
+}
+
+/// One measured quantity: the last `capacity` values.
+#[derive(Drop)]
+pub struct Series {
+    pub id: u32,
+    values: Vec<u64>,
+    at: usize,
+    capacity: usize,
+}
+
+impl Series {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn values(&self) -> &[u64] {
+        self.values.as_slice()
+    }
+
+    /// The value measured last.
+    pub fn latest(&self) -> Option<u64> {
+        let count = self.values.len();
+        if count == 0 {
+            return None;
+        }
+        let at = if self.at == 0 { count.saturating_sub(1) } else { self.at.saturating_sub(1) };
+        self.values.get(at).copied()
+    }
+
+    pub fn average(&self) -> u64 {
+        let mut sum: u64 = 0;
+        for &value in self.values.as_slice() {
+            sum = sum.saturating_add(value);
+        }
+        sum / (self.values.len() as u64).max(1)
+    }
+
+    pub fn max(&self) -> u64 {
+        let mut most: u64 = 0;
+        for &value in self.values.as_slice() {
+            most = most.max(value);
+        }
+        most
+    }
+
+    fn add(&mut self, value: u64) {
+        if self.values.len() < self.capacity {
+            self.values.push(value);
+        } else {
+            if let Some(slot) = self.values.get_mut(self.at) {
+                *slot = value;
+            }
+            let next = self.at.saturating_add(1);
+            self.at = if next < self.capacity { next } else { 0 };
+        }
+    }
+}
+
+/// Series by number. The game gives the numbers meanings.
+#[derive(Drop)]
+pub struct Store {
+    series: Vec<Series>,
+    history: usize,
+}
+
+impl Store {
+    pub fn new(history: usize) -> Store {
+        Store { series: Vec::new(), history: history.max(1) }
+    }
+
+    pub fn record(&mut self, id: u32, value: u64) {
+        let mut i: usize = 0;
+        while i < self.series.len() {
+            if let Some(series) = self.series.get_mut(i) {
+                if series.id == id {
+                    series.add(value);
+                    return;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let mut fresh = Series { id, values: Vec::new(), at: 0, capacity: self.history };
+        fresh.add(value);
+        self.series.push(fresh);
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Series> {
+        for series in self.series.as_slice() {
+            if series.id == id {
+                return Some(series);
+            }
+        }
+        None
+    }
+}

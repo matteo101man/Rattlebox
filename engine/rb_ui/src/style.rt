@@ -1,0 +1,166 @@
+//! How a node is sized, placed and painted. Start from `row()` or `column()` and change what you need.
+
+use rb_text::Face;
+
+#[derive(Clone, Copy)]
+pub enum Size {
+    /// As large as the content.
+    Auto,
+    Px(u32),
+    /// Of the parent's inner size.
+    Percent(u32),
+}
+
+/// Where the children go along the direction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+/// Where a child goes across the direction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub row: bool,
+    pub justify: Justify,
+    pub align: Align,
+    pub width: Size,
+    pub height: Size,
+    /// A share of the parent's free room.
+    pub grow: u32,
+    pub gap: u32,
+    /// Left, top, right, bottom.
+    pub padding: [u32; 4],
+    pub margin: [u32; 4],
+    /// Out of the flow: placed against the parent's edges. `anchor` is 0, 1 or 2 for start, middle, end.
+    pub absolute: bool,
+    pub anchor: (u8, u8),
+    pub offset: (i32, i32),
+    /// Fill at the top and the bottom; alpha 0 paints nothing.
+    pub background: [u8; 4],
+    pub background_bottom: [u8; 4],
+    pub border: u32,
+    pub border_color: [u8; 4],
+    pub radius: u32,
+    pub face: Face,
+    /// The em in pixels.
+    pub size: u32,
+    pub color: [u8; 4],
+    /// Extra pixels between letters.
+    pub spacing: u32,
+    /// Text goes to the left (0), the middle (1) or the right (2) of its node.
+    pub text_align: u8,
+    pub shadow: bool,
+    /// Milliseconds after the screen appears before this node fades and slides in.
+    pub delay: u32,
+    /// More than 0: the children fill a grid of so many equal columns, row by row.
+    pub columns: u32,
+}
+
+pub const INK: [u8; 4] = [14, 11, 10, 255];
+pub const PAPER: [u8; 4] = [234, 224, 202, 255];
+pub const PAPER_DIM: [u8; 4] = [178, 166, 146, 255];
+pub const VERMILION: [u8; 4] = [190, 50, 36, 255];
+pub const GOLD: [u8; 4] = [204, 164, 90, 255];
+pub const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+impl Style {
+    pub fn column() -> Style {
+        Style {
+            row: false,
+            justify: Justify::Start,
+            align: Align::Start,
+            width: Size::Auto,
+            height: Size::Auto,
+            grow: 0,
+            gap: 0,
+            padding: [0; 4],
+            margin: [0; 4],
+            absolute: false,
+            anchor: (0, 0),
+            offset: (0, 0),
+            background: CLEAR,
+            background_bottom: CLEAR,
+            border: 0,
+            border_color: CLEAR,
+            radius: 0,
+            face: Face::Regular,
+            size: 24,
+            color: PAPER,
+            spacing: 0,
+            text_align: 0,
+            shadow: false,
+            delay: 0,
+            columns: 0,
+        }
+    }
+
+    pub fn row() -> Style {
+        let mut s = Style::column();
+        s.row = true;
+        s
+    }
+
+    /// Text of a size, face and colour.
+    pub fn text(face: Face, size: u32, color: [u8; 4]) -> Style {
+        let mut s = Style::column();
+        s.face = face;
+        s.size = size;
+        s.color = color;
+        s
+    }
+
+    pub fn at(mut self, anchor_x: u8, anchor_y: u8, dx: i32, dy: i32) -> Style {
+        self.absolute = true;
+        self.anchor = (anchor_x, anchor_y);
+        self.offset = (dx, dy);
+        self
+    }
+
+    pub fn sized(mut self, width: Size, height: Size) -> Style {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    pub fn fill(mut self, color: [u8; 4]) -> Style {
+        self.background = color;
+        self.background_bottom = color;
+        self
+    }
+
+    pub fn gradient(mut self, top: [u8; 4], bottom: [u8; 4]) -> Style {
+        self.background = top;
+        self.background_bottom = bottom;
+        self
+    }
+
+    pub fn framed(mut self, border: u32, color: [u8; 4], radius: u32) -> Style {
+        self.border = border;
+        self.border_color = color;
+        self.radius = radius;
+        self
+    }
+
+    pub fn pad(mut self, x: u32, y: u32) -> Style {
+        self.padding = [x, y, x, y];
+        self
+    }
+
+    pub fn flow(mut self, justify: Justify, align: Align, gap: u32) -> Style {
+        self.justify = justify;
+        self.align = align;
+        self.gap = gap;
+        self
+    }
+}

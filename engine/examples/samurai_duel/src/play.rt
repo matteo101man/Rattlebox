@@ -1,0 +1,614 @@
+//! The duel in the ECS: the player's input becomes an intent, the fixed step advances `rb_duel::Scene`,
+//! what happened goes out as messages, and fighters and loose pieces are copied into entities.
+
+use crate::game::{Fighter, Happened, Motion, Pose, Shard, World};
+use crate::num::{add, mix, mul, of_u32, sub};
+use rb_anim::pose::{Model as Joint, palette};
+use rb_combat::{Action, Intent};
+use rb_duel::house::PROP_PIECE;
+use rb_duel::{Actor, Phase, Rig, SceneKind};
+use rb_duel_ui::model as keys;
+use rb_duel_audio::{Event, Frame, Phase as Heard, Surface};
+use rb_duel_ui::{Callout, Screen};
+use crate::sound;
+use rb_ecs::{Entity, query};
+use rb_input::event;
+use rb_math::{Affine, Quat, Vec3, yaw_of};
+use std::vec::Vec;
+
+/// `rb_duel::Scene` moves on every this many ticks of the last blow.
+pub const SLOW: u32 = 4;
+
+/// Held this many ticks, the left button cuts hard.
+const HOLD_HEAVY: u32 = 11;
+
+/// What the player pressed that the next fixed step has not yet taken.
+#[derive(Clone, Copy, Drop)]
+pub struct Controls {
+    pub attack: bool,
+    pub heavy: bool,
+    pub thrust: bool,
+    pub kick: bool,
+    pub dodge: bool,
+    pub draw: bool,
+    /// The light button is down and not yet decided, for this many ticks.
+    pub holding: bool,
+    pub held: u32,
+    pub locked: bool,
+    /// Mouse movement not yet given to the camera, in pixels.
+    pub look_x: i32,
+    pub look_y: i32,
+    pub mouse: (i32, i32),
+}
+
+impl Controls {
+    pub fn new() -> Controls {
+        Controls {
+            attack: false,
+            heavy: false,
+            thrust: false,
+            kick: false,
+            dodge: false,
+            draw: false,
+            holding: false,
+            held: 0,
+            locked: true,
+            look_x: 0,
+            look_y: 0,
+            mouse: (0, 0),
+        }
+    }
+}
+
+/// Once a frame: keep the presses until a fixed step takes them.
+#[partial]
+#[unconfined]
+pub fn latch(world: &mut World) {
+    world.controls.look_x = world.controls.look_x.saturating_add(world.input.look.0);
+    world.controls.look_y = world.controls.look_y.saturating_add(world.input.look.1);
+    // A test run leaves the pointer free; its movements then count as the mouse's.
+    if world.auto.dump && !world.device.pointer {
+        let at = world.input.mouse;
+        let last = world.controls.mouse;
+        if last.0 != 0 || last.1 != 0 {
+            world.controls.look_x = world.controls.look_x.saturating_add(at.0.saturating_sub(last.0));
+            world.controls.look_y = world.controls.look_y.saturating_add(at.1.saturating_sub(last.1));
+        }
+        world.controls.mouse = at;
+    }
+    if world.menu.model.screen != Screen::Duel {
+        world.controls.attack = false;
+        world.controls.holding = false;
+        return;
+    }
+    let map = &world.menu.model.settings.keys;
+    let input = &world.input;
+    let shift = input.down(event::SHIFT);
+    if map.pressed(input, keys::CUT) {
+        if shift {
+            world.controls.heavy = true;
+        } else {
+            world.controls.holding = true;
+            world.controls.held = 0;
+        }
+    }
+    // A click shorter than a frame still counts.
+    if map.released(input, keys::CUT) && world.controls.holding {
+        world.controls.holding = false;
+        world.controls.attack = true;
+    }
+    if map.pressed(input, keys::HEAVY) {
+        world.controls.heavy = true;
+    }
+    if map.pressed(input, keys::THRUST) {
+        world.controls.thrust = true;
+    }
+    if map.pressed(input, keys::KICK) {
+        world.controls.kick = true;
+    }
+    if map.pressed(input, keys::DODGE) {
+        world.controls.dodge = true;
+    }
+    if map.pressed(input, keys::DRAW) {
+        world.controls.draw = true;
+    }
+    if input.pressed(event::TAB) {
+        world.controls.locked = !world.controls.locked;
+    }
+}
+
+fn axis(plus: bool, minus: bool) -> f32 {
+    let a: f32 = if plus { 1.0 } else { 0.0 };
+    let b: f32 = if minus { 1.0 } else { 0.0 };
+    sub(a, b)
+}
+
+/// The player's intent for this step.
+#[partial]
+#[unconfined]
+fn intent(world: &mut World) -> Intent {
+    if world.controls.holding {
+        world.controls.held = world.controls.held.saturating_add(1);
+        if world.controls.held >= HOLD_HEAVY {
+            world.controls.holding = false;
+            world.controls.heavy = true;
+        }
+    }
+    let c = world.controls;
+    let map = &world.menu.model.settings.keys;
+    let input = &world.input;
+    let forward = axis(map.down(input, keys::FORWARD), map.down(input, keys::BACKWARD));
+    let side = axis(map.down(input, keys::RIGHT), map.down(input, keys::LEFT));
+    let mut out = Intent::none();
+    out.run = map.down(input, keys::RUN);
+    out.guard = map.down(input, keys::GUARD);
+    out.attack = c.attack;
+    out.heavy = c.heavy;
+    out.thrust = c.thrust;
+    out.kick = c.kick;
+    out.dodge = c.dodge;
+    out.draw = c.draw;
+    if c.locked {
+        out.forward = forward;
+        out.side = side;
+    } else {
+        // Unlocked: the keys are directions on the screen.
+        let ahead = crate::num::heading(world.rig.yaw);
+        let right = Vec3::new(crate::num::neg(ahead.z()), 0.0, ahead.x());
+        let way = ahead.scale(forward) + right.scale(side);
+        out.face = true;
+        if way.length_squared() > 0.1 {
+            out.face_yaw = yaw_of(way.x(), way.z());
+            out.forward = 1.0;
+        } else {
+            out.face_yaw = match &world.bout.scene {
+                Some(scene) => scene.duel.one.yaw,
+                None => 0.0,
+            };
+        }
+    }
+    world.controls.attack = false;
+    world.controls.heavy = false;
+    world.controls.thrust = false;
+    world.controls.kick = false;
+    world.controls.dodge = false;
+    world.controls.draw = false;
+    out
+}
+
+/// The practice rival: it stands, guards, or cuts slowly. Neither side can fall.
+#[partial]
+#[unconfined]
+fn drill(world: &mut World) -> Intent {
+    let mut out = Intent::none();
+    let kind = world.menu.model.drill;
+    let beat = world.bout.ticks;
+    if let Some(scene) = &mut world.bout.scene {
+        for who in 0..2u32 {
+            let f = if who == 0 { &mut scene.duel.one } else { &mut scene.duel.two };
+            if f.vitals.health < 60 {
+                f.vitals.health = 100;
+            }
+            if f.vitals.posture > 60 {
+                f.vitals.posture = 0;
+            }
+        }
+        let rival = scene.duel.two;
+        let apart = (scene.duel.one.body.position - rival.body.position).length();
+        if kind > 0 && !rival.sword_in_hand() {
+            out.draw = beat % 90 == 0;
+        } else if kind == 1 {
+            out.guard = beat % 240 < 200;
+        } else if kind == 2 {
+            if apart > 1.8 {
+                out.forward = 0.6;
+            } else {
+                out.attack = beat % 150 == 0;
+            }
+        }
+    }
+    out
+}
+
+/// One step of the scene. Under a menu that covers a match it stands still.
+#[partial]
+#[unconfined]
+pub fn step(world: &mut World) {
+    let screen = world.menu.model.screen;
+    let frozen = screen == Screen::Paused || ((screen == Screen::Settings || screen == Screen::Moves) && world.bout.live)
+        || screen == Screen::Loading;
+    if frozen {
+        return;
+    }
+    let fighting = screen == Screen::Duel && world.bout.live;
+    let player = if !fighting {
+        Some(Intent::none())
+    } else if world.auto.bot {
+        None
+    } else {
+        Some(intent(world))
+    };
+    let rival = if !fighting {
+        Some(Intent::none())
+    } else if world.menu.model.training {
+        Some(drill(world))
+    } else {
+        None
+    };
+    if let Some(scene) = &mut world.bout.scene {
+        scene.update(player, rival);
+        for e in scene.events.iter() {
+            world.happened.send(Happened { kind: e.kind, who: e.who, item: e.item, point: e.point, direction: e.direction });
+        }
+        world.bout.ticks = world.bout.ticks.saturating_add(1);
+    }
+}
+
+fn affine_of(j: Joint) -> Affine {
+    Affine { x: Vec3(j.x.0), y: Vec3(j.y.0), z: Vec3(j.z.0), translation: Vec3(j.position.0) }
+}
+
+fn joint_affine(models: &Vec<Joint>, joint: usize) -> Affine {
+    match models.as_slice().get(joint) {
+        Some(&m) => affine_of(m),
+        None => Affine::identity(),
+    }
+}
+
+/// The new pose of one fighter, keeping the last one to draw between.
+#[partial]
+#[unconfined]
+fn shape(pose: &mut Pose, actor: &Actor, rig: &Rig, skin: Option<&rb_data::Skin>, drawn: bool) {
+    let skin = match skin {
+        Some(s) => s,
+        None => return,
+    };
+    if actor.models.len() == 0 {
+        return;
+    }
+    core::mem::swap(&mut pose.before_joints, &mut pose.joints);
+    pose.before_place = pose.place;
+    pose.before_hand = pose.hand;
+    pose.before_hip = pose.hip;
+    palette(actor.models.as_slice(), skin, &mut pose.joints);
+    let place = Affine::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_yaw(actor.yaw), actor.position);
+    pose.place = place;
+    pose.hand = place * joint_affine(&actor.models, rig.hand_right);
+    pose.hip = place * joint_affine(&actor.models, rig.hip);
+    pose.drawn = drawn;
+    let jump = (pose.place.translation - pose.before_place.translation).length();
+    if jump > 0.8 || pose.before_joints.len() != pose.joints.len() {
+        pose.before_place = pose.place;
+        pose.before_hand = pose.hand;
+        pose.before_hip = pose.hip;
+        pose.before_joints.clear();
+        for &m in pose.joints.iter() {
+            pose.before_joints.push(m);
+        }
+    }
+}
+
+/// The one place where the scene is copied into the entities that are drawn.
+#[partial]
+#[unconfined]
+pub fn sync(world: &mut World) {
+    let scene = match &world.bout.scene {
+        Some(scene) => scene,
+        None => return,
+    };
+    // The last blow runs at a quarter of the speed: keep the last two real steps to draw between.
+    if scene.phase == Phase::FinalBlow && scene.phase_ticks % SLOW != 0 {
+        return;
+    }
+    let art = match &world.art {
+        Some(art) => art,
+        None => return,
+    };
+    query!(world, (entity, f: ref fighter, p: mut pose) {
+        let first = f.who == 1;
+        let actor = if first { &scene.one } else { &scene.two };
+        let rig = if first { &scene.rig_one } else { &scene.rig_two };
+        let figure = if first { &art.cast.player } else { &art.cast.rival };
+        let who = if first { scene.duel.one } else { scene.duel.two };
+        if let Some(rig) = rig {
+            shape(p, actor, rig, figure.model.skins.as_slice().get(0), who.sword_in_hand());
+        }
+    });
+    let mut bodies = Vec::new();
+    for &body in scene.debris.bodies.iter() {
+        bodies.push(body);
+    }
+    let mut i: usize = 0;
+    while i < bodies.len() {
+        let body = match bodies.as_slice().get(i) {
+            Some(b) => *b,
+            None => break,
+        };
+        let prop = body.kind & PROP_PIECE != 0;
+        let node = body.kind & 0xffff;
+        let now = Motion { position: body.position, rotation: body.rotation, last_position: body.position, last_rotation: body.rotation };
+        let entity: Option<Entity> = match world.shards.as_slice().get(i) {
+            Some(&e) => Some(e),
+            None => None,
+        };
+        match entity {
+            Some(e) => {
+                let same = match world.shard.get(e) {
+                    Some(s) => s.node == node && s.prop == prop,
+                    None => false,
+                };
+                if let Some(m) = world.motion.get_mut(e) {
+                    let jump = (now.position - m.position).length();
+                    let keep = same && jump < 0.8;
+                    m.last_position = if keep { m.position } else { now.position };
+                    m.last_rotation = if keep { m.rotation } else { now.rotation };
+                    m.position = now.position;
+                    m.rotation = now.rotation;
+                }
+                if !same {
+                    if let Some(s) = world.shard.get_mut(e) {
+                        s.node = node;
+                        s.prop = prop;
+                    }
+                }
+            }
+            None => {
+                let e = world.spawn((Shard { node, prop }, now));
+                world.shards.push(e);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    while world.shards.len() > bodies.len() {
+        match world.shards.pop() {
+            Some(e) => {
+                let _gone = world.despawn(e);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Particles and trails from what happened, and one tick of them.
+#[partial]
+#[unconfined]
+pub fn effects(world: &mut World) {
+    let mut read = world.fx_read;
+    let blood = world.menu.model.settings.blood;
+    while let Some(&e) = world.happened.next(&mut read) {
+        let way = e.direction;
+        match e.kind {
+            SceneKind::Block | SceneKind::Lock | SceneKind::LockBroken => world.fx.sparks(e.point, way, 45),
+            SceneKind::Parry => world.fx.sparks(e.point, way, 90),
+            SceneKind::GuardBreak => world.fx.sparks(e.point, way, 110),
+            SceneKind::WallStrike => world.fx.sparks(e.point, way, 16),
+            SceneKind::Hit | SceneKind::Death => {
+                if blood {
+                    let many = match e.kind {
+                        SceneKind::Death => 80,
+                        _ => 34,
+                    };
+                    world.fx.blood(e.point, way, many);
+                } else {
+                    world.fx.dust(e.point, way, 5);
+                }
+            }
+            SceneKind::Cut => {
+                world.fx.shreds(e.point, way, 14);
+                world.fx.splinters(e.point, way, 6);
+            }
+            SceneKind::Break | SceneKind::Crash => {
+                world.fx.shreds(e.point, way, 45);
+                world.fx.splinters(e.point, way, 40);
+                world.fx.dust(e.point, way, 16);
+            }
+            SceneKind::BodyFall => world.fx.dust(e.point + Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.0, 0.3, 0.0), 22),
+            SceneKind::RoundStart => world.fx.clear(),
+            _ => {}
+        }
+    }
+    world.fx_read = read;
+    let frozen = match &world.bout.scene {
+        Some(scene) => scene.duel.hit_stop > 0 || world.menu.model.screen == Screen::Paused,
+        None => true,
+    };
+    if frozen {
+        return;
+    }
+    let mut blades: [Option<(Vec3, Vec3)>; 2] = [None, None];
+    let mut ground: f32 = 0.0;
+    if let Some(scene) = &world.bout.scene {
+        for who in 0..2u32 {
+            let fighter = if who == 0 { scene.duel.one } else { scene.duel.two };
+            let attacking = match fighter.action {
+                Action::Attack(_) => true,
+                _ => false,
+            };
+            if attacking {
+                if let Some((_, to, _)) = scene.duel.sweep(who.saturating_add(1)) {
+                    if let Some(slot) = blades.get_mut(who as usize) {
+                        *slot = Some((to.base, to.tip));
+                    }
+                }
+            }
+        }
+        let p = scene.duel.one.body.position;
+        ground = if p.y() < -0.2 { -0.5 } else { 0.0 };
+    }
+    world.fx.trail(true, match blades.get(0) { Some(&b) => b, None => None });
+    world.fx.trail(false, match blades.get(1) { Some(&b) => b, None => None });
+    world.fx.step(ground);
+}
+
+/// The camera's tick.
+#[partial]
+#[unconfined]
+pub fn watch(world: &mut World) {
+    let screen = world.menu.model.screen;
+    let dx = world.controls.look_x;
+    let dy = world.controls.look_y;
+    world.controls.look_x = 0;
+    world.controls.look_y = 0;
+    let scene = match &world.bout.scene {
+        Some(scene) => scene,
+        None => return,
+    };
+    let me = scene.one.position;
+    let them = scene.two.position;
+    let me = if scene.one.models.len() == 0 { scene.duel.one.body.position } else { me };
+    let them = if scene.two.models.len() == 0 { scene.duel.two.body.position } else { them };
+    let middle = (me + them).scale(0.5);
+    if !world.bout.live {
+        world.rig.circle(&scene.world, scene.data.camera.as_slice(), middle, 4.6, 1.75, 0.0012);
+        return;
+    }
+    let circling = scene.phase == Phase::FinalBlow || scene.phase == Phase::RoundOver || scene.phase == Phase::MatchOver;
+    if circling && !world.bout.circling {
+        world.rig.choose_side(&scene.world, me, them, 3.2);
+    }
+    world.bout.circling = circling;
+    match scene.phase {
+        Phase::Intro => world.rig.meet(&scene.world, scene.data.camera.as_slice(), me, them, scene.phase_ticks),
+        Phase::FinalBlow => {
+            let fallen = if scene.duel.one.vitals.alive() { them } else { me };
+            world.rig.circle(&scene.world, scene.data.camera.as_slice(), mix(middle, fallen, 0.6), 3.0, 2.2, 0.006)
+        }
+        Phase::RoundOver | Phase::MatchOver => world.rig.circle(&scene.world, scene.data.camera.as_slice(), middle, 3.9, 1.7, 0.003),
+        _ => {
+            if screen == Screen::Duel {
+                let sensitivity = add(0.0008, mul(of_u32(world.menu.model.settings.sensitivity), 0.000004));
+                let x = crate::num::real_of(dx);
+                let y = crate::num::real_of(dy);
+                world.rig.look(x, y, sensitivity, world.controls.locked);
+                world.rig.follow(&scene.world, scene.data.camera.as_slice(), me, them, world.controls.locked);
+            }
+        }
+    }
+}
+
+/// Where a match or a round begins the camera jumps.
+#[partial]
+#[unconfined]
+pub fn frame_round(world: &mut World) {
+    if let Some(scene) = &world.bout.scene {
+        let me = scene.duel.one.body.position;
+        let them = scene.duel.two.body.position;
+        world.rig.snap(&scene.world, scene.data.camera.as_slice(), me, them);
+        for _ in 0..40u32 {
+            world.rig.follow(&scene.world, scene.data.camera.as_slice(), me, them, true);
+        }
+        world.rig.cut();
+        world.rig.meet(&scene.world, scene.data.camera.as_slice(), me, them, 0);
+    }
+}
+
+/// The bars, the words and the end of the match.
+#[partial]
+#[unconfined]
+pub fn report(world: &mut World) {
+    let mut call: Option<Callout> = None;
+    let mut began = false;
+    let mut read = world.hud_read;
+    while let Some(&e) = world.happened.next(&mut read) {
+        match e.kind {
+            SceneKind::RoundStart => {
+                call = Some(Callout::Round);
+                began = true;
+            }
+            SceneKind::Parry => call = Some(Callout::Parry),
+            SceneKind::GuardBreak => call = Some(Callout::GuardBroken),
+            SceneKind::FinalBlow => call = Some(Callout::FinalBlow),
+            _ => {}
+        }
+    }
+    world.hud_read = read;
+    if began && world.bout.live {
+        frame_round(world);
+    }
+    let scene = match &world.bout.scene {
+        Some(scene) => scene,
+        None => return,
+    };
+    let fight_began = scene.phase == Phase::Fight && scene.phase_ticks <= 2;
+    let over = scene.phase == Phase::MatchOver && scene.phase_ticks > 120;
+    let won = scene.wins_one > scene.wins_two;
+    let hud = &mut world.menu.model.hud;
+    hud.health = scene.duel.one.vitals.health;
+    hud.rival_health = scene.duel.two.vitals.health;
+    hud.posture = scene.duel.one.vitals.posture;
+    hud.rival_posture = scene.duel.two.vitals.posture;
+    hud.wins = scene.wins_one;
+    hud.rival_wins = scene.wins_two;
+    hud.round = scene.round;
+    hud.rounds_to_win = scene.rounds_to_win;
+    hud.locked = match scene.duel.one.action {
+        Action::Lock => true,
+        _ => false,
+    };
+    hud.lock_share = crate::num::lock_share(scene.duel.one.push, scene.duel.two.push);
+    if fight_began && call == None {
+        hud.call(Callout::Fight);
+    }
+    if let Some(c) = call {
+        hud.call(c);
+    }
+    if over && world.bout.live && world.menu.model.screen == Screen::Duel {
+        world.menu.model.screen = if won { Screen::Victory } else { Screen::Defeat };
+    }
+}
+
+fn under(p: Vec3) -> Surface {
+    if p.y() < -0.2 {
+        Surface::Gravel
+    } else if p.x() > 6.9 || p.z() > 5.0 {
+        Surface::Wood
+    } else {
+        Surface::Tatami
+    }
+}
+
+/// Whether the thing is made mostly of paper.
+fn papery(kind: &Vec<u8>) -> bool {
+    let k = kind.as_slice();
+    k == b"shoji" || k == b"fusuma" || k == b"screen" || k == b"andon"
+}
+
+/// The frame's sound: the duel's moments to the director.
+#[partial]
+#[unconfined]
+pub fn listen(world: &mut World) {
+    let mut read = world.sound_read;
+    let mut events: Vec<Event> = Vec::new();
+    while let Some(&e) = world.happened.next(&mut read) {
+        let paper = match &world.bout.scene {
+            Some(scene) => match scene.data.items.as_slice().get(e.item as usize) {
+                Some(item) => papery(&item.kind),
+                None => false,
+            },
+            None => false,
+        };
+        events.push(Event { kind: sound::kind(e.kind), who: e.who, point: e.point, paper });
+    }
+    world.sound_read = read;
+    let listener = sound::listener(world.rig.now.eye, world.rig.now.target);
+    let millis = (world.time.real_delta_ns / 1_000_000).min(100) as u32;
+    let screen = world.menu.model.screen;
+    if let (Some(sound), Some(scene)) = (&mut world.sound, &world.bout.scene) {
+        let phase = if !world.bout.live || screen == Screen::Title {
+            Heard::Menu
+        } else {
+            match scene.phase {
+                Phase::Intro => Heard::Intro,
+                Phase::Fight => Heard::Fight,
+                Phase::FinalBlow => Heard::FinalBlow,
+                Phase::RoundOver => Heard::RoundOver,
+                Phase::MatchOver => Heard::MatchOver,
+            }
+        };
+        let one = scene.duel.one.body.position;
+        let two = scene.duel.two.body.position;
+        let winner: u32 = if scene.wins_one > scene.wins_two { 1 } else { 2 };
+        let frame = Frame { phase, millis, listener, feet: [one, two], surface: [under(one), under(two)], winner };
+        sound.frame(frame, &events);
+    }
+}

@@ -1,0 +1,79 @@
+//! Puts an `rb_audio::Mixer` on the audio thread. The game sends commands; the thread takes them before
+//! each piece of sound that it mixes.
+
+#![targets("x86_64-linux")]
+
+use rb_audio::mixer::{Command, Mixer, Play};
+use rb_platform::audio::{AudioSource, AudioStats, AudioThread, default_config};
+use std::sync::{Arc, Mutex};
+use std::vec::Vec;
+
+/// At most so many commands wait; more are dropped, so a stopped device can't fill the memory.
+const MOST_WAITING: usize = 1024;
+
+#[derive(Drop)]
+struct Source {
+    mixer: Mixer,
+    queue: Arc<Mutex<Vec<Command>>>,
+}
+
+impl AudioSource for Source {
+    fn render(&mut self, out: &mut Vec<u32>, frames: u32) {
+        let waiting = {
+            let mut guard = self.queue.lock();
+            core::mem::replace(&mut *guard, Vec::new())
+        };
+        for &command in waiting.as_slice() {
+            self.mixer.apply(command);
+        }
+        self.mixer.render(out, frames);
+    }
+}
+
+#[derive(Drop)]
+pub struct Speaker {
+    queue: Arc<Mutex<Vec<Command>>>,
+    thread: AudioThread,
+    next_id: u32,
+}
+
+impl Speaker {
+    /// Starts the audio thread with this mixer. A missing sound server shows in `stats`, not as an error.
+    #[partial]
+    #[unconfined]
+    pub fn start(mixer: Mixer) -> Speaker {
+        let queue: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let source = Source { mixer, queue: queue.clone() };
+        let thread = AudioThread::start(source, default_config());
+        Speaker { queue, thread, next_id: 1 }
+    }
+
+    pub fn send(&mut self, command: Command) {
+        let mut guard = self.queue.lock();
+        if guard.len() < MOST_WAITING {
+            guard.push(command);
+        }
+    }
+
+    /// Plays, and gives the voice's id for later commands.
+    pub fn play(&mut self, play: Play) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1).max(1);
+        self.send(Command::Play(id, play));
+        id
+    }
+
+    pub fn stats(&self) -> AudioStats {
+        self.thread.stats()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop(self) {
+        let Speaker { queue: _, thread, next_id: _ } = self;
+        thread.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests;

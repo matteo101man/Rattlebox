@@ -1,0 +1,268 @@
+//! Prints what `rb_asset` finds in GLB files and sounds, and how long loading takes.
+
+#![targets("x86_64-linux")]
+
+use std::time::Instant;
+use std::vec::Vec;
+
+use rb_asset::parallel;
+use rb_asset::{AssetServer, Error, Handle, LoadState};
+use rb_data::Model;
+
+#[unconfined]
+#[partial]
+fn report(path: &str, m: &Model) {
+    let (mut tris, mut verts, mut parts, mut joints, mut keys, mut tracks) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut low, mut high) = (f32::MAX, f32::MIN);
+    let mut weight_error = 0.0f32;
+    let mut influences = 0usize;
+    for mesh in m.meshes.as_slice() {
+        tris = tris.wrapping_add(mesh.indices.len() / 3);
+        verts = verts.wrapping_add(mesh.vertices.len());
+        parts = parts.wrapping_add(mesh.parts.len());
+        for v in mesh.vertices.as_slice() {
+            low = low.min(v.position[1]);
+            high = high.max(v.position[1]);
+        }
+        for s in mesh.skin.as_slice() {
+            let v = core::simd::f32x4::from_array(s.weights);
+            let off = (v.to_array()[0].mul_add(1.0, v.to_array()[1]).mul_add(1.0, v.to_array()[2])
+                .mul_add(1.0, v.to_array()[3])).mul_add(1.0, -1.0).abs();
+            weight_error = weight_error.max(off);
+            let mut n = 0usize;
+            for &w in &s.weights {
+                if w > 0.0 {
+                    n = n.wrapping_add(1);
+                }
+            }
+            influences = influences.max(n);
+        }
+    }
+    for s in m.skins.as_slice() {
+        joints = joints.max(s.joints.len());
+    }
+    for c in m.clips.as_slice() {
+        tracks = tracks.wrapping_add(c.tracks.len());
+        for t in c.tracks.as_slice() {
+            keys = keys.wrapping_add(t.times.len());
+        }
+    }
+    println!(
+        "{}: meshes {} parts {} tris {} verts {} nodes {} skins {} joints {} materials {} images {} clips {} tracks {} keys {}",
+        path, m.meshes.len(), parts, tris, verts, m.nodes.len(), m.skins.len(), joints, m.materials.len(),
+        m.images.len(), m.clips.len(), tracks, keys
+    );
+    if verts > 0 {
+        println!("    mesh-space y {}..{}  weight-sum err {}  max influences {}", low, high, weight_error, influences);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn describe(e: Error) {
+    match e {
+        Error::Io => println!("    cannot read the file"),
+        Error::Codec(c) => println!("    codec: {:?}", c),
+        Error::Invalid(s) => println!("    invalid: {}", s),
+        Error::Unsupported(s) => println!("    unsupported: {}", s),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn one(path: &str) -> bool {
+    let started = Instant::now();
+    let bytes = match rb_asset::files::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{}:", path);
+            describe(e);
+            return false;
+        }
+    };
+    let read = started.elapsed().as_millis();
+    let loaded = rb_asset::load_glb(&bytes);
+    let total = started.elapsed().as_millis();
+    match loaded {
+        Ok(m) => {
+            report(path, &m);
+            println!("    {} bytes: read {} ms, load {} ms", bytes.len(), read, total.saturating_sub(read));
+            true
+        }
+        Err(e) => {
+            println!("{}:", path);
+            describe(e);
+            false
+        }
+    }
+}
+
+const MODELS: [&str; 8] = [
+    "house/house_static.glb",
+    "house/doors.glb",
+    "house/props.glb",
+    "characters/player.glb",
+    "characters/rival.glb",
+    "characters/anims.glb",
+    "characters/katana.glb",
+    "characters/scabbard.glb",
+];
+
+const LIGHTMAPS: [&str; 4] = [
+    "house/lightmap_interior.png",
+    "house/lightmap_exterior.png",
+    "house/lightmap_doors.png",
+    "house/lightmap_props.png",
+];
+
+#[unconfined]
+#[partial]
+fn set(dir: &str) -> bool {
+    let mut good = true;
+    let started = Instant::now();
+    let mut server = AssetServer::new();
+    let mut models = Vec::new();
+    for name in MODELS {
+        models.push(server.load_model(&format!("{}/{}", dir, name)));
+    }
+    let mut maps = Vec::new();
+    for name in LIGHTMAPS {
+        maps.push(server.load_image(&format!("{}/{}", dir, name), false));
+    }
+    server.wait();
+    let house = rb_asset::load_house(&format!("{}/house/house.json", dir));
+    let characters = rb_asset::load_characters(&format!("{}/characters/characters.json", dir));
+    let total = started.elapsed().as_millis();
+    for (name, &h) in MODELS.iter().zip(models.as_slice()) {
+        match server.models.get(h) {
+            Some(m) => report(name, m),
+            None => {
+                good = false;
+                println!("{}: not loaded", name);
+                if let LoadState::Failed(e) = server.models.state(h) {
+                    describe(e);
+                }
+            }
+        }
+    }
+    for (name, &h) in LIGHTMAPS.iter().zip(maps.as_slice()) {
+        match server.images.get(h) {
+            Some(i) => println!("{}: {} x {}", name, i.width, i.height),
+            None => {
+                good = false;
+                println!("{}: not loaded", name);
+            }
+        }
+    }
+    match house {
+        Ok(h) => println!(
+            "house.json: doors {} props {} colliders {} lights {} extra spawns {} static lightmaps {}",
+            h.doors.len(), h.props.len(), h.collision.len(), h.lights.len(), h.extra_spawns.len(),
+            h.static_lightmaps.len()
+        ),
+        Err(e) => {
+            good = false;
+            println!("house.json:");
+            describe(e);
+        }
+    }
+    match characters {
+        Ok(c) => println!(
+            "characters.json: joints {} clips {} capsules {} attachments {}",
+            c.joints, c.clips.len(), c.capsules.len(), c.attachments.len()
+        ),
+        Err(e) => {
+            good = false;
+            println!("characters.json:");
+            describe(e);
+        }
+    }
+    println!("whole set on threads: {} ms", total);
+    let named = fracture_nodes(dir, &server, &models);
+    good && named
+}
+
+/// Every node that house.json names must be in the file it belongs to.
+#[unconfined]
+#[partial]
+fn fracture_nodes(dir: &str, server: &AssetServer, models: &[Handle<Model>]) -> bool {
+    let mut good = true;
+    let Ok(h) = rb_asset::load_house(&format!("{}/house/house.json", dir)) else { return false };
+    let (Some(&doors), Some(&props)) = (models.get(1), models.get(2)) else { return false };
+    for (handle, list) in [(doors, &h.doors), (props, &h.props)] {
+        let Some(model) = server.models.get(handle) else { return false };
+        let (mut named, mut missing) = (0usize, 0usize);
+        for b in list.as_slice() {
+            named = named.wrapping_add(1);
+            if rb_asset::spawn::find_node(model, &b.node).is_none() {
+                missing = missing.wrapping_add(1);
+            }
+            for n in b.fracture_nodes.as_slice() {
+                named = named.wrapping_add(1);
+                if rb_asset::spawn::find_node(model, n).is_none() {
+                    missing = missing.wrapping_add(1);
+                }
+            }
+        }
+        println!("house.json names {} nodes ({} missing), the file has {}", named, missing, model.nodes.len());
+        good &= missing == 0;
+    }
+    good
+}
+
+/// Decodes a sound and writes its samples, little endian, to `out`.
+#[unconfined]
+#[partial]
+fn sound(path: &str, out: &str) -> bool {
+    let started = Instant::now();
+    match rb_asset::load_sound(path) {
+        Ok(s) => {
+            let took = started.elapsed().as_micros();
+            println!("{}: {} Hz, {} channels, {} samples, {} us", path, s.rate, s.channels, s.samples.len(), took);
+            let mut bytes: Vec<u8> = Vec::new();
+            for &v in s.samples.as_slice() {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            if std::fs::write(out, &bytes).is_err() {
+                println!("    cannot write {}", out);
+                return false;
+            }
+            true
+        }
+        Err(e) => {
+            println!("{}:", path);
+            describe(e);
+            false
+        }
+    }
+}
+
+/// Exits with 1 if any file was refused, and with 2 if the arguments are wrong.
+#[unconfined]
+#[partial]
+fn main() {
+    let mut args = match std::env::try_args() {
+        Ok(a) => a,
+        Err(_) => std::process::exit(2),
+    };
+    drop(args.next());
+    let mut good = true;
+    while let Some(a) = args.next() {
+        if a.as_str() == "--sound" {
+            match (args.next(), args.next()) {
+                (Some(path), Some(out)) => good &= sound(&path, &out),
+                _ => std::process::exit(2),
+            }
+        } else if a.as_str() == "--set" {
+            match args.next() {
+                Some(dir) => good &= set(&dir),
+                None => std::process::exit(2),
+            }
+        } else {
+            good &= one(&a);
+        }
+    }
+    if !good {
+        std::process::exit(1);
+    }
+}

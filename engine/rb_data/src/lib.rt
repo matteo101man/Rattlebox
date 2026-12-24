@@ -1,0 +1,147 @@
+//! Plain data that the loader, the renderer, animation and physics share. No behaviour, no IO.
+//! Units: metres, seconds, radians. Axes: Y up, right handed, a character faces +Z. Colours are linear unless named `srgb`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+/// One vertex of a drawable mesh, as the GPU gets it (`tangent.w` is the bitangent's sign).
+#[derive(Clone, Copy)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 4],
+    pub uv: [f32; 2],
+    pub lightmap_uv: [f32; 2],
+}
+
+/// Four joints and their weights; it sits beside the `Vertex` with the same index.
+#[derive(Clone, Copy)]
+pub struct SkinVertex {
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+}
+
+/// A run of `indices` that is drawn with one material.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub material: u32,
+    pub bounds: Bounds,
+}
+
+/// `skin` is empty, or as long as `vertices`. Every index is below `vertices`' length: the loader checks both.
+#[derive(Drop)]
+pub struct Mesh {
+    pub name: Vec<u8>,
+    pub vertices: Vec<Vertex>,
+    pub skin: Vec<SkinVertex>,
+    pub indices: Vec<u32>,
+    pub parts: Vec<Part>,
+}
+
+/// RGBA8 pixels, row by row from the top. `pixels` is `width * height * 4` long.
+#[derive(Drop)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub srgb: bool,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Alpha {
+    Opaque,
+    Mask(f32),
+    Blend,
+}
+
+/// Metallic-roughness material. A texture is an index into `Model::images`.
+#[derive(Drop)]
+pub struct Material {
+    pub name: Vec<u8>,
+    pub base_color: [f32; 4],
+    pub emissive: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub base_color_image: Option<u32>,
+    pub normal_image: Option<u32>,
+    pub metal_rough_image: Option<u32>,
+    pub occlusion_image: Option<u32>,
+    pub emissive_image: Option<u32>,
+    pub alpha: Alpha,
+    pub double_sided: bool,
+}
+
+/// Translation, rotation as a quaternion (x, y, z, w), scale.
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+/// Parents come before children, so `parent` is below the node's own index.
+#[derive(Drop)]
+pub struct Node {
+    pub name: Vec<u8>,
+    pub parent: Option<u32>,
+    pub local: Pose,
+    pub mesh: Option<u32>,
+    pub skin: Option<u32>,
+}
+
+/// `inverse_bind` holds column-major 4x4 matrices, one for each joint. A joint is a node's index.
+#[derive(Drop)]
+pub struct Skin {
+    pub joints: Vec<u32>,
+    pub inverse_bind: Vec<[f32; 16]>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Channel {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+/// Keys of one channel of one node: `values` has 3 floats a key, or 4 for a rotation. Linear between keys.
+#[derive(Drop)]
+pub struct Track {
+    pub node: u32,
+    pub channel: Channel,
+    pub times: Vec<f32>,
+    pub values: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct Clip {
+    pub name: Vec<u8>,
+    pub duration: f32,
+    pub tracks: Vec<Track>,
+}
+
+/// Everything in one GLB file.
+#[derive(Drop)]
+pub struct Model {
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+    pub images: Vec<Image>,
+    pub nodes: Vec<Node>,
+    pub skins: Vec<Skin>,
+    pub clips: Vec<Clip>,
+}
+
+/// 16-bit samples, interleaved by channel.
+#[derive(Drop)]
+pub struct Sound {
+    pub rate: u32,
+    pub channels: u32,
+    pub samples: Vec<i16>,
+}

@@ -1,0 +1,237 @@
+//! `path=literal` words. Literals: `true`, `false`, `12`, `-3`, `1.5`, `"text"`, `#Variant`.
+//! A value at the empty path is written without `path=`. White space separates words.
+
+use crate::{Entry, Fields, Scalar};
+
+/// Why a text is not a field list.
+#[derive(Clone, Copy, Drop)]
+pub enum Problem {
+    /// A string that does not end, or a bad escape.
+    BadString,
+    /// A word that is not a literal.
+    BadLiteral,
+}
+
+/// Writes `text` in quotes.
+pub fn quote(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+            out.push(c);
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
+/// Writes one literal.
+pub fn literal(out: &mut String, value: &Scalar) {
+    match value {
+        Scalar::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Scalar::Int(v) => {
+            // The sign keeps a signed value signed when it is read again.
+            if *v >= 0 {
+                out.push('+');
+            }
+            out.push_str(v.to_string().as_str());
+        }
+        Scalar::UInt(v) => out.push_str(v.to_string().as_str()),
+        Scalar::Float(v) => {
+            let digits = v.to_string();
+            out.push_str(digits.as_str());
+            let mut whole = true;
+            for c in digits.as_str().chars() {
+                if c != '-' && !(c >= '0' && c <= '9') {
+                    whole = false;
+                }
+            }
+            if whole {
+                out.push_str(".0");
+            }
+        }
+        Scalar::Text(v) => quote(out, v.as_str()),
+        Scalar::Tag(v) => {
+            out.push('#');
+            out.push_str(v.as_str());
+        }
+    }
+}
+
+/// All entries on one line. A path must be free of white space, `=` and quotes, as macro names are.
+pub fn save(fields: &Fields) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for entry in fields.entries.as_slice() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        if !entry.path.is_empty() {
+            out.push_str(entry.path.as_str());
+            out.push('=');
+        }
+        literal(&mut out, &entry.value);
+    }
+    out
+}
+
+/// The value of a bare word (not a string).
+fn word_value(word: &str) -> Option<Scalar> {
+    if word == "true" {
+        return Some(Scalar::Bool(true));
+    }
+    if word == "false" {
+        return Some(Scalar::Bool(false));
+    }
+    let mut signed = false;
+    let mut digits = false;
+    let mut other = false;
+    let mut i: usize = 0;
+    let mut name = String::new();
+    let mut is_tag = false;
+    for c in word.chars() {
+        if i == 0 && c == '#' {
+            is_tag = true;
+        } else if is_tag {
+            name.push(c);
+        } else if i == 0 && (c == '-' || c == '+') {
+            signed = true;
+        } else if c >= '0' && c <= '9' {
+            digits = true;
+        } else {
+            other = true;
+        }
+        i = i.saturating_add(1);
+    }
+    if is_tag {
+        return if name.is_empty() { None } else { Some(Scalar::Tag(name)) };
+    }
+    if digits && !other {
+        if signed {
+            return match word.parse::<i64>() {
+                Ok(v) => Some(Scalar::Int(v)),
+                Err(_) => None,
+            };
+        }
+        return match word.parse::<u64>() {
+            Ok(v) => Some(Scalar::UInt(v)),
+            Err(_) => None,
+        };
+    }
+    match word.parse::<f32>() {
+        Ok(v) => Some(Scalar::Float(v)),
+        Err(_) => None,
+    }
+}
+
+/// What the parser is inside.
+#[derive(Clone, Copy, Drop)]
+enum State {
+    Between,
+    Word,
+    Text,
+    Escape,
+    /// Just after the closing quote.
+    Closed,
+}
+
+/// Reads a field list. Any input gives a list or a [`Problem`].
+pub fn load(source: &str) -> Result<Fields, Problem> {
+    let mut out = Fields::new();
+    let mut state = State::Between;
+    let mut path = String::new();
+    let mut has_path = false;
+    let mut word = String::new();
+    for c in source.chars() {
+        let space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        match state {
+            State::Between => {
+                if c == '"' {
+                    state = State::Text;
+                } else if !space {
+                    word.push(c);
+                    state = State::Word;
+                }
+            }
+            State::Word => {
+                if space {
+                    finish(&mut out, &mut path, &mut has_path, &mut word)?;
+                    state = State::Between;
+                } else if c == '=' && !has_path {
+                    path = word;
+                    word = String::new();
+                    has_path = true;
+                    state = State::Between;
+                } else {
+                    word.push(c);
+                }
+            }
+            State::Text => {
+                if c == '"' {
+                    let value = Scalar::Text(word);
+                    word = String::new();
+                    out.entries.push(Entry { path, value });
+                    path = String::new();
+                    has_path = false;
+                    state = State::Closed;
+                } else if c == '\\' {
+                    state = State::Escape;
+                } else {
+                    word.push(c);
+                }
+            }
+            State::Escape => {
+                if c == 'n' {
+                    word.push('\n');
+                } else if c == 't' {
+                    word.push('\t');
+                } else if c == 'r' {
+                    word.push('\r');
+                } else if c == '"' || c == '\\' {
+                    word.push(c);
+                } else {
+                    return Err(Problem::BadString);
+                }
+                state = State::Text;
+            }
+            State::Closed => {
+                if !space {
+                    return Err(Problem::BadString);
+                }
+                state = State::Between;
+            }
+        }
+    }
+    match state {
+        State::Word => finish(&mut out, &mut path, &mut has_path, &mut word)?,
+        State::Text | State::Escape => return Err(Problem::BadString),
+        State::Between => {
+            if has_path {
+                return Err(Problem::BadLiteral);
+            }
+        }
+        State::Closed => {}
+    }
+    Ok(out)
+}
+
+/// Ends a bare word: reads its value and adds the entry.
+fn finish(out: &mut Fields, path: &mut String, has_path: &mut bool, word: &mut String) -> Result<(), Problem> {
+    let value = match word_value(word.as_str()) {
+        Some(value) => value,
+        None => return Err(Problem::BadLiteral),
+    };
+    out.entries.push(Entry { path: String::from(path.as_str()), value });
+    *path = String::new();
+    *word = String::new();
+    *has_path = false;
+    Ok(())
+}

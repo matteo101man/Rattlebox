@@ -1,0 +1,17 @@
+//! Fork and join over a list of jobs: one scoped thread for each, halving, and Linux shares them out.
+
+use std::thread;
+
+/// Writes `work(job)` to the slot with the job's index.
+pub fn map<J: Sync, R: Send + Drop, F: Fn(&J) -> R + Sync + Unconditional + Drop>(jobs: &[J], out: &mut [Option<R>], work: &F) {
+    if jobs.len() > 1 && out.len() == jobs.len() {
+        let mid = jobs.len() / 2;
+        let (first, second) = jobs.split_at(mid);
+        let (front, back) = out.split_at_mut(mid);
+        thread::join(move || map(first, front, work), move || map(second, back, work));
+    } else {
+        for (slot, job) in out.iter_mut().zip(jobs) {
+            *slot = Some(work(job));
+        }
+    }
+}

@@ -1,0 +1,84 @@
+//! World lines to screen quads.
+
+use crate::Gizmos;
+use rb_math::{Mat4, Vec3, Vec4, yaw_of};
+use rb_render::{UiList, UiQuad};
+use rb_text::num::{plain, real};
+use rb_text::{Face, Text};
+
+/// How far in front of the eye a point must be.
+const NEAR: f32 = 0.05;
+
+fn clip(view_proj: Mat4, p: Vec3) -> [f32; 4] {
+    let a = p.0.to_array();
+    view_proj.mul_vec4(Vec4::new(a[0], a[1], a[2], 1.0)).0.to_array()
+}
+
+/// Cuts the part of the segment behind the eye; `None` if all of it is behind.
+pub fn clip_near(a: [f32; 4], b: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+    let ina = a[3] >= NEAR;
+    let inb = b[3] >= NEAR;
+    if ina && inb {
+        return Some((a, b));
+    }
+    if !ina && !inb {
+        return None;
+    }
+    let t = (real(NEAR) - real(a[3])) / (real(b[3]) - real(a[3]));
+    let one = |i: usize| -> f32 { plain(real(a[i % 4]) + (real(b[i % 4]) - real(a[i % 4])) * t) };
+    let cut = [one(0), one(1), one(2), NEAR];
+    if ina { Some((a, cut)) } else { Some((cut, b)) }
+}
+
+/// Window pixels of a clip-space point with a positive w.
+pub fn to_screen(p: [f32; 4], width: f32, height: f32) -> (f32, f32) {
+    let w = real(if p[3] > NEAR { p[3] } else { NEAR });
+    let x = (real(p[0]) / w * real(0.5) + real(0.5)) * real(width);
+    let y = (real(0.5) - real(p[1]) / w * real(0.5)) * real(height);
+    (plain(x), plain(y))
+}
+
+impl Gizmos {
+    /// Appends a quad per visible line, `thickness` pixels wide, and the labels as glyph quads.
+    pub fn draw(&self, view_proj: Mat4, width: f32, height: f32, thickness: f32, text: &mut Text, list: &mut UiList) {
+        let mut i: usize = 0;
+        while i < self.lines.len() {
+            if let Some(&line) = self.lines.get(i) {
+                if let Some((a, b)) = clip_near(clip(view_proj, line.a), clip(view_proj, line.b)) {
+                    let (ax, ay) = to_screen(a, width, height);
+                    let (bx, by) = to_screen(b, width, height);
+                    let dx = plain(real(bx) - real(ax));
+                    let dy = plain(real(by) - real(ay));
+                    let long = plain(real(dx) * real(dx) + real(dy) * real(dy)).sqrt();
+                    if long > 0.0 && long < 100000.0 {
+                        let mx = (real(ax) + real(bx)) * real(0.5);
+                        let my = (real(ay) + real(by)) * real(0.5);
+                        let x = plain(mx - real(long) * real(0.5));
+                        let y = plain(my - real(thickness) * real(0.5));
+                        let mut q = UiQuad::new(x, y, long, thickness, line.color);
+                        // The angle from the x axis toward y (down the screen), which is clockwise.
+                        q.rotation = yaw_of(dy, dx);
+                        list.push(q);
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let mut k: usize = 0;
+        while k < self.labels.len() {
+            if let Some(label) = self.labels.get(k) {
+                let p = clip(view_proj, label.at);
+                if p[3] >= NEAR {
+                    let (x, y) = to_screen(p, width, height);
+                    if x > -2000.0 && x < 20000.0 && y > -2000.0 && y < 20000.0 {
+                        let px: i32 = core::num::casts::FloatCast::cast(x);
+                        let py: i32 = core::num::casts::FloatCast::cast(y);
+                        rb_ui::draw::draw_line(list, text, Face::Regular, 16, 0, px.saturating_add(5),
+                            py.saturating_sub(5), label.color, label.text.as_str());
+                    }
+                }
+            }
+            k = k.saturating_add(1);
+        }
+    }
+}

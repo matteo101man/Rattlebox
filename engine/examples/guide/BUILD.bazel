@@ -1,0 +1,34 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The code of the guides in docs/. `rattle_test` builds it with its proofs and runs it.
+rattle_library(
+    name = "guide",
+    deps = [
+        "//rb_app",
+        "//rb_bounds",
+        "//rb_curve",
+        "//rb_data",
+        "//rb_dev",
+        "//rb_mesh",
+        "//rb_noise",
+        "//rb_fuzzy",
+        "//rb_inspector",
+        "//rb_remote",
+        "//rb_utils",
+        "//rb_random",
+        "//rb_reflect",
+        "//rb_scene",
+        "//rb_settings",
+        "//rb_ecs",
+        "//rb_math",
+        "//rb_tasks",
+        "//rb_transform",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "guide_test",
+    size = "small",
+    crate = ":guide",
+)

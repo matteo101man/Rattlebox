@@ -1,0 +1,52 @@
+//! Text helpers.
+
+/// At most `limit` characters. A cut text ends in `..`, which counts toward the limit.
+pub fn clip(text: &str, limit: usize) -> String {
+    let mut count: usize = 0;
+    for _ in text.chars() {
+        count = count.saturating_add(1);
+    }
+    let cut = count > limit;
+    let keep = if cut { limit.saturating_sub(2) } else { count };
+    let mut out = String::new();
+    let mut n: usize = 0;
+    for c in text.chars() {
+        if n < keep {
+            out.push(c);
+        }
+        n = n.saturating_add(1);
+    }
+    if cut && limit >= 2 {
+        out.push_str("..");
+    }
+    out
+}
+
+/// `text` with spaces before it up to `width` characters.
+pub fn pad_left(text: &str, width: usize) -> String {
+    let mut count: usize = 0;
+    for _ in text.chars() {
+        count = count.saturating_add(1);
+    }
+    let mut out = String::new();
+    for _ in 0..width.saturating_sub(count) {
+        out.push(' ');
+    }
+    out.push_str(text);
+    out
+}
+
+/// Milliseconds as `m:ss.t`.
+pub fn clock(millis: u64) -> String {
+    let tenths = (millis / 100) % 10;
+    let seconds = (millis / 1000) % 60;
+    let mut out = (millis / 60_000).to_string();
+    out.push(':');
+    if seconds < 10 {
+        out.push('0');
+    }
+    out.push_str(seconds.to_string().as_str());
+    out.push('.');
+    out.push_str(tenths.to_string().as_str());
+    out
+}

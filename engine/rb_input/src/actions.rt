@@ -1,0 +1,162 @@
+//! Actions of a game and the codes bound to them. An action is a small number of the game's own.
+
+use crate::state::InputState;
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub struct Binding {
+    pub action: u16,
+    pub code: u32,
+}
+
+#[derive(Drop)]
+pub struct ActionMap {
+    pub bindings: Vec<Binding>,
+}
+
+impl ActionMap {
+    pub fn new() -> ActionMap {
+        ActionMap { bindings: Vec::new() }
+    }
+
+    /// Adds a code for an action; an action may have several.
+    pub fn bind(&mut self, action: u16, code: u32) {
+        self.bindings.push(Binding { action, code });
+    }
+
+    /// Makes `code` the only code of `action`, and takes it from any other action.
+    pub fn rebind(&mut self, action: u16, code: u32) {
+        let mut kept: usize = 0;
+        let mut i: usize = 0;
+        while i < self.bindings.len() {
+            let b = match self.bindings.get(i) {
+                Some(&b) => b,
+                None => break,
+            };
+            if b.action != action && b.code != code {
+                if let Some(slot) = self.bindings.get_mut(kept) {
+                    *slot = b;
+                }
+                kept = kept.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        self.bindings.truncate(kept);
+        self.bind(action, code);
+    }
+
+    /// The first code of an action, for a menu's label.
+    pub fn code_of(&self, action: u16) -> Option<u32> {
+        let mut i: usize = 0;
+        while i < self.bindings.len() {
+            if let Some(&b) = self.bindings.get(i) {
+                if b.action == action {
+                    return Some(b.code);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    fn any(&self, state: &InputState, action: u16, what: u8) -> bool {
+        let mut i: usize = 0;
+        while i < self.bindings.len() {
+            if let Some(&b) = self.bindings.get(i) {
+                if b.action == action {
+                    let hit = if what == 0 {
+                        state.down(b.code)
+                    } else if what == 1 {
+                        state.pressed(b.code)
+                    } else {
+                        state.released(b.code)
+                    };
+                    if hit {
+                        return true;
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
+
+    pub fn down(&self, state: &InputState, action: u16) -> bool {
+        self.any(state, action, 0)
+    }
+
+    pub fn pressed(&self, state: &InputState, action: u16) -> bool {
+        self.any(state, action, 1)
+    }
+
+    pub fn released(&self, state: &InputState, action: u16) -> bool {
+        self.any(state, action, 2)
+    }
+
+    /// -1, 0 or 1 from two opposite actions.
+    pub fn axis(&self, state: &InputState, negative: u16, positive: u16) -> i32 {
+        let n: i32 = if self.down(state, negative) { -1 } else { 0 };
+        let p: i32 = if self.down(state, positive) { 1 } else { 0 };
+        n.saturating_add(p)
+    }
+}
+
+/// A name of a code for the screen.
+pub fn code_name(code: u32) -> &'static str {
+    match code {
+        0x2000_0001 => "Left mouse",
+        0x2000_0002 => "Middle mouse",
+        0x2000_0003 => "Right mouse",
+        0x20 => "Space",
+        0xff08 => "Backspace",
+        0xff09 => "Tab",
+        0xff0d => "Enter",
+        0xff1b => "Escape",
+        0xff51 => "Left",
+        0xff52 => "Up",
+        0xff53 => "Right",
+        0xff54 => "Down",
+        0xffe1 => "Left shift",
+        0xffe2 => "Right shift",
+        0xffe3 => "Left control",
+        0xffe4 => "Right control",
+        0xffe9 => "Left alt",
+        0x30 => "0",
+        0x31 => "1",
+        0x32 => "2",
+        0x33 => "3",
+        0x34 => "4",
+        0x35 => "5",
+        0x36 => "6",
+        0x37 => "7",
+        0x38 => "8",
+        0x39 => "9",
+        0x61 => "A",
+        0x62 => "B",
+        0x63 => "C",
+        0x64 => "D",
+        0x65 => "E",
+        0x66 => "F",
+        0x67 => "G",
+        0x68 => "H",
+        0x69 => "I",
+        0x6a => "J",
+        0x6b => "K",
+        0x6c => "L",
+        0x6d => "M",
+        0x6e => "N",
+        0x6f => "O",
+        0x70 => "P",
+        0x71 => "Q",
+        0x72 => "R",
+        0x73 => "S",
+        0x74 => "T",
+        0x75 => "U",
+        0x76 => "V",
+        0x77 => "W",
+        0x78 => "X",
+        0x79 => "Y",
+        0x7a => "Z",
+        _ => "Key",
+    }
+}

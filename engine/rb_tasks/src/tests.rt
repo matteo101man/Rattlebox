@@ -1,0 +1,106 @@
+use crate::{chunk_len, par_chunks};
+
+fn number(first: usize, chunk: &mut [u64]) {
+    let mut at = first as u64;
+    for item in chunk {
+        *item = item.wrapping_add(at.wrapping_mul(2));
+        at = at.wrapping_add(1);
+    }
+}
+
+#[test]
+fn every_item_is_visited_once() panics_only_if { ⊤ } {
+    let mut items: Vec<u64> = Vec::new();
+    for _ in 0..1000 {
+        items.push(1);
+    }
+    par_chunks(items.as_mut_slice(), 7, &number);
+    let mut i: u64 = 0;
+    for &item in items.as_slice() {
+        assert!(item == i.wrapping_mul(2).wrapping_add(1));
+        i = i.wrapping_add(1);
+    }
+    assert!(i == 1000);
+}
+
+#[test]
+fn chunk_lengths() panics_only_if { ⊤ } {
+    assert!(chunk_len(10, 4) == 3);
+    assert!(chunk_len(8, 4) == 2);
+    assert!(chunk_len(0, 4) == 1);
+    assert!(chunk_len(3, 0) == 3);
+}
+
+use crate::{Job, Pool, spawn};
+
+#[derive(Drop)]
+struct Sum {
+    items: Vec<u64>,
+    total: u64,
+}
+
+impl Job for Sum {
+    fn run(&mut self) {
+        let mut total: u64 = 0;
+        for &item in self.items.as_slice() {
+            total = total.wrapping_add(item);
+        }
+        self.total = total;
+    }
+}
+
+fn jobs(count: u64) -> Vec<Sum> {
+    let mut jobs = Vec::new();
+    let mut i: u64 = 0;
+    while i < count {
+        let mut items = Vec::new();
+        for _ in 0..1000 {
+            items.push(i);
+        }
+        jobs.push(Sum { items, total: 0 });
+        i = i.wrapping_add(1);
+    }
+    jobs
+}
+
+#[test]
+fn a_pool_gives_jobs_back_in_order() panics_only_if { ⊤ } {
+    let mut pool: Pool<Sum> = Pool::new(4);
+    let mut round: u32 = 0;
+    while round < 200 {
+        let done = pool.run(jobs(16));
+        assert!(done.len() == 16);
+        let mut i: u64 = 0;
+        for job in done.as_slice() {
+            assert!(job.total == i.wrapping_mul(1000));
+            i = i.wrapping_add(1);
+        }
+        round = round.wrapping_add(1);
+    }
+    assert!(pool.run(Vec::new()).len() == 0);
+    pool.shutdown();
+}
+
+#[test]
+fn a_pool_without_workers_still_runs() panics_only_if { ⊤ } {
+    let mut pool: Pool<Sum> = Pool::new(0);
+    assert!(pool.run(jobs(3)).len() == 3);
+    pool.shutdown();
+}
+
+fn forty_two() -> u64 {
+    42
+}
+
+#[test]
+fn a_background_task_is_taken_once() panics_only_if { ⊤ } {
+    let mut task = spawn(forty_two);
+    while !task.is_finished() {
+        std::thread::yield_now();
+    }
+    match task.take() {
+        Some(value) => assert!(value == 42),
+        None => assert!(false),
+    }
+    assert!(task.take().is_none());
+}

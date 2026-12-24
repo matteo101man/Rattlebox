@@ -1,0 +1,24 @@
+//! The screens of the duel: title, settings with key rebinding, loading, the duel's HUD, pause, victory and
+//! defeat, with fades. No IO and no ECS: the game keeps a `Model`, gives `Front` the input of each frame,
+//! acts on the commands it returns, and draws the list it fills.
+//!
+//! ```text
+//! let commands = front.frame(&mut model, &mut input, millis);   // before the game's own step
+//! front.draw(&model, &mut text, &mut list, width, height, None); // None: the 3D scene is behind
+//! ```
+//!
+//! What a screen shows is made from the `Model` alone (`screens`); `Front` adds only what the widgets
+//! remember: the focus, animations and a key being waited for.
+
+#![targets("x86_64-linux")]
+
+pub mod backdrop;
+pub mod front;
+pub mod model;
+pub mod screens;
+
+pub use front::Front;
+pub use model::{Callout, Command, Hud, Model, Screen, Settings};
+
+#[cfg(test)]
+mod tests;

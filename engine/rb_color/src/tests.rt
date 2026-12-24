@@ -1,0 +1,28 @@
+use crate::*;
+use core::simd::prelude::*;
+
+fn near(a: f32x4, b: f32x4) -> bool {
+    let d = (a - b) * (a - b);
+    d.reduce_sum() < 0.0001
+}
+
+#[test]
+fn srgb_known_answers()
+    panics_only_if { ⊤ }
+{
+    let half = srgb_to_linear(f32x4::from_array([0.5, 1.0, 0.0, 0.0]));
+    assert!(near(half, f32x4::from_array([0.2140, 1.0, 0.0, 0.0])));
+    let back = linear_to_srgb(half);
+    assert!(near(back, f32x4::from_array([0.5, 1.0, 0.0, 0.0])));
+}
+
+#[test]
+fn neutral_table_is_the_identity_at_its_ends()
+    panics_only_if { ⊤ }
+{
+    let table = lut(Grade::neutral());
+    let s = table.as_slice();
+    assert!(table.len() == 131072);
+    assert!(s.get(0) == Some(&0) && s.get(1) == Some(&0) && s.get(2) == Some(&0));
+    assert!(s.get(131068) == Some(&255) && s.get(131069) == Some(&255) && s.get(131070) == Some(&255));
+}

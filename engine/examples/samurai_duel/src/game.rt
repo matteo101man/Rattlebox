@@ -1,0 +1,550 @@
+//! The ECS world, its systems and the states.
+
+use crate::art::{self, Art};
+use crate::auto::{self, Auto};
+use crate::camera::Rig;
+use crate::compose::{self, Stage as Picture};
+use crate::fx::Fx;
+use crate::play::{self, Controls};
+use crate::screens::Menu;
+use crate::sound::{self, Sound};
+use crate::store;
+use crate::{Options, fail};
+use rb_app::{App, Stage, State, StateValue, Time, Transition, system, timed_world};
+use rb_color::Grade;
+use rb_combat::Level;
+use rb_duel::{HouseData, Rig as Skeleton, Scene, SceneKind};
+use rb_duel_ui::{Command, Screen};
+use rb_ecs::{Cursor, Entity, world};
+use rb_input::InputState;
+use rb_input::event::from_event;
+use rb_math::{Quat, Vec3};
+use rb_pbr::{Quality, Renderer, ShadowSizes};
+use rb_platform::{Clock, Event, Window};
+use rb_render::Gpu;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Fighter {
+    pub who: u32,
+}
+
+/// One fighter's pose at the last two steps: joint matrices in the model's space, and where the model,
+/// the sword hand and the hip are.
+#[derive(Drop)]
+pub struct Pose {
+    pub joints: Vec<[f32; 16]>,
+    pub before_joints: Vec<[f32; 16]>,
+    pub place: rb_math::Affine,
+    pub before_place: rb_math::Affine,
+    pub hand: rb_math::Affine,
+    pub before_hand: rb_math::Affine,
+    pub hip: rb_math::Affine,
+    pub before_hip: rb_math::Affine,
+    pub drawn: bool,
+}
+
+impl Pose {
+    pub fn new() -> Pose {
+        let at = rb_math::Affine::identity();
+        Pose {
+            joints: Vec::new(),
+            before_joints: Vec::new(),
+            place: at,
+            before_place: at,
+            hand: at,
+            before_hand: at,
+            hip: at,
+            before_hip: at,
+            drawn: false,
+        }
+    }
+}
+
+/// A loose piece: which mesh.
+#[derive(Clone, Copy, Drop)]
+pub struct Shard {
+    pub node: u32,
+    pub prop: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Motion {
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub last_position: Vec3,
+    pub last_rotation: Quat,
+}
+
+/// Something that happened in the duel: `rb_duel::SceneEvent` as a message.
+#[derive(Clone, Copy, Drop)]
+pub struct Happened {
+    pub kind: SceneKind,
+    pub who: u32,
+    pub item: u32,
+    pub point: Vec3,
+    pub direction: Vec3,
+}
+
+#[derive(Drop)]
+pub struct Device {
+    pub window: Window,
+    pub gpu: Gpu,
+    pub renderer: Renderer,
+    pub clock: Clock,
+    pub width: u32,
+    pub height: u32,
+    pub pointer: bool,
+    pub fullscreen: bool,
+}
+
+/// The match and what goes with it.
+#[derive(Drop)]
+pub struct Bout {
+    pub scene: Option<Scene>,
+    /// A match is on, under whatever screen; else the two stand for the title.
+    pub live: bool,
+    pub ticks: u32,
+    /// The camera is going round the two.
+    pub circling: bool,
+    pub seed: u32,
+    /// Loading's step.
+    pub loading: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Mode {
+    Boot,
+    Loading,
+    Title,
+    Settings,
+    Duel,
+    Paused,
+    Victory,
+    Defeat,
+}
+
+impl StateValue for Mode {
+    fn code(self) -> u32 {
+        match self {
+            Mode::Boot => 0,
+            Mode::Loading => 1,
+            Mode::Title => 2,
+            Mode::Settings => 3,
+            Mode::Duel => 4,
+            Mode::Paused => 5,
+            Mode::Victory => 6,
+            Mode::Defeat => 7,
+        }
+    }
+}
+
+world! {
+    pub struct World {
+        components {
+            fighter: Fighter,
+            pose: Pose,
+            shard: Shard,
+            motion: Motion,
+        }
+        resources {
+            time: Time,
+            mode: State<Mode>,
+            options: Options,
+            device: Device,
+            input: InputState,
+            controls: Controls,
+            menu: Menu,
+            art: Option<Art>,
+            bout: Bout,
+            stage: Picture,
+            rig: Rig,
+            fx: Fx,
+            sound: Option<Sound>,
+            auto: Auto,
+            commands_from_script: Vec<Command>,
+            shards: Vec<Entity>,
+            fx_read: Cursor,
+            hud_read: Cursor,
+            sound_read: Cursor,
+            quit: bool,
+        }
+        messages { happened: Happened, }
+        events { }
+        hashed { }
+    }
+}
+
+timed_world!(World, time);
+
+fn setup(world: &mut World) {
+    let _one = world.spawn((Fighter { who: 1 }, Pose::new()));
+    let _two = world.spawn((Fighter { who: 2 }, Pose::new()));
+}
+
+fn level_of(difficulty: u32) -> Level {
+    match difficulty {
+        0 => Level::Novice,
+        1 => Level::Adept,
+        _ => Level::Master,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn begin_match(world: &mut World) {
+    let rival = level_of(world.menu.model.settings.difficulty);
+    world.bout.seed = world.bout.seed.wrapping_add(1);
+    let seed = world.bout.seed;
+    if let Some(scene) = &mut world.bout.scene {
+        scene.set_levels(Level::Master, rival);
+        scene.restart(seed);
+    }
+    world.bout.live = true;
+    world.controls = Controls::new();
+    world.fx.clear();
+    play::frame_round(world);
+}
+
+/// The two stand in the house behind the title.
+#[partial]
+#[unconfined]
+fn leave_match(world: &mut World) {
+    world.bout.live = false;
+    // Round 0 of a match starts in the middle of the house.
+    if let Some(scene) = &mut world.bout.scene {
+        scene.restart(3);
+    }
+    world.fx.clear();
+}
+
+#[partial]
+#[unconfined]
+fn apply_settings(world: &mut World) {
+    let master = crate::num::mul(crate::num::of_u32(world.menu.model.settings.master), 0.001);
+    let music = crate::num::mul(crate::num::of_u32(world.menu.model.settings.music), 0.001);
+    let effects = crate::num::mul(crate::num::of_u32(world.menu.model.settings.effects), 0.001);
+    if let Some(sound) = &mut world.sound {
+        sound.volumes(master, music, effects);
+    }
+    let fullscreen = world.menu.model.settings.fullscreen;
+    if fullscreen != world.device.fullscreen {
+        world.device.fullscreen = fullscreen;
+        if world.device.window.set_fullscreen(fullscreen).is_err() {
+            eprintln!("rattlebox: the window manager refused full screen");
+        }
+    }
+    world.device.renderer.settings.blood = world.menu.model.settings.blood;
+    apply_quality(world);
+}
+
+/// Low, Medium, High, or High with the picture's size following the frame time.
+fn apply_quality(world: &mut World) {
+    let chosen = world.menu.model.settings.quality;
+    let preset = match chosen {
+        0 => Quality::Low,
+        1 => Quality::Medium,
+        _ => Quality::High,
+    };
+    world.device.renderer.settings.set_quality(preset);
+    world.device.renderer.settings.target_us = if chosen == 3 { 16_667 } else { 0 };
+    if chosen != 3 {
+        world.device.renderer.settings.render_scale = if chosen == 0 { 75 } else { 100 };
+    }
+}
+
+#[partial]
+#[unconfined]
+fn keep_settings(world: &mut World) {
+    if let Some(path) = world.options.settings {
+        store::save(path, &world.menu.model);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn command(world: &mut World, command: Command) {
+    if let Some(sound) = &mut world.sound {
+        sound.click(command != Command::SettingsChanged);
+    }
+    match command {
+        Command::Begin | Command::Restart | Command::Train => begin_match(world),
+        Command::ToTitle => leave_match(world),
+        Command::Quit => world.quit = true,
+        Command::SettingsChanged => {
+            apply_settings(world);
+            keep_settings(world);
+        }
+        Command::Pause | Command::Resume | Command::OpenSettings | Command::Back | Command::OpenMoves => {}
+    }
+}
+
+/// The window's events into the input state.
+#[partial]
+#[unconfined]
+fn poll(world: &mut World) {
+    world.input.begin_frame();
+    let events = world.device.window.poll();
+    for &event in events.as_slice() {
+        match event {
+            Event::Close => world.quit = true,
+            Event::Resize(w, h) => {
+                world.device.width = u32::from(w);
+                world.device.height = u32::from(h);
+                world.device.renderer.resize(&mut world.device.gpu, u32::from(w), u32::from(h));
+            }
+            Event::Focus(false) => {
+                if world.menu.model.screen == Screen::Duel && world.auto.shots == None && world.auto.bench_seconds == 0 {
+                    world.menu.command(Command::Pause);
+                }
+            }
+            _ => {}
+        }
+        if let Some(input) = from_event(event) {
+            world.input.feed(input);
+        }
+    }
+}
+
+/// The screens take the frame's input; their commands are carried out.
+#[partial]
+#[unconfined]
+fn menus(world: &mut World) {
+    if world.art.is_none() {
+        return;
+    }
+    let millis = (world.time.real_delta_ns / 1_000_000).min(100) as u32;
+    play::latch(world);
+    // F11: full screen, from anywhere.
+    if world.input.pressed(0xffc8) {
+        world.menu.model.settings.fullscreen = !world.menu.model.settings.fullscreen;
+        apply_settings(world);
+        keep_settings(world);
+    }
+    let given = world.menu.frame(&mut world.input, millis);
+    for &c in given.as_slice() {
+        command(world, c);
+    }
+    let mut scripted: Vec<Command> = Vec::new();
+    core::mem::swap(&mut scripted, &mut world.commands_from_script);
+    for &c in scripted.as_slice() {
+        world.menu.command(c);
+        command(world, c);
+    }
+}
+
+/// The state follows the screen, and the pointer the state.
+#[partial]
+#[unconfined]
+fn follow(world: &mut World) {
+    let mode = match world.menu.model.screen {
+        Screen::Loading => if world.art.is_none() { Mode::Boot } else { Mode::Loading },
+        Screen::Title => Mode::Title,
+        Screen::Settings | Screen::Moves => Mode::Settings,
+        Screen::Duel => Mode::Duel,
+        Screen::Paused => Mode::Paused,
+        Screen::Victory => Mode::Victory,
+        Screen::Defeat => Mode::Defeat,
+    };
+    if world.mode.get().code() != mode.code() {
+        world.mode.set(mode);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn capture_pointer(world: &mut World, on: bool) {
+    // A scripted run leaves the person's pointer alone.
+    let on = on && world.auto.shots == None && world.auto.bench_seconds == 0 && world.auto.film.is_none() && !world.auto.dump;
+    if on != world.device.pointer {
+        world.device.pointer = on;
+        if world.device.window.capture_pointer(on).is_err() {
+            eprintln!("rattlebox: can't capture the pointer");
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn enter_duel(world: &mut World) {
+    capture_pointer(world, true);
+    if let Some(sound) = &mut world.sound {
+        sound.muffle(0.0);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn enter_menu(world: &mut World) {
+    capture_pointer(world, false);
+    let paused = world.menu.model.screen == Screen::Paused;
+    if let Some(sound) = &mut world.sound {
+        sound.muffle(if paused { 900.0 } else { 0.0 });
+    }
+}
+
+/// Begin shows the loading screen for a moment; the house is already there.
+fn settle(world: &mut World) {
+    if world.art.is_some() && world.menu.model.screen == Screen::Loading {
+        world.bout.loading = world.bout.loading.saturating_add(1);
+        world.menu.model.loading = world.bout.loading.saturating_mul(60).min(1000);
+        if world.bout.loading > 18 {
+            world.bout.loading = 0;
+            world.menu.model.screen = Screen::Duel;
+        }
+    }
+}
+
+/// Loads one part of the game a frame, so that the loading screen moves.
+#[partial]
+#[unconfined]
+fn load(world: &mut World) {
+    if world.art.is_some() || world.stage.frame < 2 {
+        return;
+    }
+    let assets = world.options.assets;
+    let owned;
+    let set: &str = match world.options.characters {
+        Some(set) => set,
+        None => {
+            owned = format!("{}/characters", assets);
+            owned.as_str()
+        }
+    };
+    world.menu.model.loading = 100;
+    let house = match rb_asset::load_house(format!("{}/house/house.json", assets).as_str()) {
+        Ok(house) => house,
+        Err(_) => fail("can't read house.json"),
+    };
+    let data = match rb_asset::load_characters(format!("{}/characters.json", set).as_str()) {
+        Ok(data) => data,
+        Err(_) => fail("can't read characters.json"),
+    };
+    // Before the textures are sent: the low quality halves the large ones.
+    apply_quality(world);
+    let level = art::level(&mut world.device.renderer, &mut world.device.gpu, assets, &house);
+    let player = art::open_model(format!("{}/player.glb", set).as_str());
+    let rival = art::open_model(format!("{}/rival.glb", set).as_str());
+    let animations = art::open_model(format!("{}/anims.glb", set).as_str());
+    let doors = art::open_model(format!("{}/house/doors.glb", assets).as_str());
+    let props = art::open_model(format!("{}/house/props.glb", assets).as_str());
+    let one = Skeleton::new(&player, &animations, &data);
+    let two = Skeleton::new(&rival, &animations, &data);
+    let cast = art::cast(&mut world.device.renderer, &mut world.device.gpu, set, &data, player, rival);
+    world.device.gpu.flush();
+    let house_data = HouseData::new(&house, &doors, &props);
+    world.bout.scene = Some(Scene::new(house_data, Some(one), Some(two), Level::Master, Level::Adept, world.bout.seed));
+    world.art = Some(Art { level, cast });
+    world.sound = Some(sound::open());
+    apply_settings(world);
+    leave_match(world);
+    world.menu.model.loading = 1000;
+    world.menu.model.screen = Screen::Title;
+    println!("loaded in {} ms", world.device.clock.micros() / 1000);
+}
+
+/// Draws the frame, and takes its picture if the script asks.
+#[partial]
+#[unconfined]
+fn render(world: &mut World) {
+    let start = world.device.clock.micros();
+    let camera = compose::compose(world);
+    let (width, height) = (world.device.width, world.device.height);
+    world.menu.draw(width, height);
+    if !world.menu.uploaded || world.menu.atlas != u64::from(world.menu.text.atlas.version) {
+        let rgba = rb_ui::atlas_rgba(&world.menu.text);
+        let (w, h) = (world.menu.text.atlas.width, world.menu.text.atlas.height);
+        world.device.renderer.ui_texture(&mut world.device.gpu, rb_ui::ATLAS_TEXTURE, w, h, rgba.as_slice());
+        world.menu.atlas = u64::from(world.menu.text.atlas.version);
+        world.menu.uploaded = true;
+    }
+    let seconds = rb_app::time::seconds(world.time.real_elapsed_ns);
+    let composed = world.device.clock.micros();
+    if world.bout.live && world.auto.film.is_none() {
+        world.device.renderer.adapt(world.time.real_delta_ns / 1000);
+    }
+    world.device.renderer.draw(&mut world.device.gpu, &world.stage.picture, camera, &world.menu.list, seconds);
+    let sent = world.device.clock.micros();
+    if let (Some(directory), Screen::Duel) = (world.auto.film, world.menu.model.screen) {
+        world.auto.filmed = world.auto.filmed.saturating_add(1);
+        if world.auto.filmed % 5 == 0 {
+            let pixels = world.device.gpu.present_and_capture();
+            let name = format!("f{}", 1000u32.saturating_add(world.auto.filmed / 5));
+            auto::save(directory, name.as_str(), pixels.as_slice(), width, height);
+            if world.auto.filmed >= 900 {
+                world.quit = true;
+            }
+            return;
+        }
+    }
+    match (world.auto.capture, world.auto.shots) {
+        (Some(name), Some(directory)) => {
+            let pixels = world.device.gpu.present_and_capture();
+            auto::save(directory, name, pixels.as_slice(), width, height);
+            println!("shot {}", name);
+            world.auto.capture = None;
+        }
+        _ => world.device.gpu.present(),
+    }
+    if world.bout.live && world.auto.bench_seconds > 0 {
+        let shown = world.device.clock.micros();
+        auto::count(&mut world.auto, [start, composed, sent, shown]);
+    }
+    if !world.device.gpu.alive {
+        eprintln!("rattlebox: the graphics host has gone");
+        world.quit = true;
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn build(options: Options, device: Device, auto: Auto, menu: Menu) -> App<World> {
+    let bout = Bout { scene: None, live: false, ticks: 0, circling: false, seed: options.seed, loading: 0 };
+    let mut app = App::new(World::new(
+        Time::new(),
+        State::new(Mode::Boot),
+        options,
+        device,
+        InputState::new(),
+        Controls::new(),
+        menu,
+        None,
+        bout,
+        Picture::new(),
+        Rig::new(),
+        Fx::new(),
+        None,
+        auto,
+        Vec::new(),
+        Vec::new(),
+        Cursor::new(),
+        Cursor::new(),
+        Cursor::new(),
+        false,
+    ));
+    let mode = app.add_state(drive);
+    app.add_system(Stage::Startup, setup);
+    app.add_system(Stage::PreUpdate, poll);
+    app.add_system(Stage::PreUpdate, auto::direct);
+    app.add_system(Stage::PreUpdate, menus);
+    app.add_system(Stage::PreUpdate, follow);
+    app.add_system(Stage::OnEnter(mode, 4), enter_duel);
+    for code in [2u32, 3, 5, 6, 7] {
+        app.add_system(Stage::OnEnter(mode, code), enter_menu);
+    }
+    app.add_system(Stage::Fixed, play::step);
+    app.add_system(Stage::Fixed, play::sync);
+    app.add_system(Stage::Fixed, play::effects);
+    app.add_system(Stage::Fixed, play::watch);
+    app.add_system(Stage::Fixed, settle);
+    app.add_system(Stage::Fixed, auto::dump);
+    app.add_system(Stage::Update, load);
+    app.add_system(Stage::Update, play::report);
+    app.add_system(Stage::Update, play::listen);
+    app.add_system(Stage::Render, render);
+    app
+}
+
+fn drive(world: &mut World) -> Option<Transition> {
+    world.mode.apply()
+}

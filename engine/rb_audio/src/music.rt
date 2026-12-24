@@ -1,0 +1,194 @@
+//! The score, written as code: a loop of 16 bars in the In scale (D Eb G A Bb) with a sparse calm layer
+//! of koto and flute, and a battle layer of drums and a fast figure. Both layers run on the same clock, so
+//! a change of intensity crossfades them in time.
+
+use crate::clip::{Bank, Clip};
+use crate::mixer::{Bus, Play};
+use crate::synth;
+use core::num::casts::FloatCast;
+use crate::num::{plain, real};
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+struct Note {
+    /// Frames from the start of the loop.
+    at: u32,
+    battle: bool,
+    play: Play,
+}
+
+/// Plays a loop of notes; the mixer asks it for the notes of each block.
+#[derive(Drop)]
+pub struct Sequencer {
+    notes: Vec<Note>,
+    length_frames: u32,
+    position: u32,
+    on: bool,
+    intensity: f32,
+    heard: f32,
+}
+
+/// A step is a sixteenth note at 100 beats a minute.
+const STEP: u32 = 7200;
+pub const LOOP_STEPS: u32 = 256;
+
+impl Sequencer {
+    pub fn silent() -> Sequencer {
+        Sequencer { notes: Vec::new(), length_frames: 0, position: 0, on: false, intensity: 0.0, heard: 0.0 }
+    }
+
+    pub fn set(&mut self, on: bool, intensity: f32) {
+        if on && !self.on {
+            self.position = 0;
+            self.heard = intensity;
+        }
+        self.on = on;
+        self.intensity = if intensity > 1.0 { 1.0 } else if intensity > 0.0 { intensity } else { 0.0 };
+    }
+
+    pub fn length_frames(&self) -> u32 {
+        self.length_frames
+    }
+
+    /// Appends the notes that start in the next `frames` frames, and moves on.
+    pub fn advance(&mut self, frames: u32, out: &mut Vec<Play>) {
+        if !self.on || self.length_frames == 0 {
+            return;
+        }
+        // The crossfade takes about two seconds.
+        let step = 0.0007;
+        let up = plain(real(self.heard) + real(step));
+        let down = plain(real(self.heard) - real(step));
+        self.heard = if self.intensity > up {
+            up
+        } else if self.intensity < down {
+            down
+        } else {
+            self.intensity
+        };
+        let from = self.position;
+        let to = from.saturating_add(frames);
+        for &note in self.notes.as_slice() {
+            let mut at = note.at;
+            // The notes at the loop's start are also due at its end.
+            if to > self.length_frames && at < to - self.length_frames {
+                at = at.saturating_add(self.length_frames);
+            }
+            if at >= from && at < to {
+                let weight = if note.battle {
+                    self.heard
+                } else {
+                    plain(real(1.0) - real(self.heard) * real(0.65))
+                };
+                if weight > 0.02 {
+                    let mut play = note.play;
+                    play.gain = plain(real(play.gain) * real(weight));
+                    play.delay = at - from;
+                    out.push(play);
+                }
+            }
+        }
+        self.position = if to >= self.length_frames { to - self.length_frames } else { to };
+    }
+}
+
+/// The speed that raises a clip by so many semitones.
+fn semitones(n: i32) -> f32 {
+    let f = if n >= -96 && n <= 96 { n as f32 } else { 0.0 };
+    plain(real(f) * real(1.0 / 12.0)).exp2()
+}
+
+#[derive(Clone, Copy)]
+struct Voicing {
+    clip: u32,
+    gain: f32,
+    pan: f32,
+    reverb: f32,
+}
+
+fn add(notes: &mut Vec<Note>, voicing: Voicing, step: u32, semitone: i32, strength: f32, battle: bool) {
+    let mut play = Play::new(voicing.clip, Bus::Music);
+    play.gain = plain(real(voicing.gain) * real(strength));
+    play.pan = voicing.pan;
+    play.reverb = voicing.reverb;
+    play.pitch = semitones(semitone);
+    notes.push(Note { at: step.wrapping_mul(STEP), battle, play });
+}
+
+/// Makes the instruments in `bank` and writes the score for them.
+pub fn compose(bank: &mut Bank) -> Sequencer {
+    // Base pitches: koto D3, flute D4. Notes are semitones above these.
+    let koto = bank.add(Clip::mono(synth::koto(11, 146.83, 3.2)));
+    let flute = bank.add(Clip::mono(synth::shakuhachi(12, 293.66, 3.4)));
+    let flute_short = bank.add(Clip::mono(synth::shakuhachi(13, 293.66, 1.3)));
+    let drum = bank.add(Clip::mono(synth::taiko(14)));
+    let rim = bank.add(Clip::mono(synth::wood_block(15, 0.7)));
+
+    let string = Voicing { clip: koto, gain: 0.34, pan: -0.3, reverb: 0.22 };
+    let low_string = Voicing { clip: koto, gain: 0.30, pan: 0.25, reverb: 0.15 };
+    let long = Voicing { clip: flute, gain: 0.30, pan: 0.15, reverb: 0.45 };
+    let brief = Voicing { clip: flute_short, gain: 0.26, pan: 0.15, reverb: 0.45 };
+    let big = Voicing { clip: drum, gain: 0.55, pan: 0.0, reverb: 0.25 };
+    let small = Voicing { clip: drum, gain: 0.24, pan: 0.35, reverb: 0.1 };
+    let edge = Voicing { clip: rim, gain: 0.22, pan: -0.4, reverb: 0.2 };
+    let fast = Voicing { clip: koto, gain: 0.20, pan: -0.45, reverb: 0.08 };
+
+    let mut notes = Vec::new();
+    // Calm koto: (step, semitones above D3). Sparse, with room between phrases.
+    let calm: [(u32, i32); 22] = [
+        (0, 0), (6, 7), (10, 8), (20, 7), (32, 12), (36, 13), (42, 12), (52, 8), (60, 7),
+        (80, 5), (86, 7), (96, 0), (128, 12), (132, 8), (140, 7), (150, 5), (160, 1),
+        (172, 0), (192, 19), (198, 20), (208, 19), (232, 12),
+    ];
+    for &(step, pitch) in calm.as_slice() {
+        add(&mut notes, string, step, pitch, 1.0, false);
+    }
+    let bass: [(u32, i32); 8] = [(0, -12), (64, -7), (96, -5), (128, -12), (160, -11), (192, -5), (224, -12), (240, -5)];
+    for &(step, pitch) in bass.as_slice() {
+        add(&mut notes, low_string, step, pitch, 1.0, false);
+    }
+    // Flute phrases in the gaps.
+    add(&mut notes, long, 22, 7, 0.8, false);
+    add(&mut notes, brief, 52, 8, 0.6, false);
+    add(&mut notes, long, 62, 5, 0.7, false);
+    add(&mut notes, brief, 104, 7, 0.7, false);
+    add(&mut notes, long, 112, 12, 1.0, false);
+    add(&mut notes, brief, 176, 13, 0.7, false);
+    add(&mut notes, long, 182, 12, 0.9, false);
+    add(&mut notes, long, 214, 8, 0.7, false);
+    add(&mut notes, long, 236, 7, 0.6, false);
+
+    // Battle: drums by the bar, a rim on the off beats, and a figure in eighths.
+    let mut bar: u32 = 0;
+    while bar < 16 {
+        let start = bar.wrapping_mul(16);
+        let fill = bar % 4 == 3;
+        add(&mut notes, big, start, 0, 1.0, true);
+        add(&mut notes, big, start + 6, 0, 0.75, true);
+        add(&mut notes, big, start + 8, 0, 0.9, true);
+        add(&mut notes, small, start + 3, 9, 0.7, true);
+        add(&mut notes, small, start + 11, 9, 0.6, true);
+        add(&mut notes, edge, start + 4, 0, 1.0, true);
+        add(&mut notes, edge, start + 12, 0, 1.0, true);
+        add(&mut notes, edge, start + 14, 5, 0.6, true);
+        if fill {
+            add(&mut notes, small, start + 13, 7, 0.7, true);
+            add(&mut notes, small, start + 14, 5, 0.85, true);
+            add(&mut notes, small, start + 15, 3, 1.0, true);
+        }
+        let root: i32 = if bar % 8 < 4 { 0 } else if bar % 8 < 6 { -5 } else { 1 };
+        let figure: [i32; 8] = [0, 12, 7, 8, 0, 13, 12, 7];
+        let mut k: u32 = 0;
+        while k < 8 {
+            let pitch = root.saturating_add(figure[(k & 7) as usize]);
+            let strength = if k % 4 == 0 { 1.0 } else { 0.65 };
+            add(&mut notes, fast, start + k * 2, pitch, strength, true);
+            k = k + 1;
+        }
+        if bar % 4 == 2 {
+            add(&mut notes, brief, start + 8, if bar % 8 == 2 { 12 } else { 13 }, 1.0, true);
+        }
+        bar = bar + 1;
+    }
+    Sequencer { notes, length_frames: LOOP_STEPS * STEP, position: 0, on: false, intensity: 0.0, heard: 0.0 }
+}

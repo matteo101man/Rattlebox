@@ -1,0 +1,53 @@
+use crate::{Aabb, Capsule, Ray, Sphere};
+use rb_math::{Affine, Quat, Vec3};
+
+fn near(a: f32, b: f32) -> bool {
+    let d = rb_math::scalar::sub(a, b);
+    d < 0.001 && d > -0.001
+}
+
+fn v(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+#[test]
+fn boxes_hold_their_points() panics_only_if { ⊤ } {
+    let points = [v(1.0, -1.0, 0.0), v(-2.0, 3.0, 5.0), v(0.0, 0.0, -4.0)];
+    match Aabb::from_points(&points) {
+        Some(b) => {
+            assert!(near(b.low.x(), -2.0) && near(b.low.z(), -4.0) && near(b.high.y(), 3.0));
+            for &p in &points {
+                assert!(b.contains(p) && b.bounding_sphere().contains(p));
+            }
+            assert!(b.intersects(Aabb::new(v(1.0, 1.0, 1.0), v(9.0, 9.0, 9.0))));
+            assert!(!b.intersects(Aabb::new(v(1.5, 1.0, 1.0), v(9.0, 9.0, 9.0))));
+        }
+        None => assert!(false),
+    }
+    assert!(Aabb::from_points(&[]).is_none());
+}
+
+#[test]
+fn rays_hit_boxes_and_spheres() panics_only_if { ⊤ } {
+    let b = Aabb::new(v(-1.0, -1.0, -1.0), v(1.0, 1.0, 1.0));
+    let ray = Ray { origin: v(-5.0, 0.0, 0.0), direction: v(1.0, 0.0, 0.0) };
+    assert!(near(b.ray(ray).unwrap_or(99.0), 4.0));
+    assert!(b.ray(Ray { origin: v(-5.0, 2.0, 0.0), direction: v(1.0, 0.0, 0.0) }).is_none());
+    assert!(b.ray(Ray { origin: v(5.0, 0.0, 0.0), direction: v(1.0, 0.0, 0.0) }).is_none());
+    let s = Sphere { center: v(0.0, 0.0, 0.0), radius: 2.0 };
+    assert!(near(s.ray(ray).unwrap_or(99.0), 3.0));
+    assert!(near(s.ray(Ray { origin: v(0.0, 0.0, 0.0), direction: v(1.0, 0.0, 0.0) }).unwrap_or(99.0), 0.0));
+    assert!(s.ray(Ray { origin: v(-5.0, 3.0, 0.0), direction: v(1.0, 0.0, 0.0) }).is_none());
+}
+
+#[test]
+fn capsules_and_transforms() panics_only_if { ⊤ } {
+    let c = Capsule { a: v(0.0, 0.0, 0.0), b: v(0.0, 4.0, 0.0), radius: 1.0 };
+    assert!(c.contains(v(0.9, 2.0, 0.0)) && !c.contains(v(1.1, 2.0, 0.0)) && c.contains(v(0.0, 4.9, 0.0)));
+    assert!(c.intersects_sphere(Sphere { center: v(2.0, 2.0, 0.0), radius: 1.0 }));
+    assert!(near(c.aabb().high.y(), 5.0) && near(c.aabb().low.x(), -1.0));
+    let turn = Affine::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_yaw(1.5707964), v(10.0, 0.0, 0.0));
+    let b = Aabb::new(v(0.0, 0.0, 0.0), v(2.0, 1.0, 4.0)).transformed(turn);
+    let h = b.half_size();
+    assert!(near(h.x(), 2.0) && near(h.y(), 0.5) && near(h.z(), 1.0));
+}

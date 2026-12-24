@@ -1,0 +1,73 @@
+//! A voice fed in pieces while it plays: speech, a long file read bit by bit, or sound made on the fly.
+
+use crate::num::{plain, real};
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Stream {
+    /// Stereo frames, left and right in turn.
+    data: Vec<f32>,
+    read: usize,
+    pub gain: f32,
+}
+
+/// The most samples that wait; more are refused.
+pub const MOST: usize = 480000;
+
+impl Stream {
+    pub fn new(gain: f32) -> Stream {
+        Stream { data: Vec::new(), read: 0, gain }
+    }
+
+    /// Stereo frames that wait to be heard.
+    pub fn waiting(&self) -> usize {
+        self.data.len().saturating_sub(self.read) / 2
+    }
+
+    /// Appends interleaved stereo samples and says how many it took: feed the rest again later.
+    pub fn feed(&mut self, samples: &[f32]) -> usize {
+        // What was heard is let go.
+        if self.read > 0 {
+            let mut rest = Vec::new();
+            let mut i = self.read;
+            while i < self.data.len() {
+                if let Some(&s) = self.data.get(i) {
+                    rest.push(s);
+                }
+                i = i.saturating_add(1);
+            }
+            self.data = rest;
+            self.read = 0;
+        }
+        let room = MOST.saturating_sub(self.data.len());
+        let take = samples.len().min(room) / 2 * 2;
+        let mut i: usize = 0;
+        while i < take {
+            if let Some(&s) = samples.get(i) {
+                self.data.push(s);
+            }
+            i = i.saturating_add(1);
+        }
+        take
+    }
+
+    /// Adds the next frames into `out`, interleaved; silence where the stream has run dry.
+    pub fn mix_into(&mut self, out: &mut [f32]) {
+        let gain = real(self.gain);
+        let mut i: usize = 0;
+        while i < out.len() {
+            if self.read >= self.data.len() {
+                return;
+            }
+            let s = match self.data.get(self.read) {
+                Some(&s) => s,
+                None => return,
+            };
+            if let Some(o) = out.get_mut(i) {
+                *o = plain(real(*o) + real(s) * gain);
+            }
+            self.read = self.read.saturating_add(1);
+            i = i.saturating_add(1);
+        }
+    }
+}

@@ -1,0 +1,138 @@
+//! Easing: each maps 0 to 0 and 1 to 1. The argument is clamped to `0..=1`; the back, elastic ones
+//! overshoot in between.
+
+use rb_math::scalar::{add, clamp, mul, sub};
+use rb_math::sin_cos;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Ease {
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    QuartIn,
+    QuartOut,
+    QuartInOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    CircularIn,
+    CircularOut,
+    ExpoIn,
+    ExpoOut,
+    BackIn,
+    BackOut,
+    ElasticOut,
+    BounceOut,
+    SmoothStep,
+    SmootherStep,
+    /// Jumps in this many equal steps.
+    Steps(u32),
+}
+
+fn square(x: f32) -> f32 {
+    mul(x, x)
+}
+
+fn flip(x: f32) -> f32 {
+    sub(1.0, x)
+}
+
+/// `f` in the first half and its mirror image in the second.
+fn in_out(t: f32, power: u32) -> f32 {
+    let raise = |x: f32| match power {
+        2 => square(x),
+        3 => mul(square(x), x),
+        _ => square(square(x)),
+    };
+    if t < 0.5 {
+        mul(raise(mul(t, 2.0)), 0.5)
+    } else {
+        flip(mul(raise(mul(flip(t), 2.0)), 0.5))
+    }
+}
+
+/// `2^(10 (t - 1))`, by squaring a root, moved so that it is exactly 0 at 0.
+fn expo(t: f32) -> f32 {
+    // e^y for y in -6.94..0, as (1 + y/256)^256.
+    let y = mul(sub(t, 1.0), 6.931472);
+    let mut x = add(1.0, mul(y, 1.0 / 256.0));
+    for _ in 0..8u32 {
+        x = square(x);
+    }
+    x
+}
+
+fn bounce(t: f32) -> f32 {
+    let (shift, base): (f32, f32) = if t < 1.0 / 2.75 {
+        (0.0, 0.0)
+    } else if t < 2.0 / 2.75 {
+        (1.5 / 2.75, 0.75)
+    } else if t < 2.5 / 2.75 {
+        (2.25 / 2.75, 0.9375)
+    } else {
+        (2.625 / 2.75, 0.984375)
+    };
+    add(mul(7.5625, square(sub(t, shift))), base)
+}
+
+impl Ease {
+    pub fn apply(self, t: f32) -> f32 {
+        let t = clamp(t, 0.0, 1.0);
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        match self {
+            Ease::Linear => t,
+            Ease::QuadIn => square(t),
+            Ease::QuadOut => flip(square(flip(t))),
+            Ease::QuadInOut => in_out(t, 2),
+            Ease::CubicIn => mul(square(t), t),
+            Ease::CubicOut => flip(mul(square(flip(t)), flip(t))),
+            Ease::CubicInOut => in_out(t, 3),
+            Ease::QuartIn => square(square(t)),
+            Ease::QuartOut => flip(square(square(flip(t)))),
+            Ease::QuartInOut => in_out(t, 4),
+            Ease::SineIn => {
+                let (_, c) = sin_cos(mul(t, 1.5707964));
+                flip(c)
+            }
+            Ease::SineOut => {
+                let (s, _) = sin_cos(mul(t, 1.5707964));
+                s
+            }
+            Ease::SineInOut => {
+                let (_, c) = sin_cos(mul(t, 3.1415927));
+                mul(flip(c), 0.5)
+            }
+            Ease::CircularIn => flip(clamp(flip(square(t)), 0.0, 1.0).sqrt()),
+            Ease::CircularOut => clamp(flip(square(flip(t))), 0.0, 1.0).sqrt(),
+            Ease::ExpoIn => expo(t),
+            Ease::ExpoOut => flip(expo(flip(t))),
+            Ease::BackIn => mul(square(t), sub(mul(2.70158, t), 1.70158)),
+            Ease::BackOut => {
+                let u = flip(t);
+                flip(mul(square(u), sub(mul(2.70158, u), 1.70158)))
+            }
+            Ease::ElasticOut => {
+                let (s, _) = sin_cos(mul(sub(mul(t, 10.0), 0.75), 2.0943952));
+                add(mul(expo(flip(t)), s), 1.0)
+            }
+            Ease::BounceOut => bounce(t),
+            Ease::SmoothStep => mul(square(t), sub(3.0, mul(2.0, t))),
+            Ease::SmootherStep => mul(mul(square(t), t), add(mul(t, sub(mul(t, 6.0), 15.0)), 10.0)),
+            Ease::Steps(count) => {
+                let count = count.max(1);
+                let n = rb_math::scalar::of_u32(count);
+                let step = rb_math::scalar::to_u32(mul(t, n));
+                rb_math::scalar::div(rb_math::scalar::of_u32(step), n)
+            }
+        }
+    }
+}

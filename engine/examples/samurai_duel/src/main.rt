@@ -1,0 +1,227 @@
+//! Rattlebox: a samurai duel in a paper house.
+//!
+//!     samurai_duel --socket PATH [--assets DIR] [--characters DIR] [--size WxH] [--seed N] [--settings FILE]
+//!                  [--title NAME] [--quality 0..3] [--bot] [--shots DIR] [--bench SECONDS] [--film DIR] [--dump]
+//!
+//! `rb_gpu_host` must be listening on the socket; `rattlebox.sh` at the repository's root starts both.
+
+#![targets("x86_64-linux")]
+
+mod art;
+mod auto;
+mod camera;
+mod clear;
+mod compose;
+mod fx;
+mod game;
+mod num;
+mod play;
+mod ppm;
+mod screens;
+mod sound;
+mod store;
+
+use rb_color::Grade;
+use rb_pbr::{Renderer, ShadowSizes};
+use rb_platform::{Clock, Window};
+use rb_render::Gpu;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Options {
+    pub assets: &'static str,
+    /// The characters' folder, where it isn't `assets/characters`.
+    pub characters: Option<&'static str>,
+    pub seed: u32,
+    /// Where the settings are kept; without it they are not.
+    pub settings: Option<&'static str>,
+}
+
+#[partial]
+#[unconfined]
+pub fn fail(why: &str) -> ! {
+    eprintln!("rattlebox: {}", why);
+    std::process::exit(1);
+}
+
+fn number(text: &[u8], otherwise: u32) -> u32 {
+    let mut value: u32 = 0;
+    let mut digits = false;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            value = value.saturating_mul(10).saturating_add(u32::from(b.wrapping_sub(b'0')));
+            digits = true;
+        } else {
+            return otherwise;
+        }
+    }
+    if digits { value } else { otherwise }
+}
+
+#[partial]
+#[unconfined]
+fn text(bytes: Option<&'static [u8]>) -> &'static str {
+    match bytes {
+        Some(b) => match core::str::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => fail("an argument isn't UTF-8"),
+        },
+        None => fail("an option lacks its value"),
+    }
+}
+
+/// `1600x900` as width and height.
+#[partial]
+#[unconfined]
+fn size(s: &'static str) -> (u16, u16) {
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut second = false;
+    for &b in s.as_bytes() {
+        if b == b'x' {
+            second = true;
+        } else if b >= b'0' && b <= b'9' {
+            let d = u32::from(b.wrapping_sub(b'0'));
+            if second {
+                height = height.saturating_mul(10).saturating_add(d);
+            } else {
+                width = width.saturating_mul(10).saturating_add(d);
+            }
+        }
+    }
+    let width = width.max(640).min(3840);
+    let height = height.max(360).min(2160);
+    ((width & 0xffff) as u16, (height & 0xffff) as u16)
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let mut socket = "/tmp/rb_gpu.sock";
+    let mut assets = "assets";
+    let mut characters: Option<&'static str> = None;
+    let mut seed: u32 = 1897;
+    let mut wide: (u16, u16) = (1920, 1080);
+    let mut settings: Option<&'static str> = None;
+    let mut title: &'static str = "Rattlebox";
+    let mut quality: Option<u32> = None;
+    let mut auto = auto::Auto::new();
+    loop {
+        let flag = match arguments.next_bytes() {
+            Some(f) => f,
+            None => break,
+        };
+        if flag == b"--socket" {
+            socket = text(arguments.next_bytes());
+        } else if flag == b"--assets" {
+            assets = text(arguments.next_bytes());
+        } else if flag == b"--characters" {
+            characters = Some(text(arguments.next_bytes()));
+        } else if flag == b"--size" {
+            wide = size(text(arguments.next_bytes()));
+        } else if flag == b"--seed" {
+            seed = number(text(arguments.next_bytes()).as_bytes(), seed);
+        } else if flag == b"--bot" {
+            auto.bot = true;
+        } else if flag == b"--shots" {
+            auto.shots = Some(text(arguments.next_bytes()));
+            auto.bot = true;
+        } else if flag == b"--bench" {
+            auto.bench_seconds = number(text(arguments.next_bytes()).as_bytes(), 30);
+            auto.bot = true;
+        } else if flag == b"--title" {
+            title = text(arguments.next_bytes());
+        } else if flag == b"--settings" {
+            settings = Some(text(arguments.next_bytes()));
+        } else if flag == b"--quality" {
+            quality = Some(number(text(arguments.next_bytes()).as_bytes(), 3).min(3));
+        } else if flag == b"--film" {
+            auto.film = Some(text(arguments.next_bytes()));
+            auto.bot = true;
+        } else if flag == b"--dump" {
+            auto.dump = true;
+        } else {
+            fail("usage: samurai_duel --socket PATH [--assets DIR] [--characters DIR] [--size WxH] [--seed N] [--settings FILE] [--title NAME] [--quality N] [--bot] [--shots DIR] [--bench S] [--film DIR] [--dump]");
+        }
+    }
+    let (width, height) = wide;
+    let mut window = match Window::open(width, height, title.as_bytes()) {
+        Ok(window) => window,
+        Err(_) => fail("no window"),
+    };
+    let mut gpu = match Gpu::connect(socket) {
+        Some(gpu) => gpu,
+        None => fail("no graphics host"),
+    };
+    if !gpu.open(window.id(), u32::from(width), u32::from(height)) {
+        fail("the graphics host didn't open");
+    }
+    // The test scripts look for the window by this.
+    println!("window {}", window.id());
+    let clock = Clock::start();
+    let renderer = Renderer::new(&mut gpu, u32::from(width), u32::from(height), Grade::dusk(), ShadowSizes { cube: 768, sun: 2048 });
+    let device = game::Device {
+        window,
+        gpu,
+        renderer,
+        clock,
+        width: u32::from(width),
+        height: u32::from(height),
+        pointer: false,
+        fullscreen: false,
+    };
+    let options = Options { assets, characters, seed, settings };
+    let mut menu = screens::Menu::new();
+    if let Some(path) = settings {
+        store::load(path, &mut menu.model);
+    }
+    if let Some(q) = quality {
+        menu.model.settings.quality = q;
+    }
+    let mut app = game::build(options, device, auto, menu);
+
+    let mut last = clock.micros();
+    let start = last;
+    let mut fighting_since: u64 = 0;
+    while !app.world.quit {
+        let now = clock.micros();
+        let spent = now.saturating_sub(last);
+        last = now;
+        // A film is a fixed 60 frames a second, however long its pictures take to save.
+        let step = if app.world.auto.film.is_some() { 16_667 } else { spent.min(250_000) };
+        app.update(step.saturating_mul(1000));
+        app.world.auto.frame_count = app.world.auto.frame_count.saturating_add(1);
+        if app.world.auto.bench_seconds > 0 && app.world.bout.live {
+            if fighting_since == 0 {
+                fighting_since = now;
+            }
+            // The first second is loading's tail.
+            if now.saturating_sub(fighting_since) > 1_000_000 {
+                app.world.auto.frames.push(spent.min(1_000_000) as u32);
+            }
+            if now.saturating_sub(fighting_since) > u64::from(app.world.auto.bench_seconds).saturating_mul(1_000_000) {
+                app.world.quit = true;
+            }
+        }
+        // A scripted run that goes on too long is stuck.
+        if (app.world.auto.shots != None || app.world.auto.film.is_some()) && now.saturating_sub(start) > 600_000_000 {
+            eprintln!("rattlebox: the script ran out of time");
+            app.world.quit = true;
+        }
+        // No faster than 144 frames a second.
+        let took = clock.micros().saturating_sub(now);
+        if took < 6900 {
+            std::thread::sleep(Duration::from_micros(6900u64.saturating_sub(took)));
+        }
+    }
+    auto::print_timings(&mut app.world.auto);
+    app.world.device.gpu.finish();
+    let errors = app.world.device.gpu.errors;
+    if errors > 0 {
+        println!("{} errors from the host", errors);
+    }
+    println!("goodbye");
+    std::process::exit(0);
+}

@@ -1,0 +1,120 @@
+//! Normals and tangents for meshes that come without them.
+
+use std::vec::Vec;
+
+use rb_data::Vertex;
+use rb_math::Vec3;
+
+fn v3(a: [f32; 3]) -> Vec3 {
+    Vec3::new(a[0], a[1], a[2])
+}
+
+fn a3(v: Vec3) -> [f32; 3] {
+    [v.x(), v.y(), v.z()]
+}
+
+fn at(vertices: &[Vertex], i: u32) -> Option<Vertex> {
+    match vertices.get(i as usize) {
+        Some(v) => Some(*v),
+        None => None,
+    }
+}
+
+fn add(sums: &mut [Vec3], i: u32, v: Vec3) {
+    if let Some(s) = sums.get_mut(i as usize) {
+        *s = *s + v;
+    }
+}
+
+fn zeros(n: usize) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::with_capacity(n.min(1 << 24));
+    for _ in 0..n {
+        out.push(Vec3::zero());
+    }
+    out
+}
+
+/// Area weighted normals. `indices` are into `vertices`.
+pub fn normals(vertices: &mut [Vertex], indices: &[u32]) {
+    let mut sums = zeros(vertices.len());
+    let (triangles, _) = indices.as_chunks::<3>();
+    for t in triangles {
+        let (Some(a), Some(b), Some(c)) = (at(vertices, t[0]), at(vertices, t[1]), at(vertices, t[2])) else {
+            continue
+        };
+        let face = (v3(b.position) - v3(a.position)).cross(v3(c.position) - v3(a.position));
+        for k in 0..3 {
+            add(&mut sums, t[k], face);
+        }
+    }
+    for (v, s) in vertices.iter_mut().zip(sums.as_slice()) {
+        let n = s.normalize();
+        v.normal = if n.length_squared() > 0.5 { a3(n) } else { [0.0, 1.0, 0.0] };
+    }
+}
+
+/// Some unit vector at right angles to `n`.
+fn across(n: Vec3) -> Vec3 {
+    let other = if n.x() < 0.9 && n.x() > -0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    other.cross(n).normalize()
+}
+
+/// The angle of a triangle at the corner whose edges are `a` and `b`, in radians.
+fn corner(a: Vec3, b: Vec3) -> f32 {
+    rb_math::yaw_of(a.cross(b).length(), a.dot(b))
+}
+
+/// Tangents along increasing U, at right angles to the normal; `w` is the bitangent's sign. As in Mikkelsen's
+/// MikkTSpace, each triangle gives its unit tangent, projected onto the vertex's tangent plane and weighted by
+/// its angle there. Unlike it, vertices that share a mirrored seam are not split.
+pub fn tangents(vertices: &mut [Vertex], indices: &[u32]) {
+    let mut along = zeros(vertices.len());
+    let mut down = zeros(vertices.len());
+    let (triangles, _) = indices.as_chunks::<3>();
+    for t in triangles {
+        let (Some(a), Some(b), Some(c)) = (at(vertices, t[0]), at(vertices, t[1]), at(vertices, t[2])) else {
+            continue
+        };
+        let e1 = v3(b.position) - v3(a.position);
+        let e2 = v3(c.position) - v3(a.position);
+        let uv = rb_math::Vec2::new(a.uv[0], a.uv[1]);
+        let d1 = sub2(b.uv, uv);
+        let d2 = sub2(c.uv, uv);
+        // cross of the UV edges; only its sign is used, since the sums are normalised.
+        let det = rb_math::Vec2::new(d1[0], d1[1]).dot(rb_math::Vec2::new(d2[1], -d2[0]));
+        if det == 0.0 {
+            continue;
+        }
+        let sign: f32 = if det > 0.0 { 1.0 } else { -1.0 };
+        let s = (e1.scale(d2[1]) - e2.scale(d1[1])).scale(sign);
+        let tv = (e2.scale(d1[0]) - e1.scale(d2[0])).scale(sign);
+        let corners = [a, b, c];
+        for k in 0..3usize {
+            let (Some(here), Some(next), Some(last)) =
+                (corners.get(k), corners.get(k.wrapping_add(1) % 3), corners.get(k.wrapping_add(2) % 3))
+            else {
+                continue
+            };
+            let angle = corner(v3(next.position) - v3(here.position), v3(last.position) - v3(here.position));
+            let n = v3(here.normal);
+            let along_plane = (s - n.scale(n.dot(s))).normalize();
+            if let Some(&index) = t.get(k) {
+                add(&mut along, index, along_plane.scale(angle));
+                add(&mut down, index, tv.normalize().scale(angle));
+            }
+        }
+    }
+    for ((v, s), d) in vertices.iter_mut().zip(along.as_slice()).zip(down.as_slice()) {
+        let n = v3(v.normal);
+        let flat = (*s - n.scale(n.dot(*s))).normalize();
+        let t = if flat.length_squared() > 0.5 { flat } else { across(n) };
+        // As glTF has it: cross(normal, tangent) * w points towards decreasing V.
+        let w: f32 = if n.cross(t).dot(*d) > 0.0 { -1.0 } else { 1.0 };
+        v.tangent = [t.x(), t.y(), t.z(), w];
+    }
+}
+
+fn sub2(a: [f32; 2], b: rb_math::Vec2) -> [f32; 2] {
+    let d = rb_math::Vec2::new(a[0], a[1]).0 - b.0;
+    d.to_array()
+}

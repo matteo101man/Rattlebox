@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ecs_bench",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_ecs",
+        "//rb_math",
+        "//rb_tasks",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,218 @@
+//! Coefficients to pixels: dequantise, inverse DCT (A.3.3), upsample, convert to RGB.
+
+use std::vec::Vec;
+
+use crate::Error;
+use crate::png::Png;
+use super::{Component, Frame, Quant};
+use super::entropy::ZIGZAG;
+
+/// `C(u) / 2 * cos((2x + 1) u π / 16)` in 4096ths, by `u` then `x`.
+const BASIS: [[i32; 8]; 8] = [
+    [1448, 1448, 1448, 1448, 1448, 1448, 1448, 1448],
+    [2009, 1703, 1138, 400, -400, -1138, -1703, -2009],
+    [1892, 784, -784, -1892, -1892, -784, 784, 1892],
+    [1703, -400, -2009, -1138, 1138, 2009, 400, -1703],
+    [1448, -1448, -1448, 1448, 1448, -1448, -1448, 1448],
+    [1138, -2009, 400, 1703, -1703, -400, 2009, -1138],
+    [784, -1892, 1892, -784, -784, 1892, -1892, 784],
+    [400, -1138, 1703, -2009, 2009, -1703, 1138, -400],
+];
+
+/// One line of the transform: the sum of each basis function times its coefficient. The inputs of a real file
+/// are far below the size at which the sum wraps.
+fn combine(input: [i32; 8]) -> [i64; 8] {
+    let mut out = [0i64; 8];
+    for (basis, &c) in BASIS.iter().zip(input.iter()) {
+        for (o, &b) in out.iter_mut().zip(basis.iter()) {
+            *o = o.wrapping_add((b as i64).wrapping_mul(c as i64));
+        }
+    }
+    out
+}
+
+fn clamp(v: i64) -> u8 {
+    v.max(0).min(255) as u8
+}
+
+/// One block of samples into `plane` at `(x, y)`.
+fn transform(coefficients: &[i16], quant: &Quant, plane: &mut [u8], stride: usize, x: usize, y: usize) {
+    let mut values = [0i32; 64];
+    for (k, &z) in ZIGZAG.iter().enumerate() {
+        let z = z as usize;
+        let c = match coefficients.get(z) {
+            Some(&c) => c as i32,
+            None => 0,
+        };
+        let q = match quant.step.get(k) {
+            Some(&q) => q as i32,
+            None => 0,
+        };
+        if let Some(slot) = values.get_mut(z) {
+            *slot = c.wrapping_mul(q).max(-32768).min(32767);
+        }
+    }
+    // Columns first, keeping 8 bits of fraction, then rows.
+    let mut middle = [[0i32; 8]; 8];
+    for u in 0..8usize {
+        let mut column = [0i32; 8];
+        for (v, c) in column.iter_mut().enumerate() {
+            if let Some(&value) = values.get(v.wrapping_mul(8).wrapping_add(u)) {
+                *c = value;
+            }
+        }
+        let done = combine(column);
+        for (row, &d) in middle.iter_mut().zip(done.iter()) {
+            if let Some(slot) = row.get_mut(u) {
+                *slot = (d.wrapping_add(8) >> 4).max(-2147483648).min(2147483647) as i32;
+            }
+        }
+    }
+    for (j, row) in middle.iter().enumerate() {
+        let done = combine(*row);
+        let at = y.saturating_add(j).saturating_mul(stride).saturating_add(x);
+        if let Some(out) = plane.get_mut(at..at.saturating_add(8)) {
+            for (o, &d) in out.iter_mut().zip(done.iter()) {
+                // 12 bits of the basis and 8 of the first pass; then the level shift.
+                *o = clamp(d.wrapping_add((128i64 << 20) + (1 << 19)) >> 20);
+            }
+        }
+    }
+}
+
+/// A component's samples, `stride * 8` across.
+#[derive(Drop)]
+struct Plane {
+    stride: usize,
+    samples: Vec<u8>,
+}
+
+fn plane(component: &Component, quant: &Quant) -> Plane {
+    let stride = component.stride.saturating_mul(8);
+    let blocks = component.coefficients.len() / 64;
+    let mut samples = Vec::zeroed(blocks.saturating_mul(64));
+    let across = component.stride.max(1);
+    let mut i = 0usize;
+    for block in component.coefficients.as_slice().chunks_exact(64) {
+        let x = (i % across).saturating_mul(8);
+        let y = (i / across).saturating_mul(8);
+        transform(block, quant, &mut samples, stride, x, y);
+        i = i.saturating_add(1);
+    }
+    Plane { stride, samples }
+}
+
+/// Where output position `x` falls between two samples of a component with factor `h` of `h_max`: the two
+/// places and the weight of the second, in 256ths. Sample centres are aligned (triangle filter).
+fn between(x: usize, h: usize, h_max: usize, size: usize) -> (usize, usize, u32) {
+    if h == h_max {
+        return (x, x, 0);
+    }
+    let twice = h_max.saturating_mul(2).max(1);
+    // (x + 1/2) h / h_max - 1/2, in units of 1/twice.
+    let position = x.saturating_mul(2).saturating_add(1).saturating_mul(h).saturating_sub(h_max);
+    let first = position / twice;
+    let weight = ((position % twice).saturating_mul(256) / twice) as u32;
+    let top = size.saturating_sub(1);
+    (first.min(top), first.saturating_add(1).min(top), weight & 511)
+}
+
+/// The row `y` of the picture for one component, at full width.
+fn upsample(component: &Component, plane: &Plane, frame: &Frame, y: usize, out: &mut [u8]) {
+    let (a, b, down) = between(y, component.v, frame.v_max, component.height);
+    let row = |r: usize| -> &[u8] {
+        match plane.samples.get(r.saturating_mul(plane.stride)..) {
+            Some(s) => s,
+            None => &[],
+        }
+    };
+    let (upper, lower) = (row(a), row(b));
+    if component.h == frame.h_max && down == 0 {
+        for (o, &s) in out.iter_mut().zip(upper) {
+            *o = s;
+        }
+        return;
+    }
+    let mut x = 0usize;
+    for o in out.iter_mut() {
+        let (c, d, right) = between(x, component.h, frame.h_max, component.width);
+        let at = |r: &[u8], i: usize| -> u32 {
+            match r.get(i) {
+                Some(&v) => v as u32,
+                None => 0,
+            }
+        };
+        let left = 256u32.saturating_sub(right);
+        let top = at(upper, c).wrapping_mul(left).wrapping_add(at(upper, d).wrapping_mul(right));
+        let bottom = at(lower, c).wrapping_mul(left).wrapping_add(at(lower, d).wrapping_mul(right));
+        let value = top
+            .wrapping_mul(256u32.saturating_sub(down))
+            .wrapping_add(bottom.wrapping_mul(down))
+            .wrapping_add(32768)
+            >> 16;
+        *o = (value & 255) as u8;
+        x = x.saturating_add(1);
+    }
+}
+
+fn clamp32(v: i32) -> u8 {
+    v.max(0).min(255) as u8
+}
+
+/// BT.601 full range, in 65536ths.
+fn rgb(y: u8, cb: u8, cr: u8) -> [u8; 4] {
+    let l = (y as i32).wrapping_mul(65536).wrapping_add(32768);
+    let (u, v) = ((cb as i32).wrapping_sub(128), (cr as i32).wrapping_sub(128));
+    [
+        clamp32(l.wrapping_add(v.wrapping_mul(91881)) >> 16),
+        clamp32(l.wrapping_sub(u.wrapping_mul(22554)).wrapping_sub(v.wrapping_mul(46802)) >> 16),
+        clamp32(l.wrapping_add(u.wrapping_mul(116130)) >> 16),
+        255,
+    ]
+}
+
+pub(crate) fn assemble(frame: &Frame, quant: &[Quant; 4], adobe_rgb: bool) -> Result<Png, Error>
+    ensures sized {
+        (image : _) → result ≡ Ok image → length image.pixels ≡ image.width * image.height * 4
+    }
+{
+    let mut planes: Vec<Plane> = Vec::new();
+    for component in frame.components.as_slice() {
+        let Some(table) = quant.get(component.quant) else { return Err(Error::Invalid) };
+        planes.push(plane(component, table));
+    }
+    let (width, height) = (frame.width, frame.height);
+    let Some(area) = width.checked_mul(height) else { return Err(Error::TooLarge) };
+    let Some(size) = area.checked_mul(4) else { return Err(Error::TooLarge) };
+    let mut pixels = Vec::zeroed(size);
+    let n = frame.components.len();
+    let mut lines: [Vec<u8>; 3] = [Vec::zeroed(width), Vec::zeroed(width), Vec::zeroed(width)];
+    let mut y = 0usize;
+    for out in pixels.chunks_exact_mut(width.saturating_mul(4).max(1)) {
+        let mut i = 0usize;
+        for line in lines.iter_mut() {
+            if let (Some(component), Some(plane)) = (frame.components.get(i), planes.get(i)) {
+                upsample(component, plane, frame, y, line.as_mut_slice());
+            }
+            i = i.saturating_add(1);
+        }
+        let (out, _) = out.as_chunks_mut::<4>();
+        let [first, second, third] = &lines;
+        if n == 1 {
+            for (o, &g) in out.iter_mut().zip(first.as_slice()) {
+                *o = [g, g, g, 255];
+            }
+        } else {
+            for (((o, &a), &b), &c) in out.iter_mut().zip(first.as_slice()).zip(second.as_slice()).zip(third.as_slice()) {
+                *o = if adobe_rgb { [a, b, c, 255] } else { rgb(a, b, c) };
+            }
+        }
+        y = y.saturating_add(1);
+    }
+    let width = (width & 0xffff) as u32;
+    let height = (height & 0xffff) as u32;
+    if Some(pixels.len()) != (width as usize).checked_mul(height as usize).and_then(|a| a.checked_mul(4)) {
+        return Err(Error::Invalid);
+    }
+    Ok(Png { width, height, pixels })
+}

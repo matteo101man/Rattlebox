@@ -1,0 +1,472 @@
+//! Known-answer tests, including a small world written by `world!`.
+
+use crate::hash::{Hasher, StateHash};
+use crate::{AppWorld, ChildOf, Cursor, Entities, Entity, Messages, Observers, SparseSet, entity_event, par_query, query, trigger_at, world};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Position(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Velocity(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frozen;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Tracked(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Note(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Poke(pub Entity);
+
+impl StateHash for Position {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_u32(self.0);
+    }
+}
+
+/// The hooks write their order here: 1 added, 2 inserted, 3 removed, one decimal digit each.
+#[derive(Clone, Copy, Drop)]
+pub struct Log(pub u64);
+
+fn log(world: &mut World, digit: u64) {
+    world.log = Log(world.log.0.wrapping_mul(10).wrapping_add(digit));
+}
+
+fn on_tracked_add(world: &mut World, _entity: Entity) {
+    log(world, 1);
+}
+
+fn on_tracked_insert(world: &mut World, entity: Entity) {
+    log(world, 2);
+    // Queued by a hook: must run right after the command that caused it.
+    world.commands.push(crate::Command::Insert(entity, Stored::velocity(Velocity(7))));
+}
+
+fn on_tracked_remove(world: &mut World, _entity: Entity) {
+    log(world, 3);
+}
+
+fn poke(world: &mut World, event: &Poke) {
+    log(world, 4);
+    let _ = world.insert(event.0, Frozen);
+}
+
+fn poke_again(world: &mut World, _event: &Poke) {
+    log(world, 5);
+}
+
+world! {
+    pub struct World {
+        components {
+            position: Position,
+            velocity: Velocity,
+            frozen: Frozen,
+            tracked: Tracked [on_add: on_tracked_add, on_insert: on_tracked_insert, on_remove: on_tracked_remove],
+        }
+        resources { log: Log, }
+        messages { notes: Note, }
+        events { Poke => [poke, poke_again], }
+        hashed { position, }
+    }
+}
+
+fn world() -> World {
+    World::new(Log(0))
+}
+
+fn position(world: &World, entity: Entity) -> u32 {
+    match world.position.get(entity) {
+        Some(p) => p.0,
+        None => 999,
+    }
+}
+
+#[test]
+fn a_freed_handle_stays_dead() panics_only_if { ⊤ } {
+    let mut entities = Entities::new();
+    let first = match entities.alloc() { Some(e) => e, None => Entity::PLACEHOLDER };
+    assert!(entities.is_alive(first));
+    assert!(entities.free(first));
+    assert!(!entities.is_alive(first));
+    assert!(!entities.free(first));
+    let second = match entities.alloc() { Some(e) => e, None => Entity::PLACEHOLDER };
+    assert!(second.index == 0);
+    assert!(second.generation == 1);
+    assert!(entities.is_alive(second));
+    assert!(!entities.is_alive(first));
+    assert!(entities.len() == 1);
+}
+
+#[test]
+fn swap_remove_keeps_every_owner_with_its_value() panics_only_if { ⊤ } {
+    let mut set: SparseSet<Position> = SparseSet::new();
+    let a = Entity { index: 5, generation: 0 };
+    let b = Entity { index: 2, generation: 0 };
+    let c = Entity { index: 9, generation: 3 };
+    let _ = set.insert(a, Position(50));
+    let _ = set.insert(b, Position(20));
+    let _ = set.insert(c, Position(90));
+    assert!(set.remove(a).is_some());
+    assert!(set.len() == 2);
+    assert!(!set.contains(a));
+    match set.entity_at(0) { Some(e) => assert!(e.same(c)), None => assert!(false) }
+    match set.get(c) { Some(p) => assert!(p.0 == 90), None => assert!(false) }
+    match set.get(b) { Some(p) => assert!(p.0 == 20), None => assert!(false) }
+    assert!(!set.contains(Entity { index: 9, generation: 2 }));
+    let mut cursor = Cursor::new();
+    match set.removed().next(&mut cursor) { Some(e) => assert!(e.same(a)), None => assert!(false) }
+    assert!(set.removed().next(&mut cursor).is_none());
+}
+
+fn take(messages: &Messages<Note>, cursor: &mut Cursor) -> u32 {
+    let mut seen: u32 = 0;
+    while let Some(note) = messages.next(cursor) {
+        seen = seen.wrapping_mul(10).wrapping_add(note.0);
+    }
+    seen
+}
+
+#[test]
+fn a_cursor_gets_each_message_once() panics_only_if { ⊤ } {
+    let mut messages: Messages<Note> = Messages::new();
+    let mut early = Cursor::new();
+    messages.send(Note(1));
+    messages.send(Note(2));
+    assert!(take(&messages, &mut early) == 12);
+    assert!(take(&messages, &mut early) == 0);
+    messages.update();
+    messages.send(Note(3));
+    assert!(take(&messages, &mut early) == 3);
+    let mut late = Cursor::new();
+    assert!(take(&messages, &mut late) == 123);
+    messages.update();
+    let mut later = Cursor::new();
+    assert!(take(&messages, &mut later) == 3);
+    messages.update();
+    assert!(messages.len() == 0);
+    assert!(take(&messages, &mut early) == 0);
+}
+
+#[test]
+fn queries_filter_and_write() panics_only_if { ⊤ } {
+    let mut world = world();
+    let a = world.spawn((Position(1), Velocity(10)));
+    let b = world.spawn((Position(2), Velocity(20), Frozen));
+    let c = world.spawn(Position(3));
+    query!(world, (entity, p: mut position, v: ref velocity) filter(without frozen) {
+        p.0 = p.0.wrapping_add(v.0);
+    });
+    assert!(position(&world, a) == 11);
+    assert!(position(&world, b) == 2);
+    assert!(position(&world, c) == 3);
+    let mut with_frozen: u32 = 0;
+    query!(world, (entity, p: ref position) filter(with frozen) {
+        assert!(entity.same(b));
+        with_frozen = with_frozen.wrapping_add(p.0);
+    });
+    assert!(with_frozen == 2);
+}
+
+#[test]
+fn change_detection_sees_writes_since_the_last_run() panics_only_if { ⊤ } {
+    let mut world = world();
+    let a = world.spawn(Position(1));
+    let b = world.spawn(Position(2));
+    let first = world.begin_system(0);
+    let mut seen: u32 = 0;
+    query!(world, (entity) filter(changed position) {
+        seen = seen.wrapping_add(1);
+    });
+    assert!(seen == 2);
+    let _ = world.begin_system(0);
+    if let Some(p) = world.get_mut::<Position>(b) {
+        p.0 = 5;
+    }
+    let _ = world.begin_system(first);
+    let mut changed: u32 = 0;
+    query!(world, (entity) filter(changed position) {
+        assert!(entity.same(b));
+        changed = changed.wrapping_add(1);
+    });
+    assert!(changed == 1);
+    query!(world, (entity) filter(added position) {
+        assert!(false);
+    });
+    assert!(position(&world, a) == 1);
+}
+
+#[test]
+fn commands_run_in_order_and_hook_commands_run_first() panics_only_if { ⊤ } {
+    let mut world = world();
+    let e = world.commands.spawn_empty(&mut world.entities);
+    world.commands.push(crate::Command::Insert(e, Stored::tracked(Tracked(1))));
+    world.commands.push(crate::Command::Insert(e, Stored::velocity(Velocity(1))));
+    assert!(!world.tracked.contains(e));
+    world.apply_commands();
+    assert!(world.tracked.contains(e));
+    // The hook's Velocity(7) ran before the queued Velocity(1), which therefore wins.
+    match world.velocity.get(e) { Some(v) => assert!(v.0 == 1), None => assert!(false) }
+    assert!(world.log.0 == 12);
+    assert!(world.despawn(e));
+    assert!(world.log.0 == 123);
+    world.commands.push(crate::Command::Insert(e, Stored::position(Position(4))));
+    world.apply_commands();
+    assert!(!world.position.contains(e));
+}
+
+#[test]
+fn hierarchy_links_and_recursive_despawn() panics_only_if { ⊤ } {
+    let mut world = world();
+    let root = world.spawn(Position(0));
+    let child = world.spawn(ChildOf(root));
+    let grandchild = world.spawn(ChildOf(child));
+    let other = world.spawn(ChildOf(root));
+    assert!(!world.set_parent(root, grandchild));
+    assert!(!world.set_parent(root, root));
+    match world.children.get(root) {
+        Some(c) => assert!(c.list.len() == 2),
+        None => assert!(false),
+    }
+    assert!(world.despawn(child));
+    assert!(!world.entities.is_alive(grandchild));
+    match world.children.get(root) {
+        Some(c) => assert!(c.list.len() == 1),
+        None => assert!(false),
+    }
+    assert!(world.remove::<ChildOf>(other).is_some());
+    assert!(world.children.get(root).is_none());
+    assert!(world.entities.is_alive(other));
+}
+
+#[test]
+fn observers_run_in_listed_order() panics_only_if { ⊤ } {
+    let mut world = world();
+    let e = world.spawn_empty();
+    world.trigger(Poke(e));
+    assert!(world.log.0 == 45);
+    assert!(world.frozen.contains(e));
+}
+
+#[test]
+fn equal_runs_hash_equal() panics_only_if { ⊤ } {
+    let mut one = world();
+    let mut two = world();
+    let _ = one.spawn(Position(1));
+    let _ = two.spawn(Position(1));
+    assert!(one.state_hash() == two.state_hash());
+    let _ = two.spawn(Position(2));
+    assert!(one.state_hash() != two.state_hash());
+}
+
+#[test]
+fn a_query_without_a_column_walks_every_live_entity() panics_only_if { ⊤ } {
+    let mut world = world();
+    let a = world.spawn_empty();
+    let b = world.spawn(Frozen);
+    let c = world.spawn_empty();
+    let _ = world.despawn(a);
+    let mut seen: u32 = 0;
+    query!(world, (entity) filter(without frozen) {
+        assert!(entity.same(c));
+        seen = seen.wrapping_add(1);
+    });
+    assert!(seen == 1);
+    query!(world, (entity) {
+        seen = seen.wrapping_add(1);
+    });
+    assert!(seen == 3);
+    assert!(world.entities.is_alive(b));
+}
+
+#[test]
+fn a_despawned_handle_resolves_nowhere() panics_only_if { ⊤ } {
+    let mut world = world();
+    let old = world.spawn((Position(1), Velocity(2)));
+    assert!(world.despawn(old));
+    let new = world.spawn(Position(9));
+    assert!(new.index == old.index);
+    assert!(world.get::<Position>(old).is_none());
+    assert!(world.get::<Velocity>(new).is_none());
+    assert!(!world.insert(old, Velocity(3)));
+    assert!(!world.despawn(old));
+    assert!(position(&world, new) == 9);
+    let mut cursor = Cursor::new();
+    match world.velocity.removed().next(&mut cursor) {
+        Some(gone) => assert!(gone.same(old)),
+        None => assert!(false),
+    }
+}
+
+#[test]
+fn queued_bundles_arrive_at_the_sync_point() panics_only_if { ⊤ } {
+    let mut world = world();
+    let e = world.commands.spawn(&mut world.entities, (Position(1), Velocity(2)));
+    world.commands.insert(e, Frozen);
+    assert!(!world.position.contains(e));
+    world.apply_commands();
+    assert!(world.position.contains(e) && world.velocity.contains(e) && world.frozen.contains(e));
+    world.commands.remove::<Velocity>(e);
+    world.apply_commands();
+    assert!(!world.velocity.contains(e) && world.position.contains(e));
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Shield(pub u32);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Armor(pub u32);
+
+/// Aimed at an entity; an observer can stop it by clearing `going`.
+#[derive(Clone, Copy, Drop)]
+pub struct Hit {
+    pub going: bool,
+    pub seen: u64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Trace(pub u64);
+
+mod extra {
+    use super::{Armor, Hit, Shield, Trace};
+    use crate::{AppWorld, Entity, Observers, entity_event, world};
+
+    fn note(world: &mut World, digit: u64) {
+        world.trace = Trace(world.trace.0.wrapping_mul(10).wrapping_add(digit));
+    }
+
+    pub fn replaced(world: &mut World, _entity: Entity) {
+        note(world, 1);
+    }
+
+    pub fn despawned(world: &mut World, _entity: Entity) {
+        note(world, 2);
+    }
+
+    pub fn added_one(world: &mut World, _entity: Entity) {
+        note(world, 3);
+    }
+
+    pub fn added_two(world: &mut World, _entity: Entity) {
+        note(world, 4);
+    }
+
+    pub fn full_armor() -> Armor {
+        Armor(100)
+    }
+
+    world! {
+        pub struct World {
+            components {
+                shield: Shield [require: full_armor, on_replace: replaced, on_despawn: despawned, on_add: added_one, on_add: added_two],
+                armor: Armor,
+            }
+            resources { trace: Trace, hits: Observers<World, Hit>, }
+            messages { }
+            events { }
+            hashed { }
+        }
+    }
+
+    entity_event!(World, Hit, hits, |hit| hit.going);
+
+    pub fn world() -> World {
+        World::new(Trace(0), Observers::new())
+    }
+}
+
+#[test]
+fn required_components_and_more_hooks() panics_only_if { ⊤ } {
+    let mut world = extra::world();
+    let e = world.spawn(Shield(1));
+    match world.armor.get(e) { Some(a) => assert!(a.0 == 100), None => assert!(false) }
+    assert!(world.trace.0 == 34);
+    let _ = world.insert(e, Armor(5));
+    let _ = world.insert(e, Shield(2));
+    assert!(world.trace.0 == 341);
+    match world.armor.get(e) { Some(a) => assert!(a.0 == 5), None => assert!(false) }
+    assert!(world.despawn(e));
+    assert!(world.trace.0 == 34121);
+}
+
+fn mark_hit(world: &mut extra::World, _target: Entity, hit: &mut Hit) {
+    world.trace = Trace(world.trace.0.wrapping_mul(10).wrapping_add(7));
+    hit.seen = hit.seen.wrapping_add(1);
+}
+
+fn stop_hit(world: &mut extra::World, _target: Entity, hit: &mut Hit) {
+    world.trace = Trace(world.trace.0.wrapping_mul(10).wrapping_add(8));
+    hit.going = false;
+}
+
+#[test]
+fn entity_observers_propagate_up_until_stopped() panics_only_if { ⊤ } {
+    let mut world = extra::world();
+    let top = world.spawn_empty();
+    let root = world.spawn(ChildOf(top));
+    let child = world.spawn(ChildOf(root));
+    world.hits.add(child, mark_hit);
+    world.hits.add(root, stop_hit);
+    world.hits.add(top, mark_hit);
+    trigger_at(&mut world, child, Hit { going: true, seen: 0 });
+    assert!(world.trace.0 == 78);
+}
+
+#[test]
+fn queued_events_are_custom_commands() panics_only_if { ⊤ } {
+    let mut world = world();
+    let e = world.spawn(Position(1));
+    world.commands.trigger(Poke(e));
+    world.commands.despawn(e);
+    assert!(world.log.0 == 0);
+    world.apply_commands();
+    assert!(world.log.0 != 0);
+    assert!(!world.entities.is_alive(e));
+}
+
+#[test]
+fn optional_and_or_terms() panics_only_if { ⊤ } {
+    let mut world = world();
+    let a = world.spawn((Position(1), Velocity(10)));
+    let _b = world.spawn(Position(2));
+    let _c = world.spawn((Position(4), Frozen));
+    let mut sum: u32 = 0;
+    query!(world, (entity, p: ref position, v: opt_ref velocity) {
+        sum = sum.wrapping_add(p.0);
+        if let Some(v) = v {
+            assert!(entity.same(a));
+            sum = sum.wrapping_add(v.0);
+        }
+    });
+    assert!(sum == 17);
+    let mut either: u32 = 0;
+    query!(world, (entity, p: ref position) filter(or(with velocity, with frozen)) {
+        either = either.wrapping_add(p.0);
+    });
+    assert!(either == 5);
+}
+
+#[test]
+fn a_parallel_query_joins_two_columns() panics_only_if { ⊤ } {
+    let mut world = world();
+    let mut i: u32 = 0;
+    while i < 500 {
+        if i % 2 == 0 {
+            let _ = world.spawn((Position(i), Velocity(i)));
+        } else {
+            let _ = world.spawn(Position(i));
+        }
+        i = i.wrapping_add(1);
+    }
+    par_query!(world, 4, (entity, p: mut position, v: ref velocity) {
+        p.0 = p.0.wrapping_add(v.0.wrapping_add(1));
+    });
+    let mut total: u32 = 0;
+    query!(world, (entity, p: ref position) {
+        total = total.wrapping_add(p.0);
+    });
+    // 0..500 is 124750; the even ones (sum 62250) are added again, and 1 for each of the 250.
+    assert!(total == 187250);
+}

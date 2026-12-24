@@ -1,0 +1,48 @@
+//! One piece of work on its own thread, polled from the game loop: asset loading, saving.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::marker::Unconditional;
+use std::sync::{Arc, Mutex};
+
+#[derive(Drop)]
+pub struct Task<T: Drop + Send + 'static> {
+    result: Arc<Mutex<Option<T>>>,
+    done: Arc<AtomicBool>,
+}
+
+/// Starts `work` in the background.
+pub fn spawn<T: Drop + Send + 'static, F: FnOnce() -> T + Send + 'static + Unconditional>(work: F) -> Task<T>
+    panics_only_if { ⊤ }
+{
+    let result = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let theirs = result.clone();
+    let flag = done.clone();
+    std::thread::spawn_detached(move || {
+        let value = work();
+        let mut slot = theirs.lock();
+        *slot = Some(value);
+        slot.unlock();
+        flag.store(true, Ordering::Release);
+    });
+    Task { result, done }
+}
+
+impl<T: Drop + Send + 'static> Task<T> {
+    /// `true` once the work has ended. Never blocks.
+    pub fn is_finished(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// The result, once: `None` while the work runs and after it has been taken.
+    pub fn take(&mut self) -> Option<T> {
+        if !self.is_finished() {
+            return None;
+        }
+        let mut slot = self.result.lock();
+        let value = slot.take();
+        slot.unlock();
+        value
+    }
+}
+

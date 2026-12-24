@@ -1,0 +1,610 @@
+//! The mixer. Voices are mixed into one buffer for each bus, buses into the master, in blocks of 64 frames.
+//! Positions are 32.32 fixed point, so pitch needs no float rounding in the index.
+
+use crate::clip::{Bank, Clip, fraction};
+use crate::limit::push_limited;
+use crate::music::Sequencer;
+use crate::ring::Ring;
+use core::num::casts::FloatCast;
+use core::simd::prelude::*;
+use crate::num::{Real, plain, real};
+use std::vec::Vec;
+
+pub const BLOCK_FRAMES: u32 = 64;
+pub const MAX_VOICES: usize = 96;
+const RATE_F: f32 = 48000.0;
+
+/// 64 stereo frames: left and right in turn, eight samples to a lane group.
+pub type Block = [f32x8; 16];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bus {
+    Music,
+    Sfx,
+    Ambient,
+    Ui,
+}
+
+/// How to play a clip.
+#[derive(Clone, Copy)]
+pub struct Play {
+    pub clip: u32,
+    pub bus: Bus,
+    pub gain: f32,
+    /// From -1 (left) to 1 (right).
+    pub pan: f32,
+    /// Speed: 2 is an octave up.
+    pub pitch: f32,
+    pub looping: bool,
+    pub fade_in: f32,
+    /// A low-pass cutoff in Hz; 0 for none.
+    pub cutoff: f32,
+    /// Frames of silence before the start.
+    pub delay: u32,
+    /// How much of the voice goes to the room's reverb, from 0 to 1.
+    pub reverb: f32,
+    /// How much this voice lowers music and ambience while it plays, from 0 to 1.
+    pub ducks: f32,
+}
+
+impl Play {
+    pub fn new(clip: u32, bus: Bus) -> Play {
+        Play {
+            clip,
+            bus,
+            gain: 1.0,
+            pan: 0.0,
+            pitch: 1.0,
+            looping: false,
+            fade_in: 0.0,
+            cutoff: 0.0,
+            delay: 0,
+            reverb: 0.0,
+            ducks: 0.0,
+        }
+    }
+}
+
+/// What a game asks of the mixer. `id` is the caller's own number for a voice.
+#[derive(Clone, Copy)]
+pub enum Command {
+    Play(u32, Play),
+    /// Fades out over so many seconds.
+    Stop(u32, f32),
+    /// Gain and pan.
+    Move(u32, f32, f32),
+    Pitch(u32, f32),
+    Volume(Bus, f32),
+    Master(f32),
+    /// A low-pass over everything but the interface; 0 for none.
+    Muffle(f32),
+    /// Lowers music and ambience by the first number for the second number of seconds.
+    Duck(f32, f32),
+    /// The score: whether it plays, and how much of the battle layer it has, from 0 to 1.
+    Score(bool, f32),
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    id: u32,
+    clip: u32,
+    bus: Bus,
+    pos: u64,
+    step: u64,
+    looping: bool,
+    delay: u32,
+    /// The gains now, and where they go.
+    left: f32,
+    right: f32,
+    target_left: f32,
+    target_right: f32,
+    /// The most that a gain changes in one block.
+    fade: f32,
+    stopping: bool,
+    lowpass: f32,
+    state_left: f32,
+    state_right: f32,
+    reverb: f32,
+    ducks: f32,
+    done: bool,
+}
+
+#[derive(Drop)]
+pub struct Mixer {
+    pub bank: Bank,
+    voices: Vec<Voice>,
+    pub score: Sequencer,
+    /// Voices fed from outside; they play on the effects bus's volume.
+    pub streams: Vec<crate::stream::Stream>,
+    volume: [f32; 4],
+    volume_now: [f32; 4],
+    master: f32,
+    master_now: f32,
+    muffle: f32,
+    muffle_left: f32,
+    muffle_right: f32,
+    duck_amount: f32,
+    duck_blocks: u32,
+    duck_now: f32,
+    wet_left: Ring,
+    wet_right: Ring,
+    damp_left: f32,
+    damp_right: f32,
+    /// Output frames made so far.
+    pub clock: u64,
+}
+
+/// The coefficient of a one-pole low-pass, `1 - exp(-2 pi f / rate)`.
+pub fn one_pole(cutoff: f32) -> f32 {
+    if cutoff > 0.0 && cutoff < 20000.0 {
+        let x = real(cutoff) * real(-6.2831853 / RATE_F);
+        plain(real(1.0) - real(plain(x).exp()))
+    } else {
+        0.0
+    }
+}
+
+/// Equal power: the squares of the two gains add to the square of `gain`.
+pub fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let p = if pan > 1.0 { 1.0 } else if pan < -1.0 { -1.0 } else { pan };
+    let l = plain((real(1.0) - real(p)) * real(0.5));
+    let r = plain((real(1.0) + real(p)) * real(0.5));
+    (plain(real(gain) * real(l.sqrt())), plain(real(gain) * real(r.sqrt())))
+}
+
+fn step_of(pitch: f32) -> u64 {
+    let p = if pitch > 8.0 { 8.0 } else if pitch > 0.01 { pitch } else { 0.01 };
+    let s: f32 = plain(real(p) * real(4_294_967_296.0));
+    s.cast()
+}
+
+/// Moves `value` toward `target` by at most `most`.
+#[inline(always)]
+fn approach(value: f32, target: f32, most: f32) -> f32 {
+    let up = plain(real(value) + real(most));
+    let down = plain(real(value) - real(most));
+    if target > up {
+        up
+    } else if target < down {
+        down
+    } else {
+        target
+    }
+}
+
+fn silent_block() -> Block {
+    [f32x8::splat(0.0); 16]
+}
+
+/// Adds one voice to a block. Returns the voice as it is afterwards.
+fn mix_voice(voice: Voice, clip: &Clip, out: &mut Block) -> Voice {
+    let mut v = voice;
+    if v.delay >= BLOCK_FRAMES {
+        v.delay = v.delay.saturating_sub(BLOCK_FRAMES);
+        return v;
+    }
+    let frames = clip.frames() as u64;
+    if frames == 0 {
+        v.done = true;
+        return v;
+    }
+    let end = frames.min(0x7fff_ffff) << 32;
+    let new_left = approach(v.left, v.target_left, v.fade);
+    let new_right = approach(v.right, v.target_right, v.fade);
+    let ramp_left = (real(new_left) - real(v.left)) * real(1.0 / 64.0);
+    let ramp_right = (real(new_right) - real(v.right)) * real(1.0 / 64.0);
+    let mut gains = f32x8::from_array([
+        v.left,
+        v.right,
+        plain(real(v.left) + ramp_left),
+        plain(real(v.right) + ramp_right),
+        plain(real(v.left) + ramp_left * real(2.0)),
+        plain(real(v.right) + ramp_right * real(2.0)),
+        plain(real(v.left) + ramp_left * real(3.0)),
+        plain(real(v.right) + ramp_right * real(3.0)),
+    ]);
+    let rl = plain(ramp_left * real(4.0));
+    let rr = plain(ramp_right * real(4.0));
+    let ramp = f32x8::from_array([rl, rr, rl, rr, rl, rr, rl, rr]);
+    let filtered = v.lowpass > 0.0;
+    let k = real(v.lowpass);
+    let mut state_left = real(v.state_left);
+    let mut state_right = real(v.state_right);
+    let mut frame: u32 = v.delay;
+    let mut group: usize = 0;
+    while group < 16 {
+        let mut values = [0.0f32; 8];
+        let mut i: usize = 0;
+        while i < 4 {
+            let here = (group as u32).wrapping_mul(4).wrapping_add(i as u32);
+            if here >= frame && !v.done {
+                let index = (v.pos >> 32) as usize;
+                let t = fraction(v.pos);
+                let (al, ar) = clip.frame(index);
+                let next = if (index as u64).saturating_add(1) >= frames {
+                    if v.looping { 0 } else { index }
+                } else {
+                    index.saturating_add(1)
+                };
+                let (bl, br) = clip.frame(next);
+                let mut l = real(al) + (real(bl) - real(al)) * t;
+                let mut r = real(ar) + (real(br) - real(ar)) * t;
+                if filtered {
+                    state_left = state_left + (l - state_left) * k;
+                    state_right = state_right + (r - state_right) * k;
+                    l = state_left;
+                    r = state_right;
+                }
+                values[(i * 2) & 7] = plain(l);
+                values[(i * 2 + 1) & 7] = plain(r);
+                v.pos = v.pos.saturating_add(v.step);
+                if v.pos >= end {
+                    if v.looping {
+                        v.pos = v.pos % end.max(1);
+                    } else {
+                        v.done = true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        out[group & 15] = out[group & 15] + f32x8::from_array(values) * gains;
+        gains = gains + ramp;
+        group = group + 1;
+    }
+    v.delay = 0;
+    v.left = new_left;
+    v.right = new_right;
+    v.state_left = plain(state_left);
+    v.state_right = plain(state_right);
+    if v.stopping && new_left == 0.0 && new_right == 0.0 {
+        v.done = true;
+    }
+    v
+}
+
+impl Mixer {
+    pub fn new(bank: Bank) -> Mixer {
+        Mixer {
+            bank,
+            voices: Vec::new(),
+            score: Sequencer::silent(),
+            streams: Vec::new(),
+            volume: [1.0; 4],
+            volume_now: [1.0; 4],
+            master: 0.9,
+            master_now: 0.9,
+            muffle: 0.0,
+            muffle_left: 0.0,
+            muffle_right: 0.0,
+            duck_amount: 0.0,
+            duck_blocks: 0,
+            duck_now: 0.0,
+            wet_left: Ring::new(2311),
+            wet_right: Ring::new(2903),
+            damp_left: 0.0,
+            damp_right: 0.0,
+            clock: 0,
+        }
+    }
+
+    /// How many voices play or wait.
+    pub fn voices(&self) -> usize {
+        self.voices.len()
+    }
+
+    /// Starts a voice. Where all `MAX_VOICES` are busy, the oldest that doesn't loop gives way.
+    pub fn play(&mut self, id: u32, p: Play) {
+        let (left, right) = pan_gains(p.gain, p.pan);
+        let fading = p.fade_in > 0.0;
+        let fade = if fading {
+            let blocks = plain(real(p.fade_in) * real(RATE_F / 64.0));
+            let g = if p.gain > 0.0 { p.gain } else { 1.0 };
+            if blocks > 1.0 { plain(real(g) / real(blocks)) } else { g }
+        } else {
+            1.0
+        };
+        let voice = Voice {
+            id,
+            clip: p.clip,
+            bus: p.bus,
+            pos: 0,
+            step: step_of(p.pitch),
+            looping: p.looping,
+            delay: p.delay,
+            left: if fading { 0.0 } else { left },
+            right: if fading { 0.0 } else { right },
+            target_left: left,
+            target_right: right,
+            fade,
+            stopping: false,
+            lowpass: one_pole(p.cutoff),
+            state_left: 0.0,
+            state_right: 0.0,
+            reverb: p.reverb,
+            ducks: p.ducks,
+            done: false,
+        };
+        if self.voices.len() < MAX_VOICES {
+            self.voices.push(voice);
+            return;
+        }
+        let mut i: usize = 0;
+        while i < self.voices.len() {
+            if let Some(old) = self.voices.get_mut(i) {
+                if !old.looping {
+                    *old = voice;
+                    return;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    fn change(&mut self, id: u32, command: Command) {
+        let mut i: usize = 0;
+        while i < self.voices.len() {
+            if let Some(v) = self.voices.get_mut(i) {
+                if v.id == id {
+                    match command {
+                        Command::Stop(_, seconds) => {
+                            let blocks = plain(real(seconds) * real(RATE_F / 64.0));
+                            let loudest = if v.left > v.right { v.left } else { v.right };
+                            v.fade = if blocks > 1.0 { plain(real(loudest) / real(blocks)) } else { 8.0 };
+                            v.target_left = 0.0;
+                            v.target_right = 0.0;
+                            v.stopping = true;
+                        }
+                        Command::Move(_, gain, pan) => {
+                            if !v.stopping {
+                                let (l, r) = pan_gains(gain, pan);
+                                v.target_left = l;
+                                v.target_right = r;
+                            }
+                        }
+                        Command::Pitch(_, pitch) => v.step = step_of(pitch),
+                        Command::Play(_, _)
+                        | Command::Volume(_, _)
+                        | Command::Master(_)
+                        | Command::Muffle(_)
+                        | Command::Duck(_, _)
+                        | Command::Score(_, _) => {}
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    pub fn apply(&mut self, command: Command) {
+        match command {
+            Command::Play(id, p) => self.play(id, p),
+            Command::Stop(id, _) => self.change(id, command),
+            Command::Move(id, _, _) => self.change(id, command),
+            Command::Pitch(id, _) => self.change(id, command),
+            Command::Volume(bus, v) => self.volume[(bus as usize) & 3] = v,
+            Command::Master(v) => self.master = v,
+            Command::Muffle(cutoff) => self.muffle = one_pole(cutoff),
+            Command::Duck(amount, seconds) => self.duck(amount, seconds),
+            Command::Score(on, intensity) => self.score.set(on, intensity),
+        }
+    }
+
+    /// Lowers music and ambience for a time. A stronger duck replaces a weaker one.
+    pub fn duck(&mut self, amount: f32, seconds: f32) {
+        let blocks: u32 = plain(real(seconds) * real(RATE_F / 64.0)).cast();
+        if amount >= self.duck_amount || self.duck_blocks == 0 {
+            self.duck_amount = amount;
+            self.duck_blocks = blocks;
+        }
+    }
+
+    /// Mixes the next 64 frames. The result isn't limited yet.
+    pub fn block(&mut self) -> Block {
+        let mut notes = Vec::new();
+        self.score.advance(BLOCK_FRAMES, &mut notes);
+        for &note in notes.as_slice() {
+            self.play(0, note);
+        }
+        let mut buses = [silent_block(); 4];
+        let mut send = silent_block();
+        let mut ducking: f32 = 0.0;
+        let mut i: usize = 0;
+        while i < self.voices.len() {
+            let voice = match self.voices.get(i) {
+                Some(&v) => v,
+                None => break,
+            };
+            let mut own = silent_block();
+            let after = match self.bank.clips.get(voice.clip as usize) {
+                Some(clip) => mix_voice(voice, clip, &mut own),
+                None => Voice { done: true, ..voice },
+            };
+            let bus = (voice.bus as usize) & 3;
+            let wet = f32x8::splat(voice.reverb);
+            let mut g: usize = 0;
+            while g < 16 {
+                buses[bus][g & 15] = buses[bus][g & 15] + own[g & 15];
+                send[g & 15] = send[g & 15] + own[g & 15] * wet;
+                g = g + 1;
+            }
+            if voice.delay == 0 && voice.ducks > ducking {
+                ducking = voice.ducks;
+            }
+            if let Some(slot) = self.voices.get_mut(i) {
+                *slot = after;
+            }
+            i = i.saturating_add(1);
+        }
+        self.retire();
+
+        // Ducking: fast down, slow up.
+        let mut want = ducking;
+        if self.duck_blocks > 0 {
+            self.duck_blocks = self.duck_blocks.saturating_sub(1);
+            if self.duck_amount > want {
+                want = self.duck_amount;
+            }
+        }
+        let most = if want > self.duck_now { 0.12 } else { 0.004 };
+        self.duck_now = approach(self.duck_now, want, most);
+        let ducked = plain(real(1.0) - real(self.duck_now));
+
+        let mut out = silent_block();
+        let mut b: usize = 0;
+        while b < 4 {
+            let target = self.volume[b & 3];
+            let now = approach(self.volume_now[b & 3], target, 0.02);
+            self.volume_now[b & 3] = now;
+            // Music and ambience duck.
+            let scale = if b == 0 || b == 2 { plain(real(now) * real(ducked)) } else { now };
+            let s = f32x8::splat(scale);
+            // The interface is mixed in after the muffle.
+            if b != 3 {
+                let mut g: usize = 0;
+                while g < 16 {
+                    out[g & 15] = out[g & 15] + buses[b & 3][g & 15] * s;
+                    g = g + 1;
+                }
+            }
+            b = b + 1;
+        }
+        self.reverb(&send, &mut out);
+        self.add_streams(&mut out);
+        if self.muffle > 0.0 {
+            self.apply_muffle(&mut out);
+        }
+        let ui = f32x8::splat(self.volume_now[3]);
+        self.master_now = approach(self.master_now, self.master, 0.02);
+        let master = f32x8::splat(self.master_now);
+        let mut g: usize = 0;
+        while g < 16 {
+            out[g & 15] = soft_clip((out[g & 15] + buses[3][g & 15] * ui) * master);
+            g = g + 1;
+        }
+        self.clock = self.clock.saturating_add(BLOCK_FRAMES as u64);
+        out
+    }
+
+    /// Drops the finished voices.
+    fn retire(&mut self) {
+        let mut kept: usize = 0;
+        let mut i: usize = 0;
+        while i < self.voices.len() {
+            let v = match self.voices.get(i) {
+                Some(&v) => v,
+                None => break,
+            };
+            if !v.done {
+                if let Some(slot) = self.voices.get_mut(kept) {
+                    *slot = v;
+                }
+                kept = kept.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        self.voices.truncate(kept);
+    }
+
+    fn add_streams(&mut self, out: &mut Block) {
+        let mut i: usize = 0;
+        while i < self.streams.len() {
+            let mut block = [0.0f32; 128];
+            if let Some(s) = self.streams.get_mut(i) {
+                s.mix_into(&mut block);
+            }
+            let level = f32x8::splat(plain(real(self.volume_now[1]) * real(self.master_now)));
+            let mut g: usize = 0;
+            while g < 16 {
+                let mut lanes = [0.0f32; 8];
+                let mut k: usize = 0;
+                while k < 8 {
+                    lanes[k & 7] = block[(g * 8 + k) & 127];
+                    k = k + 1;
+                }
+                out[g & 15] = out[g & 15] + f32x8::from_array(lanes) * level;
+                g = g + 1;
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// Two cross-fed delay lines with damping: a small wooden room.
+    fn reverb(&mut self, send: &Block, out: &mut Block) {
+        let mut damp_left = real(self.damp_left);
+        let mut damp_right = real(self.damp_right);
+        let mut g: usize = 0;
+        while g < 16 {
+            let input = send[g & 15].to_array();
+            let mut added = [0.0f32; 8];
+            let mut i: usize = 0;
+            while i < 4 {
+                let feedback_left = plain(real(input[(i * 2) & 7]) + damp_right * real(0.72));
+                let feedback_right = plain(real(input[(i * 2 + 1) & 7]) + damp_left * real(0.72));
+                let l = self.wet_left.exchange(feedback_left);
+                let r = self.wet_right.exchange(feedback_right);
+                damp_left = damp_left + (real(l) - damp_left) * real(0.45);
+                damp_right = damp_right + (real(r) - damp_right) * real(0.45);
+                added[(i * 2) & 7] = plain(damp_left);
+                added[(i * 2 + 1) & 7] = plain(damp_right);
+                i = i + 1;
+            }
+            out[g & 15] = out[g & 15] + f32x8::from_array(added) * f32x8::splat(0.6);
+            g = g + 1;
+        }
+        self.damp_left = plain(damp_left);
+        self.damp_right = plain(damp_right);
+    }
+
+    fn apply_muffle(&mut self, out: &mut Block) {
+        let k = real(self.muffle);
+        let mut left = real(self.muffle_left);
+        let mut right = real(self.muffle_right);
+        let mut g: usize = 0;
+        while g < 16 {
+            let mut a = out[g & 15].to_array();
+            let mut i: usize = 0;
+            while i < 4 {
+                left = left + (real(a[(i * 2) & 7]) - left) * k;
+                right = right + (real(a[(i * 2 + 1) & 7]) - right) * k;
+                a[(i * 2) & 7] = plain(left);
+                a[(i * 2 + 1) & 7] = plain(right);
+                i = i + 1;
+            }
+            out[g & 15] = f32x8::from_array(a);
+            g = g + 1;
+        }
+        self.muffle_left = plain(left);
+        self.muffle_right = plain(right);
+    }
+
+    /// Appends `frames` stereo frames, rounded up to whole blocks, as limited `f32` bits.
+    pub fn render(&mut self, out: &mut Vec<u32>, frames: u32)
+        ensures { specs.AllInRange out.old → specs.AllInRange out.new }
+    {
+        let blocks = frames.saturating_add(BLOCK_FRAMES - 1) / BLOCK_FRAMES;
+        let mut n: u32 = 0;
+        while n < blocks {
+            let block = self.block();
+            let mut g: usize = 0;
+            while g < 16 {
+                let lanes = block[g & 15].to_array();
+                push_limited(out, lanes.as_slice());
+                g = g + 1;
+            }
+            n = n + 1;
+        }
+    }
+}
+
+/// Linear up to 0.75, then bending toward 1.
+#[inline(always)]
+fn soft_clip(x: f32x8) -> f32x8 {
+    let knee = f32x8::splat(0.75);
+    let room = f32x8::splat(0.25);
+    let size = x.abs();
+    let over = (size - knee) / room;
+    let bent = knee + room * over / (f32x8::splat(1.0) + over);
+    let value = size.simd_gt(knee).select(bent, size);
+    x.simd_lt(f32x8::splat(0.0)).select(-value, value)
+}

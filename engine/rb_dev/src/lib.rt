@@ -1,0 +1,108 @@
+//! What a developer overlay shows: frames per second, the bars of a frame-time graph and a text dump
+//! of named numbers. Drawing them is rb_ui's.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+/// The height of one bar: `value` on a scale where `full` fills `height`.
+pub fn bar(value: u64, full: u64, height: u32) -> u32
+    ensures fits { result ≤ height }
+{
+    if full == 0 || value >= full {
+        return height;
+    }
+    let scaled = value.saturating_mul(height as u64) / full;
+    if scaled < height as u64 { scaled as u32 } else { height }
+}
+
+/// The last `capacity` frame durations.
+#[derive(Drop)]
+pub struct FrameGraph {
+    times: Vec<u64>,
+    next: usize,
+    capacity: usize,
+}
+
+impl FrameGraph {
+    pub fn new(capacity: usize) -> FrameGraph {
+        FrameGraph { times: Vec::new(), next: 0, capacity: capacity.max(1).min(4096) }
+    }
+
+    pub fn push(&mut self, frame_ns: u64) {
+        if self.times.len() < self.capacity {
+            self.times.push(frame_ns);
+        } else {
+            if let Some(slot) = self.times.get_mut(self.next) {
+                *slot = frame_ns;
+            }
+            let next = self.next.saturating_add(1);
+            self.next = if next < self.capacity { next } else { 0 };
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.times.len()
+    }
+
+    /// Frames per second over the kept frames, times 10, so that one decimal can be shown.
+    pub fn fps_tenths(&self) -> u64 {
+        let mut total: u64 = 0;
+        for &t in self.times.as_slice() {
+            total = total.saturating_add(t);
+        }
+        if total == 0 {
+            return 0;
+        }
+        (self.times.len() as u64).saturating_mul(10_000_000_000) / total
+    }
+
+    pub fn worst_ns(&self) -> u64 {
+        let mut worst: u64 = 0;
+        for &t in self.times.as_slice() {
+            worst = worst.max(t);
+        }
+        worst
+    }
+
+    /// Bar heights, oldest first, on a scale where `full_ns` fills `height`.
+    pub fn bars(&self, full_ns: u64, height: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let count = self.times.len();
+        let mut i: usize = 0;
+        while i < count {
+            let to_end = count.saturating_sub(self.next);
+            let at = if i < to_end { self.next.saturating_add(i) } else { i.saturating_sub(to_end) };
+            if let Some(&t) = self.times.get(at) {
+                out.push(bar(t, full_ns, height));
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+}
+
+/// `name value` lines for a state dump.
+#[derive(Drop)]
+pub struct Dump {
+    text: String,
+}
+
+impl Dump {
+    pub fn new() -> Dump {
+        Dump { text: String::new() }
+    }
+
+    pub fn line(&mut self, name: &str, value: u64) {
+        self.text.push_str(name);
+        self.text.push(' ');
+        self.text.push_str(value.to_string().as_str());
+        self.text.push('\n');
+    }
+
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests;

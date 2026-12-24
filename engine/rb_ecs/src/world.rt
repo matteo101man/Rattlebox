@@ -1,0 +1,584 @@
+//! `world!` writes a closed world for one game. See `docs/guide/ecs.md`.
+
+/// ```ignore
+/// world! {
+///     pub struct World {
+///         components { position: Position, ball: Ball [on_add: count_ball], }
+///         resources { score: Score, }
+///         messages { bounced: Bounced, }
+///         events { Scored => [add_score], }
+///         hashed { position, }
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! world {
+    (
+        pub struct $World:ident {
+            components { $($comp:ident : $ty:ident $([ $($hook:ident : $func:ident),* ])? ,)* }
+            resources { $($res:ident : $rty:ty ,)* }
+            messages { $($msg:ident : $mty:ty ,)* }
+            events { $($event:ident => [ $($observer:ident),* ] ,)* }
+            hashed { $($hashed:ident ,)* }
+        }
+    ) => {
+        /// One component value, for the command queue.
+        #[allow(non_camel_case_types)]
+        #[derive(Drop)]
+        pub enum Stored {
+            child_of($crate::ChildOf),
+            $($comp($ty),)*
+            $($event($event),)*
+        }
+
+        $(
+            impl $crate::Queued<Stored> for $event {
+                fn stored(self) -> Stored {
+                    Stored::$event(self)
+                }
+            }
+        )*
+
+        impl $crate::Tree for $World {
+            fn alive(&self, entity: $crate::Entity) -> bool {
+                self.entities.is_alive(entity)
+            }
+            fn parent_of(&self, entity: $crate::Entity) -> Option<$crate::Entity> {
+                match self.child_of.get(entity) {
+                    Some(link) => Some(link.0),
+                    None => None,
+                }
+            }
+            fn chain_limit(&self) -> usize {
+                self.child_of.len()
+            }
+        }
+
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Drop)]
+        pub enum Kind {
+            child_of,
+            $($comp,)*
+        }
+
+        #[derive(Drop)]
+        pub struct $World {
+            pub entities: $crate::Entities,
+            pub commands: $crate::Commands<Stored, Kind>,
+            pub child_of: $crate::SparseSet<$crate::ChildOf>,
+            pub children: $crate::SparseSet<$crate::Children>,
+            $(pub $comp: $crate::SparseSet<$ty>,)*
+            $(pub $res: $rty,)*
+            $(pub $msg: $crate::Messages<$mty>,)*
+            /// The current change tick.
+            pub tick: u64,
+            /// The tick at which the running system last ran.
+            pub last_run: u64,
+        }
+
+        impl $World {
+            pub fn new($($res: $rty),*) -> $World {
+                $World {
+                    entities: $crate::Entities::new(),
+                    commands: $crate::Commands::new(),
+                    child_of: $crate::SparseSet::new(),
+                    children: $crate::SparseSet::new(),
+                    $($comp: $crate::SparseSet::new(),)*
+                    $($res,)*
+                    $($msg: $crate::Messages::new(),)*
+                    tick: 1,
+                    last_run: 0,
+                }
+            }
+
+            pub fn spawn_empty(&mut self) -> $crate::Entity {
+                match self.entities.alloc() {
+                    Some(entity) => entity,
+                    None => $crate::Entity::PLACEHOLDER,
+                }
+            }
+
+            pub fn spawn<B: $crate::Bundle<$World, Stored, Kind>>(&mut self, bundle: B) -> $crate::Entity {
+                let entity = self.spawn_empty();
+                if self.entities.is_alive(entity) {
+                    bundle.insert_into(self, entity);
+                }
+                entity
+            }
+
+            /// `false` if the entity is not alive.
+            pub fn insert<B: $crate::Bundle<$World, Stored, Kind>>(&mut self, entity: $crate::Entity, bundle: B) -> bool {
+                if !self.entities.is_alive(entity) {
+                    return false;
+                }
+                bundle.insert_into(self, entity);
+                true
+            }
+
+            pub fn remove<T: $crate::Component<$World>>(&mut self, entity: $crate::Entity) -> Option<T> {
+                T::take_from(self, entity)
+            }
+
+            pub fn get<T: $crate::Component<$World>>(&self, entity: $crate::Entity) -> Option<&T> {
+                T::column(self).get(entity)
+            }
+
+            pub fn get_mut<T: $crate::Component<$World>>(&mut self, entity: $crate::Entity) -> Option<&mut T> {
+                T::column_mut(self).get_mut(entity)
+            }
+
+            /// Despawns the entity and everything below it. `false` if it was not alive.
+            pub fn despawn(&mut self, entity: $crate::Entity) -> bool {
+                if !self.entities.is_alive(entity) {
+                    return false;
+                }
+                let doomed = $crate::hierarchy::subtree(&self.children, entity);
+                for &each in doomed.as_slice() {
+                    self.despawn_one(each);
+                }
+                true
+            }
+
+            fn despawn_one(&mut self, entity: $crate::Entity) {
+                if !self.entities.is_alive(entity) {
+                    return;
+                }
+                $(
+                    if self.$comp.contains(entity) {
+                        $crate::__hooks!(on_despawn, self, entity; $($($hook : $func,)*)?);
+                    }
+                )*
+                self.remove_child_of(entity);
+                let _ = self.children.remove(entity);
+                $(
+                    if self.$comp.contains(entity) {
+                        let _ = <$ty as $crate::Component<$World>>::take_from(self, entity);
+                    }
+                )*
+                let _ = self.entities.free(entity);
+            }
+
+            /// Makes `entity` a child of `parent`. Refused (`false`) for a dead entity or a cycle.
+            pub fn set_parent(&mut self, entity: $crate::Entity, parent: $crate::Entity) -> bool {
+                if !self.entities.is_alive(entity) || !self.entities.is_alive(parent) {
+                    return false;
+                }
+                if $crate::hierarchy::descends_from(&self.child_of, parent, entity) {
+                    return false;
+                }
+                self.remove_child_of(entity);
+                let _ = self.child_of.insert(entity, $crate::ChildOf(parent));
+                $crate::hierarchy::attach(&mut self.children, parent, entity);
+                true
+            }
+
+            pub fn remove_child_of(&mut self, entity: $crate::Entity) {
+                if let Some(link) = self.child_of.remove(entity) {
+                    $crate::hierarchy::detach(&mut self.children, link.0, entity);
+                }
+            }
+
+            /// Runs the event's observers, in the order they are listed.
+            pub fn trigger<E: $crate::Event<$World> + Drop>(&mut self, event: E) {
+                event.run_observers(self);
+            }
+
+            fn apply_one(&mut self, command: $crate::Command<Stored, Kind>) {
+                match command {
+                    $crate::Command::Insert(entity, stored) => {
+                        if self.entities.is_alive(entity) {
+                            match stored {
+                                Stored::child_of(link) => {
+                                    let _ = self.set_parent(entity, link.0);
+                                }
+                                $(Stored::$comp(value) => {
+                                    $crate::Bundle::<$World, Stored, Kind>::insert_into(value, self, entity);
+                                })*
+                                // Events are only queued as `Trigger`.
+                                _ => {}
+                            }
+                        }
+                    }
+                    $crate::Command::Remove(entity, kind) => match kind {
+                        Kind::child_of => {
+                            self.remove_child_of(entity);
+                        }
+                        $(Kind::$comp => {
+                            let _ = <$ty as $crate::Component<$World>>::take_from(self, entity);
+                        })*
+                    },
+                    $crate::Command::Despawn(entity) => {
+                        let _ = self.despawn(entity);
+                    }
+                    $crate::Command::Trigger(stored) => match stored {
+                        $(Stored::$event(event) => $crate::Event::<$World>::run_observers(&event, self),)*
+                        _ => {}
+                    },
+                }
+            }
+
+            fn next_tick(&mut self) -> u64 {
+                self.tick = self.tick.saturating_add(1);
+                let now = self.tick;
+                self.child_of.set_tick(now);
+                self.children.set_tick(now);
+                $(self.$comp.set_tick(now);)*
+                now
+            }
+        }
+
+        impl $crate::AppWorld for $World {
+            fn begin_system(&mut self, last_run: u64) -> u64 {
+                self.last_run = last_run;
+                self.next_tick()
+            }
+
+            fn apply_commands(&mut self) {
+                if self.commands.len() == 0 {
+                    return;
+                }
+                let _ = self.next_tick();
+                let mut stack = Vec::new();
+                self.commands.move_onto(&mut stack);
+                while let Some(command) = stack.pop() {
+                    self.apply_one(command);
+                    self.commands.move_onto(&mut stack);
+                }
+            }
+
+            fn update_messages(&mut self) {
+                $(self.$msg.update();)*
+                self.child_of.update_removed();
+                self.children.update_removed();
+                $(self.$comp.update_removed();)*
+            }
+
+            fn state_hash(&self) -> u64 {
+                let mut hasher = $crate::Hasher::new();
+                hasher.write_u64(self.entities.len() as u64);
+                $(
+                    {
+                        let mut i: usize = 0;
+                        while i < self.$hashed.len() {
+                            if let Some(entity) = self.$hashed.entity_at(i) {
+                                hasher.write_u64(entity.to_bits());
+                                if let Some(value) = self.$hashed.get(entity) {
+                                    $crate::StateHash::hash_state(value, &mut hasher);
+                                }
+                            }
+                            i = i.saturating_add(1);
+                        }
+                    }
+                )*
+                hasher.finish()
+            }
+        }
+
+        impl $crate::Component<$World> for $crate::ChildOf {
+            fn column(world: &$World) -> &$crate::SparseSet<$crate::ChildOf> {
+                &world.child_of
+            }
+            fn column_mut(world: &mut $World) -> &mut $crate::SparseSet<$crate::ChildOf> {
+                &mut world.child_of
+            }
+            fn take_from(world: &mut $World, entity: $crate::Entity) -> Option<$crate::ChildOf> {
+                let link = match world.child_of.get(entity) {
+                    Some(&link) => link,
+                    None => return None,
+                };
+                world.remove_child_of(entity);
+                Some(link)
+            }
+        }
+
+        impl $crate::Named<Kind> for $crate::ChildOf {
+            fn kind() -> Kind {
+                Kind::child_of
+            }
+        }
+
+        impl $crate::Bundle<$World, Stored, Kind> for $crate::ChildOf {
+            fn insert_into(self, world: &mut $World, entity: $crate::Entity) {
+                let _ = world.set_parent(entity, self.0);
+            }
+            fn queue_into(self, commands: &mut $crate::Commands<Stored, Kind>, entity: $crate::Entity) {
+                commands.push($crate::Command::Insert(entity, Stored::child_of(self)));
+            }
+        }
+
+        $(
+            impl $crate::Component<$World> for $ty {
+                fn column(world: &$World) -> &$crate::SparseSet<$ty> {
+                    &world.$comp
+                }
+                fn column_mut(world: &mut $World) -> &mut $crate::SparseSet<$ty> {
+                    &mut world.$comp
+                }
+                fn take_from(world: &mut $World, entity: $crate::Entity) -> Option<$ty> {
+                    if !world.$comp.contains(entity) {
+                        return None;
+                    }
+                    $crate::__hooks!(on_replace, world, entity; $($($hook : $func,)*)?);
+                    $crate::__hooks!(on_remove, world, entity; $($($hook : $func,)*)?);
+                    world.$comp.remove(entity)
+                }
+            }
+
+            impl $crate::Named<Kind> for $ty {
+                fn kind() -> Kind {
+                    Kind::$comp
+                }
+            }
+
+            impl $crate::Bundle<$World, Stored, Kind> for $ty {
+                fn insert_into(self, world: &mut $World, entity: $crate::Entity) {
+                    if world.$comp.contains(entity) {
+                        $crate::__hooks!(on_replace, world, entity; $($($hook : $func,)*)?);
+                    }
+                    let added = world.$comp.insert(entity, self);
+                    $crate::__hooks!(require, world, entity; $($($hook : $func,)*)?);
+                    if added {
+                        $crate::__hooks!(on_add, world, entity; $($($hook : $func,)*)?);
+                    }
+                    $crate::__hooks!(on_insert, world, entity; $($($hook : $func,)*)?);
+                }
+                fn queue_into(self, commands: &mut $crate::Commands<Stored, Kind>, entity: $crate::Entity) {
+                    commands.push($crate::Command::Insert(entity, Stored::$comp(self)));
+                }
+            }
+        )*
+
+        $(
+            impl $crate::Event<$World> for $event {
+                fn run_observers(&self, world: &mut $World) {
+                    $($observer(world, self);)*
+                }
+            }
+        )*
+    };
+}
+
+/// Calls the hooks of one kind.
+#[macro_export]
+macro_rules! __hooks {
+    ($which:ident, $world:ident, $entity:ident;) => {};
+    (on_add, $world:ident, $entity:ident; on_add : $func:ident, $($rest:tt)*) => {
+        $func($world, $entity);
+        $crate::__hooks!(on_add, $world, $entity; $($rest)*);
+    };
+    (on_insert, $world:ident, $entity:ident; on_insert : $func:ident, $($rest:tt)*) => {
+        $func($world, $entity);
+        $crate::__hooks!(on_insert, $world, $entity; $($rest)*);
+    };
+    (on_remove, $world:ident, $entity:ident; on_remove : $func:ident, $($rest:tt)*) => {
+        $func($world, $entity);
+        $crate::__hooks!(on_remove, $world, $entity; $($rest)*);
+    };
+    (on_replace, $world:ident, $entity:ident; on_replace : $func:ident, $($rest:tt)*) => {
+        $func($world, $entity);
+        $crate::__hooks!(on_replace, $world, $entity; $($rest)*);
+    };
+    (on_despawn, $world:ident, $entity:ident; on_despawn : $func:ident, $($rest:tt)*) => {
+        $func($world, $entity);
+        $crate::__hooks!(on_despawn, $world, $entity; $($rest)*);
+    };
+    (require, $world:ident, $entity:ident; require : $func:ident, $($rest:tt)*) => {
+        $crate::component::insert_missing($world, $entity, $func());
+        $crate::__hooks!(require, $world, $entity; $($rest)*);
+    };
+    ($which:ident, $world:ident, $entity:ident; $other:ident : $func:ident, $($rest:tt)*) => {
+        $crate::__hooks!($which, $world, $entity; $($rest)*);
+    };
+}
+
+/// Visits every entity that has all the listed components and passes the filters.
+///
+/// ```ignore
+/// query!(world, (entity, position: mut position, velocity: ref velocity, frozen: opt_ref frozen)
+///     filter(with ball, without dead, changed velocity, or(with red, with blue)) {
+///     position.x = position.x + velocity.x;
+/// });
+/// ```
+/// The first name is the entity. Each other item is `name: mut column` or `name: ref column` for a
+/// component that must be there, `opt_mut` or `opt_ref` for an `Option`. Filters are `with`, `without`,
+/// `added`, `changed` and `or(..)` of those. `continue` and `break` work in the body.
+#[macro_export]
+macro_rules! query {
+    ($world:ident, ($entity:ident $(, $name:ident : $access:tt $field:ident)*) $body:block) => {
+        $crate::query!($world, ($entity $(, $name : $access $field)*) filter() $body)
+    };
+    ($world:ident, ($entity:ident $(, $name:ident : $access:tt $field:ident)*)
+        filter($($kind:ident $arg:tt),*) $body:block) => {{
+        let mut shortest: usize = usize::MAX;
+        let mut driver: u32 = 0;
+        let mut column: u32 = 0;
+        $(
+            let size = $crate::__item_len!($access, $world, $field);
+            if size < shortest {
+                shortest = size;
+                driver = column;
+            }
+            column = column.wrapping_add(1);
+        )*
+        $(
+            let size = $crate::__filter_len!($kind, $world, $arg);
+            if size < shortest {
+                shortest = size;
+                driver = column;
+            }
+            column = column.wrapping_add(1);
+        )*
+        let mut at: usize = 0;
+        loop {
+            let mut found: Option<$crate::Entity> = None;
+            let mut column: u32 = 0;
+            $(
+                if column == driver {
+                    found = $crate::__item_at!($access, $world, $field, at);
+                }
+                column = column.wrapping_add(1);
+            )*
+            $(
+                if column == driver {
+                    found = $crate::__filter_at!($kind, $world, $arg, at);
+                }
+                column = column.wrapping_add(1);
+            )*
+            // No column narrows the search (only an entity, optional terms or `without`): walk every live entity.
+            if shortest == usize::MAX {
+                if let Some((entity, next)) = $world.entities.next_live(at) {
+                    found = Some(entity);
+                    at = next.saturating_sub(1);
+                }
+            }
+            let $entity = match found {
+                Some(entity) => entity,
+                None => break,
+            };
+            at = at.saturating_add(1);
+            $(
+                if !$crate::__passes!($kind, $world, $arg, $entity) {
+                    continue;
+                }
+            )*
+            $crate::__fetch!($world, $entity, ($($name : $access $field,)*) $body);
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! __item_len {
+    (mut, $world:ident, $field:ident) => { $world.$field.len() };
+    (ref, $world:ident, $field:ident) => { $world.$field.len() };
+    (opt_mut, $world:ident, $field:ident) => { usize::MAX };
+    (opt_ref, $world:ident, $field:ident) => { usize::MAX };
+}
+
+#[macro_export]
+macro_rules! __item_at {
+    (mut, $world:ident, $field:ident, $at:ident) => { $world.$field.entity_at($at) };
+    (ref, $world:ident, $field:ident, $at:ident) => { $world.$field.entity_at($at) };
+    (opt_mut, $world:ident, $field:ident, $at:ident) => { None };
+    (opt_ref, $world:ident, $field:ident, $at:ident) => { None };
+}
+
+#[macro_export]
+macro_rules! __filter_len {
+    (with, $world:ident, $field:ident) => { $world.$field.len() };
+    (added, $world:ident, $field:ident) => { $world.$field.len() };
+    (changed, $world:ident, $field:ident) => { $world.$field.len() };
+    (without, $world:ident, $field:ident) => { usize::MAX };
+    (or, $world:ident, $any:tt) => { usize::MAX };
+}
+
+#[macro_export]
+macro_rules! __filter_at {
+    (with, $world:ident, $field:ident, $at:ident) => { $world.$field.entity_at($at) };
+    (added, $world:ident, $field:ident, $at:ident) => { $world.$field.entity_at($at) };
+    (changed, $world:ident, $field:ident, $at:ident) => { $world.$field.entity_at($at) };
+    (without, $world:ident, $field:ident, $at:ident) => { None };
+    (or, $world:ident, $any:tt, $at:ident) => { None };
+}
+
+#[macro_export]
+macro_rules! __passes {
+    (with, $world:ident, $field:ident, $entity:ident) => {
+        $world.$field.contains($entity)
+    };
+    (without, $world:ident, $field:ident, $entity:ident) => {
+        !$world.$field.contains($entity)
+    };
+    (added, $world:ident, $field:ident, $entity:ident) => {
+        $world.$field.added_tick($entity) > $world.last_run
+    };
+    (changed, $world:ident, $field:ident, $entity:ident) => {
+        $world.$field.changed_tick($entity) > $world.last_run
+    };
+    (or, $world:ident, ($($kind:ident $arg:tt),*), $entity:ident) => {
+        false $(|| $crate::__passes!($kind, $world, $arg, $entity))*
+    };
+}
+
+#[macro_export]
+macro_rules! __fetch {
+    ($world:ident, $entity:ident, () $body:block) => {
+        $body
+    };
+    ($world:ident, $entity:ident, ($name:ident : mut $field:ident, $($rest:tt)*) $body:block) => {
+        if let Some($name) = $world.$field.get_mut($entity) {
+            $crate::__fetch!($world, $entity, ($($rest)*) $body);
+        }
+    };
+    ($world:ident, $entity:ident, ($name:ident : ref $field:ident, $($rest:tt)*) $body:block) => {
+        if let Some($name) = $world.$field.get($entity) {
+            $crate::__fetch!($world, $entity, ($($rest)*) $body);
+        }
+    };
+    ($world:ident, $entity:ident, ($name:ident : opt_mut $field:ident, $($rest:tt)*) $body:block) => {{
+        let $name = $world.$field.get_mut($entity);
+        $crate::__fetch!($world, $entity, ($($rest)*) $body);
+    }};
+    ($world:ident, $entity:ident, ($name:ident : opt_ref $field:ident, $($rest:tt)*) $body:block) => {{
+        let $name = $world.$field.get($entity);
+        $crate::__fetch!($world, $entity, ($($rest)*) $body);
+    }};
+}
+
+/// A parallel query that writes one column and reads others, on `workers` threads.
+///
+/// ```ignore
+/// par_query!(world, 4, (entity, position: mut position, velocity: ref velocity) {
+///     position.0 = position.0 + velocity.0;
+/// });
+/// ```
+/// The body runs on several threads, so it may only use what it is given and `Sync` values from outside.
+/// It visits every entity of the written column that has all the read ones. Each written value is
+/// marked changed, visited or not.
+#[macro_export]
+macro_rules! par_query {
+    ($world:ident, $workers:expr, ($entity:ident, $name:ident : mut $field:ident $(, $read:ident : ref $from:ident)*) $body:block) => {{
+        $(let $from = &$world.$from;)*
+        let (owners, values) = $world.$field.split_mut();
+        $crate::par_chunks(values, $workers, &move |first: usize, chunk: &mut [_]| {
+            let mut at = first;
+            for $name in chunk {
+                if let Some($entity) = owners.at(at) {
+                    $crate::__par_fetch!($entity, ($($read : $from,)*) $body);
+                }
+                at = at.saturating_add(1);
+            }
+        });
+    }};
+}
+
+#[macro_export]
+macro_rules! __par_fetch {
+    ($entity:ident, () $body:block) => {
+        $body
+    };
+    ($entity:ident, ($name:ident : $from:ident, $($rest:tt)*) $body:block) => {
+        if let Some($name) = $from.get($entity) {
+            $crate::__par_fetch!($entity, ($($rest)*) $body);
+        }
+    };
+}

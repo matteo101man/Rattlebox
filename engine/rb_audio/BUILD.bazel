@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_audio",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_data",
+        "//rb_math",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_audio_test",
+    size = "small",
+    crate = ":rb_audio",
+)

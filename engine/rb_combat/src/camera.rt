@@ -1,0 +1,86 @@
+//! The duel camera: side on to the two fighters, far enough to hold both, and it goes round or comes in
+//! when a wall is in the way.
+
+use rb_math::scalar::{add, div, mul, sub};
+use rb_math::{Vec3, sin_cos, yaw_of};
+use rb_physics::World;
+
+/// The narrower half angle that both fighters must fit in, as its tangent.
+const HALF_TAN: f32 = 0.7;
+const PITCH: f32 = 0.26;
+const BLEND: f32 = 0.08;
+const RADIUS: f32 = 0.2;
+
+#[derive(Clone, Copy)]
+pub struct DuelCamera {
+    pub position: Vec3,
+    pub focus: Vec3,
+    pub yaw: f32,
+    distance: f32,
+    started: bool,
+}
+
+fn wrap(a: f32) -> f32 {
+    if a > 3.1415927 {
+        sub(a, 6.2831855)
+    } else if a < -3.1415927 {
+        add(a, 6.2831855)
+    } else {
+        a
+    }
+}
+
+fn arm(yaw: f32) -> Vec3 {
+    let (s, c) = sin_cos(yaw);
+    let (sp, cp) = sin_cos(PITCH);
+    Vec3::new(mul(s, cp), sp, mul(c, cp))
+}
+
+impl DuelCamera {
+    pub fn new() -> DuelCamera {
+        DuelCamera { position: Vec3::zero(), focus: Vec3::zero(), yaw: 1.5707964, distance: 3.0, started: false }
+    }
+
+    fn reach(world: &World, focus: Vec3, yaw: f32, wanted: f32) -> f32 {
+        match world.sphere_cast(focus, arm(yaw), wanted, RADIUS) {
+            Some(hit) => hit.t,
+            None => wanted,
+        }
+    }
+
+    /// One tick, from the two fighters' feet.
+    pub fn update(&mut self, world: &World, one: Vec3, two: Vec3) {
+        let focus = (one + two).scale(0.5) + Vec3::new(0.0, 1.2, 0.0);
+        let apart = two - one;
+        let separation = Vec3::new(apart.x(), 0.0, apart.z()).length();
+        let wanted = add(div(mul(separation, 0.5), HALF_TAN), 1.6).max(2.8).min(9.0);
+        // Side on, on whichever side the camera already is.
+        let line = if separation > 0.05 { yaw_of(apart.x(), apart.z()) } else { wrap(sub(self.yaw, 1.5707964)) };
+        let left = wrap(add(line, 1.5707964));
+        let right = wrap(sub(line, 1.5707964));
+        let side = if wrap(sub(left, self.yaw)).abs() <= wrap(sub(right, self.yaw)).abs() { left } else { right };
+        // The first turn away from side on that sees far enough, else the one that sees farthest.
+        let offsets: [f32; 6] = [0.0, 0.5, -0.5, 1.0, -1.0, 3.1415927];
+        let mut goal = side;
+        let mut best: f32 = -1.0;
+        for &offset in offsets.iter() {
+            let yaw = wrap(add(side, offset));
+            let clear = DuelCamera::reach(world, focus, yaw, wanted);
+            if clear > best {
+                best = clear;
+                goal = yaw;
+            }
+            if clear >= mul(wanted, 0.95) {
+                break;
+            }
+        }
+        let blend = if self.started { BLEND } else { 1.0 };
+        self.started = true;
+        self.yaw = wrap(add(self.yaw, mul(wrap(sub(goal, self.yaw)), blend)));
+        self.focus = self.focus.lerp(focus, blend);
+        self.distance = add(self.distance, mul(sub(wanted, self.distance), blend));
+        // A wall between pulls the camera in at once.
+        let clear = DuelCamera::reach(world, self.focus, self.yaw, self.distance);
+        self.position = self.focus + arm(self.yaw).scale(clear.max(0.4));
+    }
+}

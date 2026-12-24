@@ -1,0 +1,209 @@
+//! Vectors. `Vec3` keeps a zero in the fourth lane, so that a sum of lanes is a sum of three.
+
+use core::ops::{Add, Mul, Neg, Sub};
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+#[derive(Clone, Copy)]
+pub struct Vec2(pub f32x2);
+
+#[derive(Clone, Copy)]
+pub struct Vec3(pub f32x4);
+
+#[derive(Clone, Copy)]
+pub struct Vec4(pub f32x4);
+
+impl Vec2 {
+    #[inline]
+    pub fn new(x: f32, y: f32) -> Vec2 {
+        Vec2(f32x2::from_array([x, y]))
+    }
+
+    #[inline]
+    pub fn x(self) -> f32 {
+        self.0.to_array()[0]
+    }
+
+    #[inline]
+    pub fn y(self) -> f32 {
+        self.0.to_array()[1]
+    }
+
+    #[inline]
+    pub fn dot(self, other: Vec2) -> f32 {
+        (self.0 * other.0).reduce_sum()
+    }
+}
+
+impl Vec3 {
+    #[inline]
+    pub fn new(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3(f32x4::from_array([x, y, z, 0.0]))
+    }
+
+    #[inline]
+    pub fn from_array(a: [f32; 3]) -> Vec3
+        ensures first_three { take 3 result.field-0 ≡ a }
+    {
+        Vec3(f32x4::from_array([a[0], a[1], a[2], 0.0]))
+    }
+
+    /// The first three lanes.
+    #[inline]
+    pub fn to_array(self) -> [f32; 3]
+        ensures first_three { result ≡ take 3 self.field-0 }
+    {
+        let a = self.0.to_array();
+        [a[0], a[1], a[2]]
+    }
+
+    #[inline]
+    pub fn lerp(self, other: Vec3, t: f32) -> Vec3 {
+        self + (other - self).scale(t)
+    }
+
+    #[inline]
+    pub fn splat(v: f32) -> Vec3 {
+        Vec3::new(v, v, v)
+    }
+
+    #[inline]
+    pub fn zero() -> Vec3 {
+        Vec3(f32x4::splat(0.0))
+    }
+
+    #[inline]
+    pub fn x(self) -> f32 {
+        self.0.to_array()[0]
+    }
+
+    #[inline]
+    pub fn y(self) -> f32 {
+        self.0.to_array()[1]
+    }
+
+    #[inline]
+    pub fn z(self) -> f32 {
+        self.0.to_array()[2]
+    }
+
+    #[inline]
+    pub fn extend(self, w: f32) -> Vec4 {
+        let a = self.0.to_array();
+        Vec4(f32x4::from_array([a[0], a[1], a[2], w]))
+    }
+
+    #[inline]
+    pub fn scale(self, k: f32) -> Vec3 {
+        Vec3(self.0 * f32x4::from_array([k, k, k, 0.0]))
+    }
+
+    #[inline]
+    pub fn dot(self, other: Vec3) -> f32 {
+        (self.0 * other.0).reduce_sum()
+    }
+
+    #[inline]
+    pub fn cross(self, other: Vec3) -> Vec3 {
+        let a_yzx = self.0.swizzle([1, 2, 0, 3]);
+        let a_zxy = self.0.swizzle([2, 0, 1, 3]);
+        let b_yzx = other.0.swizzle([1, 2, 0, 3]);
+        let b_zxy = other.0.swizzle([2, 0, 1, 3]);
+        Vec3(a_yzx * b_zxy - a_zxy * b_yzx)
+    }
+
+    #[inline]
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    #[inline]
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// Zero for the zero vector, and for one with a NaN.
+    #[inline]
+    pub fn normalize(self) -> Vec3 {
+        let squared = self.length_squared();
+        if squared > 0.0 {
+            Vec3(self.0 / f32x4::splat(squared.sqrt()))
+        } else {
+            Vec3::zero()
+        }
+    }
+}
+
+impl Vec4 {
+    #[inline]
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+        Vec4(f32x4::from_array([x, y, z, w]))
+    }
+
+    #[inline]
+    pub fn x(self) -> f32 {
+        self.0.to_array()[0]
+    }
+
+    #[inline]
+    pub fn y(self) -> f32 {
+        self.0.to_array()[1]
+    }
+
+    #[inline]
+    pub fn z(self) -> f32 {
+        self.0.to_array()[2]
+    }
+
+    #[inline]
+    pub fn w(self) -> f32 {
+        self.0.to_array()[3]
+    }
+
+    #[inline]
+    pub fn truncate(self) -> Vec3 {
+        let a = self.0.to_array();
+        Vec3::new(a[0], a[1], a[2])
+    }
+
+    #[inline]
+    pub fn dot(self, other: Vec4) -> f32 {
+        (self.0 * other.0).reduce_sum()
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Vec3;
+
+    #[inline]
+    fn add(self, other: Vec3) -> Vec3 {
+        Vec3(self.0 + other.0)
+    }
+}
+
+impl Sub for Vec3 {
+    type Output = Vec3;
+
+    #[inline]
+    fn sub(self, other: Vec3) -> Vec3 {
+        Vec3(self.0 - other.0)
+    }
+}
+
+impl Mul for Vec3 {
+    type Output = Vec3;
+
+    #[inline]
+    fn mul(self, other: Vec3) -> Vec3 {
+        Vec3(self.0 * other.0)
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Vec3;
+
+    #[inline]
+    fn neg(self) -> Vec3 {
+        Vec3(-self.0)
+    }
+}

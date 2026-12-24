@@ -1,0 +1,232 @@
+//! Static oriented boxes under a grid broad phase on the ground plane, and casts against them.
+
+use crate::geom::{Capsule, Hit, Obb, ray_box, segment_box};
+use rb_math::scalar::{add, div, mul, sub, to_u32};
+use rb_math::Vec3;
+
+/// Cells along each side of the grid. Positions wrap, so a world of any size works.
+const SIDE: u32 = 32;
+const CELL: f32 = 1.5;
+/// A box that covers more cells than this goes in the list that every query reads.
+const BIG: u32 = 8;
+
+#[derive(Drop)]
+pub struct World {
+    boxes: Vec<Obb>,
+    enabled: Vec<bool>,
+    cells: Vec<Vec<u32>>,
+    large: Vec<u32>,
+    count: u32,
+    /// The height of the ground under everything.
+    ground: f32,
+}
+
+fn cell_of(x: f32) -> u32 {
+    // The offset keeps negative positions above zero.
+    to_u32(add(div(x, CELL), 4096.0))
+}
+
+fn slot(x: u32, z: u32) -> usize {
+    let x = (x & (SIDE - 1)) as usize;
+    let z = (z & (SIDE - 1)) as usize;
+    z.wrapping_mul(SIDE as usize).wrapping_add(x)
+}
+
+fn push_new(list: &mut Vec<u32>, value: u32) {
+    for &have in list.as_slice() {
+        if have == value {
+            return;
+        }
+    }
+    list.push(value);
+}
+
+impl World {
+    pub fn new() -> World {
+        let mut cells: Vec<Vec<u32>> = Vec::new();
+        for _ in 0..SIDE * SIDE {
+            cells.push(Vec::new());
+        }
+        World { boxes: Vec::new(), enabled: Vec::new(), cells, large: Vec::new(), count: 0, ground: 0.0 }
+    }
+
+    pub fn ground(&self) -> f32 {
+        self.ground
+    }
+
+    pub fn set_ground(&mut self, height: f32) {
+        self.ground = height;
+    }
+
+    /// Returns the box's index.
+    pub fn add(&mut self, shape: Obb) -> u32 {
+        let index = self.count;
+        self.count = self.count.saturating_add(1);
+        self.boxes.push(shape);
+        self.enabled.push(true);
+        let e = shape.extent();
+        let x0 = cell_of(sub(shape.center.x(), e.x()));
+        let x1 = cell_of(add(shape.center.x(), e.x()));
+        let z0 = cell_of(sub(shape.center.z(), e.z()));
+        let z1 = cell_of(add(shape.center.z(), e.z()));
+        if x1.saturating_sub(x0) > BIG || z1.saturating_sub(z0) > BIG {
+            self.large.push(index);
+            return index;
+        }
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                match self.cells.get_mut(slot(x, z)) {
+                    Some(cell) => cell.push(index),
+                    None => {}
+                }
+            }
+        }
+        index
+    }
+
+    pub fn len(&self) -> u32 {
+        self.count
+    }
+
+    /// A disabled box is no longer solid: a door that broke.
+    pub fn set_enabled(&mut self, index: u32, on: bool) {
+        match self.enabled.get_mut(index as usize) {
+            Some(flag) => *flag = on,
+            None => {}
+        }
+    }
+
+    pub fn get(&self, index: u32) -> Option<Obb> {
+        let at = index as usize;
+        match (self.boxes.get(at), self.enabled.get(at)) {
+            (Some(shape), Some(on)) => {
+                if *on { Some(*shape) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Appends to `out` the boxes that may touch the ground rectangle. No index comes twice.
+    pub fn query(&self, x_low: f32, z_low: f32, x_high: f32, z_high: f32, out: &mut Vec<u32>) {
+        out.clear();
+        for &index in self.large.as_slice() {
+            out.push(index);
+        }
+        let x0 = cell_of(x_low);
+        let z0 = cell_of(z_low);
+        let mut x1 = cell_of(x_high);
+        let mut z1 = cell_of(z_high);
+        if x1.saturating_sub(x0) >= SIDE {
+            x1 = x0.saturating_add(31);
+        }
+        if z1.saturating_sub(z0) >= SIDE {
+            z1 = z0.saturating_add(31);
+        }
+        let single = x0 == x1 && z0 == z1;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                match self.cells.get(slot(x, z)) {
+                    Some(cell) => {
+                        for &index in cell.as_slice() {
+                            if single {
+                                out.push(index);
+                            } else {
+                                push_new(out, index);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn query_segment(&self, a: Vec3, b: Vec3, grow: f32, out: &mut Vec<u32>) {
+        self.query(
+            sub(a.x().min(b.x()), grow),
+            sub(a.z().min(b.z()), grow),
+            add(a.x().max(b.x()), grow),
+            add(a.z().max(b.z()), grow),
+            out,
+        );
+    }
+
+    /// The first box along a ray. `direction` has length 1.
+    pub fn ray_cast(&self, origin: Vec3, direction: Vec3, limit: f32) -> Option<Hit> {
+        self.sphere_cast(origin, direction, limit, 0.0)
+    }
+
+    /// The first box that a sphere meets on its way. Edges and corners of a box count as square.
+    pub fn sphere_cast(&self, origin: Vec3, direction: Vec3, limit: f32, radius: f32) -> Option<Hit> {
+        let mut near: Vec<u32> = Vec::new();
+        self.query_segment(origin, origin + direction.scale(limit), radius, &mut near);
+        let mut best: Option<Hit> = None;
+        for &index in near.as_slice() {
+            match self.get(index) {
+                Some(shape) => match ray_box(origin, direction, shape, radius) {
+                    Some(hit) => {
+                        let closer = match best {
+                            Some(b) => hit.t < b.t,
+                            None => hit.t <= limit,
+                        };
+                        if closer {
+                            best = Some(Hit { index, ..hit });
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        best
+    }
+
+    /// A capsule that moves along `direction` (length 1), by conservative advancement.
+    pub fn capsule_cast(&self, capsule: Capsule, direction: Vec3, limit: f32) -> Option<Hit> {
+        let mut near: Vec<u32> = Vec::new();
+        let end = direction.scale(limit);
+        let grow = add(capsule.radius, (capsule.b - capsule.a).length());
+        self.query_segment(capsule.a, capsule.a + end, grow, &mut near);
+        let mut best: Option<Hit> = None;
+        for &index in near.as_slice() {
+            let shape = match self.get(index) {
+                Some(shape) => shape,
+                None => continue,
+            };
+            let mut t = 0.0;
+            for _ in 0..24u32 {
+                let move_by = direction.scale(t);
+                let (on_segment, on_box, distance) = segment_box(capsule.a + move_by, capsule.b + move_by, shape);
+                let gap = sub(distance, capsule.radius);
+                if gap <= 0.001 {
+                    let closer = match best {
+                        Some(b) => t < b.t,
+                        None => true,
+                    };
+                    if closer {
+                        best = Some(Hit { t, point: on_box, normal: (on_segment - on_box).normalize(), index });
+                    }
+                    break;
+                }
+                t = add(t, gap);
+                if t > limit {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// Whether something solid stands between two points.
+    pub fn blocked(&self, a: Vec3, b: Vec3) -> bool {
+        let d = b - a;
+        let length = d.length();
+        if length <= 1.0e-6 {
+            return false;
+        }
+        match self.ray_cast(a, d.scale(div(1.0, length)), mul(length, 0.999)) {
+            Some(_hit) => true,
+            None => false,
+        }
+    }
+}

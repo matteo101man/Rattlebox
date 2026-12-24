@@ -1,0 +1,33 @@
+//! The collision code of docs/guide/sprites.md, compiled and run.
+
+use crate as rb_physics2d;
+
+use rb_physics2d::{Circle, Rect, reflect, sweep_circle_rect};
+use rb_math::scalar::{add, mul};
+
+// [bounce]
+/// Moves a ball by `velocity * dt` and bounces it off a wall that it meets on the way, however fast it is.
+pub fn step(at: &mut [f32; 2], velocity: &mut [f32; 2], dt: f32, wall: Rect) {
+    let ball = Circle { center: *at, radius: 4.0 };
+    let motion = [mul(velocity[0], dt), mul(velocity[1], dt)];
+    let share = match sweep_circle_rect(ball, motion, wall) {
+        Some(hit) => {
+            *velocity = reflect(*velocity, hit.normal);
+            hit.time
+        }
+        None => 1.0,
+    };
+    *at = [add(at[0], mul(motion[0], share)), add(at[1], mul(motion[1], share))];
+}
+// [end]
+
+#[test]
+fn the_guide_runs()
+    panics_only_if { ⊤ }
+{
+    let wall = Rect { center: [100.0, 0.0], half: [2.0, 50.0] };
+    let mut at = [0.0, 0.0];
+    let mut velocity = [6000.0, 0.0];
+    step(&mut at, &mut velocity, 0.1, wall);
+    assert!(rb_math::scalar::sub(at[0], 94.0).abs() < 0.001 && velocity[0] == -6000.0);
+}

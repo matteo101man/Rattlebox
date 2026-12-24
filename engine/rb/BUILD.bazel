@@ -1,0 +1,49 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The umbrella crate. It must not depend on //rb_gl: the graphics host is a program of its own.
+rattle_library(
+    name = "rb",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_anim",
+        "//rb_app",
+        "//rb_asset",
+        "//rb_audio",
+        "//rb_audio_device",
+        "//rb_bounds",
+        "//rb_codec",
+        "//rb_color",
+        "//rb_curve",
+        "//rb_data",
+        "//rb_dev",
+        "//rb_ecs",
+        "//rb_fuzzy",
+        "//rb_gizmos",
+        "//rb_input",
+        "//rb_inspector",
+        "//rb_math",
+        "//rb_mesh",
+        "//rb_noise",
+        "//rb_pbr",
+        "//rb_pick",
+        "//rb_platform",
+        "//rb_random",
+        "//rb_reflect",
+        "//rb_remote",
+        "//rb_render",
+        "//rb_scene",
+        "//rb_settings",
+        "//rb_tasks",
+        "//rb_text",
+        "//rb_transform",
+        "//rb_ui",
+        "//rb_utils",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_test",
+    size = "small",
+    crate = ":rb",
+)

@@ -1,0 +1,40 @@
+use crate as rb_utils;
+use rb_utils::text::{clip, clock, pad_left};
+use rb_utils::{Bloom, SmallMap, bit_of};
+
+#[test]
+fn a_small_map_keeps_key_order() panics_only_if { ⊤ } {
+    let mut map: SmallMap<u64> = SmallMap::new();
+    for key in [5u64, 1, 9, 5, 3] {
+        map.insert(key, key.saturating_mul(10));
+    }
+    assert!(map.len() == 4 && map.get(9) == Some(&90) && map.get(4).is_none());
+    assert!(map.remove(5) == Some(50) && map.remove(5).is_none());
+    let mut last: u64 = 0;
+    for pair in map.pairs() {
+        assert!(pair.key > last);
+        last = pair.key;
+    }
+}
+
+#[test]
+fn a_filter_never_forgets() panics_only_if { ⊤ } {
+    let mut filter = Bloom::new(1000, 7);
+    for item in 0..100u64 {
+        filter.insert(item);
+    }
+    let mut false_hits: u32 = 0;
+    for item in 0..100u64 {
+        assert!(filter.may_hold(item));
+        if filter.may_hold(item.saturating_add(1000)) {
+            false_hits = false_hits.saturating_add(1);
+        }
+    }
+    assert!(false_hits < 10 && bit_of(1, 2, 7) < 7);
+}
+
+#[test]
+fn text_helpers() panics_only_if { ⊤ } {
+    assert!(clip("lantern", 5).as_str() == "lan.." && clip("oak", 5).as_str() == "oak");
+    assert!(pad_left("42", 4).as_str() == "  42" && clock(83_400).as_str() == "1:23.4");
+}

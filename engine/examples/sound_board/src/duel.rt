@@ -1,0 +1,90 @@
+//! A scripted duel through the sound director, rendered to a file: the director's commands go to the mixer
+//! as they would in the game, 16 ms at a time.
+
+use rb_audio::clip::Bank;
+use rb_audio::mixer::Mixer;
+use rb_audio::music;
+use rb_audio::spatial::Listener;
+use rb_duel_audio::{Director, Event, Frame, Kind, Library, Phase, Surface, load_folder};
+use rb_math::Vec3;
+use std::vec::Vec;
+
+/// When (milliseconds), what, who, where (x, z).
+const SCRIPT: [(u32, Kind, u32, f32, f32); 17] = [
+    (500, Kind::RoundStart, 0, 0.0, 0.0),
+    (1900, Kind::Draw, 2, 1.0, -2.5),
+    (6000, Kind::Swing, 1, -0.3, -1.0),
+    (6200, Kind::Block, 2, 0.0, -1.5),
+    (7400, Kind::Tell, 2, 0.8, -1.8),
+    (8000, Kind::Swing, 2, 0.6, -1.6),
+    (8150, Kind::Parry, 1, 0.1, -1.0),
+    (9300, Kind::Swing, 1, -0.2, -1.1),
+    (9450, Kind::Hit, 2, 0.5, -1.6),
+    (11000, Kind::Lock, 0, 0.0, -1.4),
+    (12400, Kind::LockBroken, 0, 0.0, -1.4),
+    (13500, Kind::Break, 0, -2.5, -3.0),
+    (15000, Kind::GuardBreak, 2, 0.5, -1.7),
+    (16000, Kind::FinalBlow, 1, 0.4, -1.5),
+    (16600, Kind::Death, 2, 0.6, -1.7),
+    (18000, Kind::BodyFall, 2, 0.7, -2.0),
+    (19500, Kind::MatchEnd, 1, 0.0, 0.0),
+];
+
+fn phase_at(millis: u32) -> Phase {
+    if millis < 4000 {
+        Phase::Intro
+    } else if millis < 16000 {
+        Phase::Fight
+    } else if millis < 18500 {
+        Phase::FinalBlow
+    } else {
+        Phase::MatchOver
+    }
+}
+
+/// Renders 24 seconds of the scripted duel as interleaved float bits, and how many of the user's sounds
+/// stood in for built-in ones.
+#[unconfined]
+#[partial]
+pub fn render(folder: Option<&str>) -> (Vec<u32>, u32) {
+    let mut bank = Bank::new();
+    let mut library = Library::new(&mut bank);
+    let replaced = match folder {
+        Some(path) => load_folder(path, &mut bank, &mut library),
+        None => 0,
+    };
+    let score = music::compose(&mut bank);
+    let mut mixer = Mixer::new(bank);
+    mixer.score = score;
+    let mut director = Director::new(library, 3);
+    let mut out = Vec::new();
+    let mut commands = Vec::new();
+    let mut now: u32 = 0;
+    while now < 24000 {
+        // The two walk toward each other on the mats, then circle.
+        let walk = now.saturating_sub(2000).min(3500) as f32 * 0.0006;
+        let ears = Vec3::new(-0.3, 1.6, 0.8);
+        let frame = Frame {
+            phase: phase_at(now),
+            millis: 16,
+            listener: Listener { position: ears, right: Vec3::new(1.0, 0.0, 0.0) },
+            feet: [Vec3::new(-0.3, 0.0, 0.5 - walk * 0.6), Vec3::new(1.8 - walk * 0.6, 0.0, -2.0)],
+            surface: [Surface::Tatami, Surface::Wood],
+            winner: 1,
+        };
+        let mut events = Vec::new();
+        for (at, kind, who, x, z) in SCRIPT {
+            if at >= now && at < now + 16 {
+                events.push(Event { kind, who, point: Vec3::new(x, 1.3, z), paper: true });
+            }
+        }
+        director.update(frame, events.as_slice(), &mut commands);
+        for &c in commands.as_slice() {
+            mixer.apply(c);
+        }
+        commands.clear();
+        mixer.render(&mut out, 768);
+        now = now + 16;
+    }
+    (out, replaced)
+}

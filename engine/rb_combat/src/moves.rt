@@ -1,0 +1,147 @@
+//! The attacks and their timing in ticks of 1/60 s, from the clips of `assets/characters/characters.json`
+//! (seconds times 60). Damage and posture are this game's own tuning.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Slash1,
+    Slash2,
+    Slash3,
+    Heavy,
+    Thrust,
+    Kick,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub duration: u32,
+    pub hit_from: u32,
+    pub hit_to: u32,
+    /// A follow-up pressed from here to `combo_to` is taken.
+    pub combo_from: u32,
+    pub combo_to: u32,
+    /// When the follow-up starts.
+    pub chain_at: u32,
+    /// From here a guard, a dodge or a new attack may cut the recovery short.
+    pub cancel: u32,
+    pub damage: u32,
+    pub posture: u32,
+    /// Metres gained forward before the hit window ends.
+    pub lunge: f32,
+}
+
+fn timing(duration: u32, hit_from: u32, hit_to: u32, combo_from: u32, combo_to: u32, chain_at: u32, cancel: u32, damage: u32, posture: u32, lunge: f32) -> Timing {
+    Timing { duration, hit_from, hit_to, combo_from, combo_to, chain_at, cancel, damage, posture, lunge }
+}
+
+impl Move {
+    pub fn next(self) -> Option<Move> {
+        match self {
+            Move::Slash1 => Some(Move::Slash2),
+            Move::Slash2 => Some(Move::Slash3),
+            _ => None,
+        }
+    }
+
+    pub fn blockable(self) -> bool {
+        match self {
+            Move::Kick => false,
+            _ => true,
+        }
+    }
+
+    /// The logical clip name in the character set.
+    pub fn clip(self) -> &'static str {
+        match self {
+            Move::Slash1 => "slash_1",
+            Move::Slash2 => "slash_2",
+            Move::Slash3 => "slash_3",
+            Move::Heavy => "heavy_slash",
+            Move::Thrust => "thrust",
+            Move::Kick => "kick",
+        }
+    }
+}
+
+/// Every number of the state machine, in ticks. A game fills it from `characters.json`; `builtin` holds the
+/// same numbers for when there is none, and a check compares the two.
+#[derive(Clone, Copy)]
+pub struct Table {
+    pub slash1: Timing,
+    pub slash2: Timing,
+    pub slash3: Timing,
+    pub heavy: Timing,
+    pub thrust: Timing,
+    pub kick: Timing,
+    pub draw: u32,
+    pub draw_cancel: u32,
+    /// The tick of `draw` at which the sword is in the hand.
+    pub draw_in_hand: u32,
+    pub sheathe: u32,
+    /// The tick of `sheathe` at which the sword is back at the hip.
+    pub sheathe_away: u32,
+    pub parry_from: u32,
+    pub parry_to: u32,
+    pub block_from: u32,
+    pub guard_hit: u32,
+    pub parry: u32,
+    pub parried: u32,
+    pub hit: u32,
+    pub stagger: u32,
+    pub dodge: u32,
+    pub dodge_cancel: u32,
+    pub evade_from: u32,
+    pub evade_to: u32,
+    pub dodge_from: u32,
+    pub dodge_to: u32,
+    pub dodge_back: f32,
+    pub dodge_side: f32,
+}
+
+impl Table {
+    pub fn builtin() -> Table {
+        Table {
+            slash1: timing(60, 16, 25, 23, 37, 30, 42, 17, 22, 0.35),
+            slash2: timing(60, 14, 24, 23, 37, 30, 42, 17, 22, 0.35),
+            slash3: timing(72, 18, 27, 0, 0, 0, 54, 26, 34, 0.5),
+            heavy: timing(90, 32, 41, 0, 0, 0, 72, 36, 55, 0.6),
+            thrust: timing(56, 16, 25, 0, 0, 0, 40, 20, 20, 0.75),
+            kick: timing(54, 17, 25, 0, 0, 0, 41, 6, 45, 0.2),
+            draw: 60,
+            draw_cancel: 52,
+            draw_in_hand: 13,
+            sheathe: 90,
+            sheathe_away: 72,
+            parry_from: 2,
+            parry_to: 13,
+            block_from: 5,
+            guard_hit: 17,
+            parry: 18,
+            parried: 42,
+            hit: 24,
+            stagger: 69,
+            dodge: 40,
+            dodge_cancel: 29,
+            evade_from: 5,
+            evade_to: 20,
+            dodge_from: 6,
+            dodge_to: 23,
+            dodge_back: 1.6,
+            dodge_side: 1.4,
+        }
+    }
+
+    pub fn timing(self, attack: Move) -> Timing {
+        match attack {
+            Move::Slash1 => self.slash1,
+            Move::Slash2 => self.slash2,
+            Move::Slash3 => self.slash3,
+            Move::Heavy => self.heavy,
+            Move::Thrust => self.thrust,
+            Move::Kick => self.kick,
+        }
+    }
+}
+
+/// A guard pressed again sooner than this has no parry window: pressing again and again does not work.
+pub const PARRY_REARM: u32 = 24;
+pub const LOCK_TICKS: u32 = 90;

@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "pilot_gpu",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_gpu",
+        "//rb_lanes",
+        "//rb_math",
+        "//rb_platform",
+        "//rb_render",
+        "@rattle//library/std",
+    ],
+)

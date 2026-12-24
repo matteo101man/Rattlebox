@@ -1,0 +1,498 @@
+//! The context, programs, framebuffers, state and draws.
+
+use crate::ffi;
+
+
+const TRIANGLES: u32 = 0x0004;
+const UNSIGNED_INT: u32 = 0x1405;
+const UNSIGNED_BYTE: u32 = 0x1401;
+const RGBA: u32 = 0x1908;
+const UNIFORM_BUFFER: u32 = 0x8A11;
+const STORAGE_BUFFER: u32 = 0x90D2;
+const VERTEX_SHADER: u32 = 0x8B31;
+const FRAGMENT_SHADER: u32 = 0x8B30;
+const COMPILE_STATUS: u32 = 0x8B81;
+const LINK_STATUS: u32 = 0x8B82;
+const DEPTH_TEST: u32 = 0x0B71;
+const CULL_FACE: u32 = 0x0B44;
+const BLEND: u32 = 0x0BE2;
+const SCISSOR_TEST: u32 = 0x0C11;
+const POLYGON_OFFSET_FILL: u32 = 0x8037;
+const DEPTH_CLAMP: u32 = 0x864F;
+const SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809E;
+const CUBE_MAP_SEAMLESS: u32 = 0x884F;
+const FRONT: u32 = 0x0404;
+const BACK: u32 = 0x0405;
+const LEQUAL: u32 = 0x0203;
+const EQUAL: u32 = 0x0202;
+const ONE: u32 = 1;
+const ZERO: u32 = 0;
+const SRC_ALPHA: u32 = 0x0302;
+const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+const LOWER_LEFT: u32 = 0x8CA1;
+const ZERO_TO_ONE: u32 = 0x935F;
+const FRAMEBUFFER: u32 = 0x8D40;
+const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const SYNC_FLUSH_COMMANDS_BIT: u32 = 1;
+const COMPUTE_SHADER: u32 = 0x91B9;
+const BUFFER_UPDATE_BARRIER_BIT: u32 = 0x200;
+/// Bindings past those that `rb_gpu` lets a client use.
+const PICTURE_UNIT: u32 = 16;
+const PICTURE_POINT: u32 = 8;
+
+/// Packs the picture into BGRA words, the top row first, as the X server takes them.
+const PACK: &[u8] = b"#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 16) uniform sampler2D picture;
+layout(std430, binding = 8) writeonly buffer Packed { uint pixel[]; };
+void main() {
+    ivec2 size = textureSize(picture, 0);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    pixel[p.y * size.x + p.x] = packUnorm4x8(texelFetch(picture, ivec2(p.x, size.y - 1 - p.y), 0).bgra);
+}
+";
+const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const DEPTH_ATTACHMENT: u32 = 0x8D00;
+const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const COLOR_BITS: u32 = 0x4000;
+const DEPTH_BITS: u32 = 0x0100;
+const NEAREST: u32 = 0x2600;
+const TIMESTAMP: u32 = 0x8E28;
+const QUERY_RESULT: u32 = 0x8866;
+
+fn signed(v: u32) -> i32 {
+    i32::from_le_bytes((v & 0x7fff_ffff).to_le_bytes())
+}
+
+#[derive(Clone, Copy)]
+pub struct Context {
+    display: usize,
+    surface: usize,
+    context: usize,
+}
+
+/// What the compiler or the linker said.
+#[derive(Clone, Copy)]
+pub struct Log {
+    pub text: [u8; 2048],
+    pub length: usize,
+}
+
+/// The fixed state of a pipeline, taken apart.
+#[derive(Clone, Copy)]
+pub struct State {
+    pub cull_back: bool,
+    pub cull_front: bool,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_equal: bool,
+    /// 0 none, 1 alpha, 2 add, 3 premultiplied.
+    pub blend: u32,
+    pub color_write: bool,
+    pub depth_bias: bool,
+    pub depth_clamp: bool,
+    pub alpha_to_coverage: bool,
+}
+
+#[partial]
+fn set(capability: u32, on: bool) {
+    if on { ffi::glEnable(capability) } else { ffi::glDisable(capability) }
+}
+
+#[partial]
+fn compile(kind: u32, source: &[u8], log: &mut Log) -> u32 {
+    let shader = ffi::glCreateShader(kind);
+    if shader == 0 || source.len() >= 0x10_0000 {
+        return 0;
+    }
+    let length = signed((source.len() & 0xfffff) as u32);
+    let text = source.as_ptr();
+    ffi::glShaderSource(shader, 1, &text, &length);
+    ffi::glCompileShader(shader);
+    let mut status = 0;
+    ffi::glGetShaderiv(shader, COMPILE_STATUS, &mut status);
+    if status == 0 {
+        let mut written = 0;
+        ffi::glGetShaderInfoLog(shader, 2048, &mut written, &mut log.text);
+        log.length = (u32::from_le_bytes(written.to_le_bytes()) & 0x7ff) as usize;
+        ffi::glDeleteShader(shader);
+        0
+    } else {
+        shader
+    }
+}
+
+fn byte_of(bytes: &[u8], at: usize) -> u32 {
+    match bytes.get(at) {
+        Some(&b) => b as u32,
+        None => 0,
+    }
+}
+
+/// The little-endian word at `at`; bytes past the end count as 0.
+fn word_of(bytes: &[u8], at: usize) -> u32 {
+    byte_of(bytes, at)
+        | (byte_of(bytes, at.wrapping_add(1)) << 8)
+        | (byte_of(bytes, at.wrapping_add(2)) << 16)
+        | (byte_of(bytes, at.wrapping_add(3)) << 24)
+}
+
+impl Context {
+    /// An OpenGL 4.6 context (compatibility profile, which GLX gives without extension calls) on a window
+    /// of this X server, which may be another process's. The error says which step failed. An X protocol
+    /// error, such as a window that doesn't exist, ends the process through Xlib's handler, which prints it
+    /// on standard error first.
+    ///
+    /// GLX, not EGL: Mesa's EGL presents to X only through MIT-SHM, which fails between WSLg's containers,
+    /// and the window stays black.
+    #[partial]
+    pub fn open(window: u32, width: u32, height: u32) -> Result<Context, i32> {
+        let display = ffi::XOpenDisplay(0);
+        if display == 0 {
+            return Err(1);
+        }
+        let mut attributes = [0u64; 32];
+        if ffi::XGetWindowAttributes(display, window as usize, &mut attributes) == 0 {
+            return Err(2);
+        }
+        let mut template = [0u64; 8];
+        template[1] = ffi::XVisualIDFromVisual((attributes[3] & 0xffff_ffff_ffff_ffff) as usize);
+        let mut count = 0;
+        // VisualIDMask.
+        let visual = ffi::XGetVisualInfo(display, 1, &template, &mut count);
+        if visual == 0 || count == 0 {
+            return Err(3);
+        }
+        let context = ffi::glXCreateContext(display, visual, 0, 1);
+        if context == 0 || ffi::glXMakeCurrent(display, window as usize, context) == 0 {
+            return Err(4);
+        }
+        let opened = Context { display, surface: window as usize, context };
+
+        ffi::glViewport(0, 0, signed(width), signed(height));
+        ffi::glClipControl(LOWER_LEFT, ZERO_TO_ONE);
+        ffi::glEnable(CUBE_MAP_SEAMLESS);
+        // Rows of textures are tightly packed.
+        ffi::glPixelStorei(0x0CF5, 1);
+        Ok(opened)
+    }
+
+    /// Waits until the GPU has done everything asked of it.
+    #[partial]
+    pub fn finish(&self) {
+        ffi::glFinish();
+    }
+
+    /// Ends the process, successfully, tearing nothing down. The client's window may be gone already, and
+    /// then `glFinish` and the context's teardown crash in Mesa's D3D12 driver, as its exit handlers do.
+    /// Ending the process frees everything. Call it last.
+    #[partial]
+    pub fn close(&self) -> ! {
+        let _flushed = ffi::fflush(0);
+        ffi::_exit(0)
+    }
+
+    /// Prints the renderer's and the version's name on standard output.
+    #[partial]
+    pub fn print_renderer(&self) {
+        let _renderer = ffi::puts(ffi::glGetString(0x1F01));
+        let _version = ffi::puts(ffi::glGetString(0x1F02));
+        let _flushed = ffi::fflush(0);
+    }
+
+    /// A framebuffer's pixels as RGBA, the bottom row first. False unless `out` has `4 * width * height` bytes.
+    #[partial]
+    pub fn read_pixels(&self, framebuffer: u32, width: u32, height: u32, out: &mut [u8]) -> bool {
+        if width > 16384 || height > 16384 || (width as u64).wrapping_mul(height as u64).wrapping_mul(4) != out.len() as u64 {
+            return false;
+        }
+        ffi::glBindFramebuffer(FRAMEBUFFER, framebuffer);
+        ffi::glReadPixels(0, 0, signed(width), signed(height), RGBA, UNSIGNED_BYTE, out);
+        true
+    }
+
+    /// Fills a rectangle (from the bottom left) with one colour.
+    #[partial]
+    pub fn fill(&self, framebuffer: u32, x: u32, y: u32, width: u32, height: u32, color: [f32; 4]) {
+        ffi::glBindFramebuffer(FRAMEBUFFER, framebuffer);
+        ffi::glEnable(SCISSOR_TEST);
+        ffi::glScissor(signed(x), signed(y), signed(width), signed(height));
+        ffi::glColorMask(1, 1, 1, 1);
+        ffi::glClearColor(color[0], color[1], color[2], color[3]);
+        ffi::glClear(COLOR_BITS);
+        ffi::glDisable(SCISSOR_TEST);
+    }
+
+    /// The program that `begin_readback` runs, or 0.
+    #[partial]
+    pub fn pack_program(&self, log: &mut Log) -> u32 {
+        let shader = compile(COMPUTE_SHADER, PACK, log);
+        if shader == 0 {
+            return 0;
+        }
+        let program = ffi::glCreateProgram();
+        ffi::glAttachShader(program, shader);
+        ffi::glLinkProgram(program);
+        ffi::glDeleteShader(shader);
+        let mut status = 0;
+        ffi::glGetProgramiv(program, LINK_STATUS, &mut status);
+        if status == 0 { 0 } else { program }
+    }
+
+    /// Asks the GPU to put a texture's pixels into `buffer` by way of `middle`, both of `4 * width * height`
+    /// bytes, as BGRA rows with the top one first. Returns at once: the fence is passed when they are there.
+    #[partial]
+    pub fn begin_readback(&self, program: u32, texture: u32, middle: u32, buffer: u32, width: u32, height: u32) -> usize {
+        if width > 8192 || height > 8192 {
+            return 0;
+        }
+        let size = (width as usize).wrapping_mul(height as usize).wrapping_mul(4);
+        ffi::glUseProgram(program);
+        ffi::glBindTextureUnit(PICTURE_UNIT, texture);
+        ffi::glBindBufferRange(STORAGE_BUFFER, PICTURE_POINT, middle, 0, size);
+        ffi::glDispatchCompute(width.wrapping_add(7) / 8, height.wrapping_add(7) / 8, 1);
+        ffi::glMemoryBarrier(BUFFER_UPDATE_BARRIER_BIT);
+        ffi::glCopyNamedBufferSubData(middle, buffer, 0, 0, size);
+        let fence = ffi::glFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0);
+        // Without this the driver may sit on the frame until someone waits for it.
+        ffi::glFlush();
+        fence
+    }
+
+    /// Waits for a fence, at most a second, and frees it.
+    #[partial]
+    pub fn pass_fence(&self, fence: usize) {
+        if fence != 0 {
+            let _state = ffi::glClientWaitSync(fence, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+            ffi::glDeleteSync(fence);
+        }
+    }
+
+    /// Copies `out.len()` bytes of a buffer, from `offset`. The caller has checked that they are in it.
+    #[partial]
+    pub fn read_buffer(&self, buffer: u32, offset: u32, out: &mut [u8]) {
+        let size = out.len();
+        ffi::glGetNamedBufferSubData(buffer, offset as usize, size, out);
+    }
+
+    /// The first error since the last call, or 0.
+    #[partial]
+    pub fn error(&self) -> u32 {
+        ffi::glGetError()
+    }
+
+    /// A program of a vertex shader and, unless the source is empty, a fragment shader. 0 means failure, and
+    /// `log` says why.
+    #[partial]
+    pub fn program(&self, vertex: &[u8], fragment: &[u8], log: &mut Log) -> u32 {
+        let v = compile(VERTEX_SHADER, vertex, log);
+        if v == 0 {
+            return 0;
+        }
+        let f = if fragment.len() == 0 { 0 } else { compile(FRAGMENT_SHADER, fragment, log) };
+        if fragment.len() != 0 && f == 0 {
+            ffi::glDeleteShader(v);
+            return 0;
+        }
+        let program = ffi::glCreateProgram();
+        ffi::glAttachShader(program, v);
+        if f != 0 {
+            ffi::glAttachShader(program, f);
+        }
+        ffi::glLinkProgram(program);
+        ffi::glDeleteShader(v);
+        if f != 0 {
+            ffi::glDeleteShader(f);
+        }
+        let mut status = 0;
+        ffi::glGetProgramiv(program, LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut written = 0;
+            ffi::glGetProgramInfoLog(program, 2048, &mut written, &mut log.text);
+            log.length = (u32::from_le_bytes(written.to_le_bytes()) & 0x7ff) as usize;
+            ffi::glDeleteProgram(program);
+            0
+        } else {
+            program
+        }
+    }
+
+    #[partial]
+    pub fn delete_program(&self, program: u32) {
+        ffi::glDeleteProgram(program);
+    }
+
+    /// Makes the program and its state current.
+    #[partial]
+    pub fn use_pipeline(&self, program: u32, s: State) {
+        ffi::glUseProgram(program);
+        set(CULL_FACE, s.cull_back || s.cull_front);
+        ffi::glCullFace(if s.cull_front { FRONT } else { BACK });
+        set(DEPTH_TEST, s.depth_test);
+        ffi::glDepthMask(if s.depth_write { 1 } else { 0 });
+        ffi::glDepthFunc(if s.depth_equal { EQUAL } else { LEQUAL });
+        set(BLEND, s.blend != 0);
+        if s.blend == 1 {
+            ffi::glBlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
+        } else if s.blend == 2 {
+            ffi::glBlendFuncSeparate(SRC_ALPHA, ONE, ZERO, ONE);
+        } else if s.blend == 3 {
+            ffi::glBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
+        }
+        let color = if s.color_write { 1 } else { 0 };
+        ffi::glColorMask(color, color, color, color);
+        set(POLYGON_OFFSET_FILL, s.depth_bias);
+        if s.depth_bias {
+            ffi::glPolygonOffset(2.0, 3.0);
+        }
+        set(DEPTH_CLAMP, s.depth_clamp);
+        set(SAMPLE_ALPHA_TO_COVERAGE, s.alpha_to_coverage);
+    }
+
+    /// A framebuffer with a colour and a depth attachment, 0 for none. A layer below 0 means the whole
+    /// 2D texture. 0 means failure.
+    #[partial]
+    pub fn framebuffer(&self, color: u32, color_layer: i32, depth: u32, depth_layer: i32) -> u32 {
+        let mut name = 0;
+        ffi::glCreateFramebuffers(1, &mut name);
+        if color != 0 {
+            if color_layer < 0 {
+                ffi::glNamedFramebufferTexture(name, COLOR_ATTACHMENT0, color, 0);
+            } else {
+                ffi::glNamedFramebufferTextureLayer(name, COLOR_ATTACHMENT0, color, 0, color_layer);
+            }
+        } else {
+            ffi::glNamedFramebufferDrawBuffer(name, 0);
+            ffi::glNamedFramebufferReadBuffer(name, 0);
+        }
+        if depth != 0 {
+            if depth_layer < 0 {
+                ffi::glNamedFramebufferTexture(name, DEPTH_ATTACHMENT, depth, 0);
+            } else {
+                ffi::glNamedFramebufferTextureLayer(name, DEPTH_ATTACHMENT, depth, 0, depth_layer);
+            }
+        }
+        if ffi::glCheckNamedFramebufferStatus(name, FRAMEBUFFER) == FRAMEBUFFER_COMPLETE { name } else { 0 }
+    }
+
+    #[partial]
+    pub fn delete_framebuffer(&self, name: u32) {
+        ffi::glDeleteFramebuffers(1, &name);
+    }
+
+    /// Draws into a framebuffer (0 is the screen) from now on, and clears what is asked.
+    #[partial]
+    pub fn begin_pass(&self, framebuffer: u32, width: u32, height: u32, clear_color: Option<[f32; 4]>, clear_depth: bool) {
+        ffi::glBindFramebuffer(FRAMEBUFFER, framebuffer);
+        ffi::glViewport(0, 0, signed(width), signed(height));
+        ffi::glDisable(SCISSOR_TEST);
+        ffi::glColorMask(1, 1, 1, 1);
+        ffi::glDepthMask(1);
+        let mut bits = 0;
+        if let Some(c) = clear_color {
+            ffi::glClearColor(c[0], c[1], c[2], c[3]);
+            bits = bits | COLOR_BITS;
+        }
+        if clear_depth {
+            bits = bits | DEPTH_BITS;
+        }
+        if bits != 0 {
+            ffi::glClear(bits);
+        }
+    }
+
+    #[partial]
+    pub fn scissor(&self, x: u32, y: u32, width: u32, height: u32) {
+        if width == 0 {
+            ffi::glDisable(SCISSOR_TEST);
+        } else {
+            ffi::glEnable(SCISSOR_TEST);
+            ffi::glScissor(signed(x), signed(y), signed(width), signed(height));
+        }
+    }
+
+    /// The colour of one framebuffer into another of the same size: this resolves multisampling.
+    #[partial]
+    pub fn resolve(&self, source: u32, target: u32, width: u32, height: u32) {
+        let (w, h) = (signed(width), signed(height));
+        ffi::glDisable(SCISSOR_TEST);
+        ffi::glBlitNamedFramebuffer(source, target, 0, 0, w, h, 0, 0, w, h, COLOR_BITS, NEAREST);
+    }
+
+    /// `storage` chooses a storage buffer binding, else a uniform one.
+    #[partial]
+    pub fn bind_buffer(&self, storage: bool, point: u32, buffer: u32, offset: u32, size: u32) {
+        let target = if storage { STORAGE_BUFFER } else { UNIFORM_BUFFER };
+        ffi::glBindBufferRange(target, point, buffer, offset as usize, size as usize);
+    }
+
+    #[partial]
+    pub fn bind_texture(&self, unit: u32, texture: u32) {
+        ffi::glBindTextureUnit(unit, texture);
+    }
+
+    #[partial]
+    pub fn bind_mesh(&self, vertex_array: u32) {
+        ffi::glBindVertexArray(vertex_array);
+    }
+
+    /// The caller has checked that the indices and their vertices are in the bound mesh.
+    #[partial]
+    pub fn draw(&self, first: u32, count: u32, instances: u32, base_instance: u32) {
+        ffi::glDrawElementsInstancedBaseInstance(
+            TRIANGLES,
+            signed(count),
+            UNSIGNED_INT,
+            (first as usize).wrapping_mul(4),
+            signed(instances),
+            base_instance,
+        );
+    }
+
+    /// Records of 16 bytes: count, instances, first index, base instance, drawn one call each. The caller
+    /// has checked every record against the bound mesh. (`glMultiDrawElementsIndirect` is not used: Mesa's
+    /// d3d12 driver took half again as long a frame with it; see docs/guide/rendering.md.)
+    #[partial]
+    pub fn draw_list(&self, records: &[u8]) {
+        let count = records.len() / 16;
+        let mut i = 0;
+        while i < count {
+            let at = i.wrapping_mul(16);
+            self.draw(
+                word_of(records, at.wrapping_add(8)),
+                word_of(records, at),
+                word_of(records, at.wrapping_add(4)),
+                word_of(records, at.wrapping_add(12)),
+            );
+            i = i.wrapping_add(1);
+        }
+    }
+
+    #[partial]
+    pub fn draw_arrays(&self, vertex_array: u32, count: u32, instances: u32) {
+        ffi::glBindVertexArray(vertex_array);
+        ffi::glDrawArraysInstanced(TRIANGLES, 0, signed(count), signed(instances));
+    }
+
+    #[partial]
+    pub fn query(&self) -> u32 {
+        let mut name = 0;
+        ffi::glCreateQueries(TIMESTAMP, 1, &mut name);
+        name
+    }
+
+    /// Records the GPU's time when the commands before this are done.
+    #[partial]
+    pub fn timestamp(&self, query: u32) {
+        ffi::glQueryCounter(query, TIMESTAMP);
+    }
+
+    /// Nanoseconds. Waits for the GPU if the result isn't ready.
+    #[partial]
+    pub fn query_result(&self, query: u32) -> u64 {
+        let mut value = 0;
+        ffi::glGetQueryObjectui64v(query, QUERY_RESULT, &mut value);
+        value
+    }
+}

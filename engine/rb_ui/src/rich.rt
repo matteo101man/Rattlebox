@@ -1,0 +1,104 @@
+//! Paragraphs: words with colours, broken to a width.
+//!
+//! The markup is `[g]gold[/]`, `[r]red[/]`, `[d]dim[/]`; a new line breaks the line.
+
+use crate::style::{GOLD, PAPER_DIM, VERMILION};
+use rb_text::{Face, Text, decode};
+use std::vec::Vec;
+
+/// A word: its bytes, its colour, and where it goes in the paragraph.
+#[derive(Clone, Copy)]
+pub struct Word {
+    pub start: usize,
+    pub end: usize,
+    pub color: [u8; 4],
+    pub x: u32,
+    pub line: u32,
+}
+
+/// The place after the tag at `at`, and the colour from there on; `None` where no tag begins.
+fn tag(data: &[u8], at: usize, base: [u8; 4]) -> Option<(usize, [u8; 4])> {
+    let rest = data.get(at..)?;
+    if rest.starts_with(b"[/]") {
+        Some((at.saturating_add(3), base))
+    } else if rest.starts_with(b"[g]") {
+        Some((at.saturating_add(3), GOLD))
+    } else if rest.starts_with(b"[r]") {
+        Some((at.saturating_add(3), VERMILION))
+    } else if rest.starts_with(b"[d]") {
+        Some((at.saturating_add(3), PAPER_DIM))
+    } else {
+        None
+    }
+}
+
+/// Breaks `markup` into words and places them in lines of `width` pixels. A word wider than the line has
+/// one to itself. Gives the words and the number of lines.
+pub fn flow(text: &mut Text, face: Face, size: f32, spacing: u32, base: [u8; 4], markup: &str, width: u32)
+    -> (Vec<Word>, u32)
+{
+    let data = markup.as_bytes();
+    let space = text.width(face, size, spacing, " ").max(1);
+    let mut words: Vec<Word> = Vec::new();
+    let mut color = base;
+    let mut at: usize = 0;
+    let mut x: u32 = 0;
+    let mut line: u32 = 0;
+    let mut gap = false;
+    let mut steps: usize = 0;
+    while at < data.len() && steps < 4096 {
+        steps = steps.saturating_add(1);
+        if let Some((next, c)) = tag(data, at, base) {
+            at = next;
+            color = c;
+            continue;
+        }
+        let first = match data.get(at) {
+            Some(&b) => b,
+            None => break,
+        };
+        if first == b' ' {
+            gap = true;
+            at = at.saturating_add(1);
+            continue;
+        }
+        if first == b'\n' {
+            line = line.saturating_add(1);
+            x = 0;
+            gap = false;
+            at = at.saturating_add(1);
+            continue;
+        }
+        // To the next space, new line or tag.
+        let mut end = at;
+        while end < data.len() {
+            match data.get(end) {
+                Some(&b) => {
+                    if b == b' ' || b == b'\n' || (b == b'[' && tag(data, end, base).is_some()) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            let (_, next) = decode(data, end);
+            end = next;
+        }
+        let wide = match markup.get(at..end) {
+            Some(w) => text.width(face, size, spacing, w),
+            None => 0,
+        };
+        let before = if gap && x > 0 { space } else { 0 };
+        if x > 0 && x.saturating_add(before).saturating_add(wide) > width {
+            line = line.saturating_add(1);
+            x = 0;
+        } else {
+            x = x.saturating_add(before);
+        }
+        words.push(Word { start: at, end, color, x, line });
+        x = x.saturating_add(wide);
+        gap = false;
+        at = end;
+    }
+    let lines = if words.len() == 0 { 0 } else { line.saturating_add(1) };
+    (words, lines)
+}

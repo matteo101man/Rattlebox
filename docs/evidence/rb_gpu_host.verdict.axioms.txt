@@ -1,0 +1,352 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+axiom rb_gl::ffi::XOpenDisplay, of the symbol `XOpenDisplay`
+    // Its type is `fn(usize) -> usize`.
+    pub(crate) safe fn XOpenDisplay(name: usize) -> usize;
+
+axiom rb_gl::ffi::XGetWindowAttributes, of the symbol `XGetWindowAttributes`
+    // Its type is `fn(usize, usize, &'0 mut [u64; 32]) -> i32`.
+    pub(crate) safe fn XGetWindowAttributes(display: usize, window: usize, attributes: &mut [u64; 32]) -> i32;
+
+axiom rb_gl::ffi::XVisualIDFromVisual, of the symbol `XVisualIDFromVisual`
+    // Its type is `fn(usize) -> u64`.
+    pub(crate) safe fn XVisualIDFromVisual(visual: usize) -> u64;
+
+axiom rb_gl::ffi::XGetVisualInfo, of the symbol `XGetVisualInfo`
+    // Its type is `fn(usize, i64, &'0 [u64; 8], &'1 mut i32) -> usize`.
+    pub(crate) safe fn XGetVisualInfo(display: usize, mask: i64, template: &[u64; 8], count: &mut i32) -> usize;
+
+axiom rb_gl::ffi::glXCreateContext, of the symbol `glXCreateContext`
+    // Its type is `fn(usize, usize, usize, i32) -> usize`.
+    pub(crate) safe fn glXCreateContext(display: usize, visual: usize, share: usize, direct: i32) -> usize;
+
+axiom rb_gl::ffi::glXMakeCurrent, of the symbol `glXMakeCurrent`
+    // Its type is `fn(usize, usize, usize) -> i32`.
+    pub(crate) safe fn glXMakeCurrent(display: usize, drawable: usize, context: usize) -> i32;
+
+axiom rb_gl::ffi::glViewport, of the symbol `glViewport`
+    // Its type is `fn(i32, i32, i32, i32) -> ()`.
+    pub(crate) safe fn glViewport(x: i32, y: i32, width: i32, height: i32);
+
+axiom rb_gl::ffi::glScissor, of the symbol `glScissor`
+    // Its type is `fn(i32, i32, i32, i32) -> ()`.
+    pub(crate) safe fn glScissor(x: i32, y: i32, width: i32, height: i32);
+
+axiom rb_gl::ffi::glClipControl, of the symbol `glClipControl`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glClipControl(origin: u32, depth: u32);
+
+axiom rb_gl::ffi::glEnable, of the symbol `glEnable`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glEnable(capability: u32);
+
+axiom rb_gl::ffi::glDisable, of the symbol `glDisable`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glDisable(capability: u32);
+
+axiom rb_gl::ffi::glCullFace, of the symbol `glCullFace`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glCullFace(face: u32);
+
+axiom rb_gl::ffi::glDepthFunc, of the symbol `glDepthFunc`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glDepthFunc(function: u32);
+
+axiom rb_gl::ffi::glDepthMask, of the symbol `glDepthMask`
+    // Its type is `fn(u8) -> ()`.
+    pub(crate) safe fn glDepthMask(on: u8);
+
+axiom rb_gl::ffi::glColorMask, of the symbol `glColorMask`
+    // Its type is `fn(u8, u8, u8, u8) -> ()`.
+    pub(crate) safe fn glColorMask(r: u8, g: u8, b: u8, a: u8);
+
+axiom rb_gl::ffi::glBlendFuncSeparate, of the symbol `glBlendFuncSeparate`
+    // Its type is `fn(u32, u32, u32, u32) -> ()`.
+    pub(crate) safe fn glBlendFuncSeparate(source: u32, destination: u32, source_alpha: u32, destination_alpha: u32);
+
+axiom rb_gl::ffi::glPolygonOffset, of the symbol `glPolygonOffset`
+    // Its type is `fn(f32, f32) -> ()`.
+    pub(crate) safe fn glPolygonOffset(factor: f32, units: f32);
+
+axiom rb_gl::ffi::glClearColor, of the symbol `glClearColor`
+    // Its type is `fn(f32, f32, f32, f32) -> ()`.
+    pub(crate) safe fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+
+axiom rb_gl::ffi::glClear, of the symbol `glClear`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glClear(mask: u32);
+
+axiom rb_gl::ffi::glGetError, of the symbol `glGetError`
+    // Its type is `fn() -> u32`.
+    pub(crate) safe fn glGetError() -> u32;
+
+axiom rb_gl::ffi::glFinish, of the symbol `glFinish`
+    // Its type is `fn() -> ()`.
+    pub(crate) safe fn glFinish();
+
+axiom rb_gl::ffi::_exit, of the symbol `_exit`
+    // Its type is `fn(i32) -> !`.
+    pub(crate) safe fn _exit(status: i32) -> !;
+
+axiom rb_gl::ffi::glPixelStorei, of the symbol `glPixelStorei`
+    // Its type is `fn(u32, i32) -> ()`.
+    pub(crate) safe fn glPixelStorei(name: u32, value: i32);
+
+axiom rb_gl::ffi::glCreateBuffers, of the symbol `glCreateBuffers`
+    // Its type is `fn(i32, &'0 mut u32) -> ()`.
+    pub(crate) safe fn glCreateBuffers(count: i32, names: &mut u32);
+
+axiom rb_gl::ffi::glNamedBufferData, of the symbol `glNamedBufferData`
+    // Its type is `fn(u32, usize, *const u8, u32) -> ()`.
+    pub(crate) safe fn glNamedBufferData(buffer: u32, size: usize, data: *const u8, usage: u32);
+
+axiom rb_gl::ffi::glNamedBufferSubData, of the symbol `glNamedBufferSubData`
+    // Its type is `fn(u32, usize, usize, *const u8) -> ()`.
+    pub(crate) safe fn glNamedBufferSubData(buffer: u32, offset: usize, size: usize, data: *const u8);
+
+axiom rb_gl::ffi::glBindBufferRange, of the symbol `glBindBufferRange`
+    // Its type is `fn(u32, u32, u32, usize, usize) -> ()`.
+    pub(crate) safe fn glBindBufferRange(target: u32, index: u32, buffer: u32, offset: usize, size: usize);
+
+axiom rb_gl::ffi::glDeleteBuffers, of the symbol `glDeleteBuffers`
+    // Its type is `fn(i32, &'0 u32) -> ()`.
+    pub(crate) safe fn glDeleteBuffers(count: i32, names: &u32);
+
+axiom rb_gl::ffi::glCreateVertexArrays, of the symbol `glCreateVertexArrays`
+    // Its type is `fn(i32, &'0 mut u32) -> ()`.
+    pub(crate) safe fn glCreateVertexArrays(count: i32, names: &mut u32);
+
+axiom rb_gl::ffi::glBindVertexArray, of the symbol `glBindVertexArray`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glBindVertexArray(array: u32);
+
+axiom rb_gl::ffi::glVertexArrayVertexBuffer, of the symbol `glVertexArrayVertexBuffer`
+    // Its type is `fn(u32, u32, u32, usize, i32) -> ()`.
+    pub(crate) safe fn glVertexArrayVertexBuffer(array: u32, binding: u32, buffer: u32, offset: usize, stride: i32);
+
+axiom rb_gl::ffi::glVertexArrayElementBuffer, of the symbol `glVertexArrayElementBuffer`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glVertexArrayElementBuffer(array: u32, buffer: u32);
+
+axiom rb_gl::ffi::glEnableVertexArrayAttrib, of the symbol `glEnableVertexArrayAttrib`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glEnableVertexArrayAttrib(array: u32, index: u32);
+
+axiom rb_gl::ffi::glVertexArrayAttribFormat, of the symbol `glVertexArrayAttribFormat`
+    // Its type is `fn(u32, u32, i32, u32, u8, u32) -> ()`.
+    pub(crate) safe fn glVertexArrayAttribFormat(array: u32, index: u32, size: i32, kind: u32, normalized: u8, offset: u32);
+
+axiom rb_gl::ffi::glVertexArrayAttribIFormat, of the symbol `glVertexArrayAttribIFormat`
+    // Its type is `fn(u32, u32, i32, u32, u32) -> ()`.
+    pub(crate) safe fn glVertexArrayAttribIFormat(array: u32, index: u32, size: i32, kind: u32, offset: u32);
+
+axiom rb_gl::ffi::glVertexArrayAttribBinding, of the symbol `glVertexArrayAttribBinding`
+    // Its type is `fn(u32, u32, u32) -> ()`.
+    pub(crate) safe fn glVertexArrayAttribBinding(array: u32, index: u32, binding: u32);
+
+axiom rb_gl::ffi::glDeleteVertexArrays, of the symbol `glDeleteVertexArrays`
+    // Its type is `fn(i32, &'0 u32) -> ()`.
+    pub(crate) safe fn glDeleteVertexArrays(count: i32, names: &u32);
+
+axiom rb_gl::ffi::glCreateTextures, of the symbol `glCreateTextures`
+    // Its type is `fn(u32, i32, &'0 mut u32) -> ()`.
+    pub(crate) safe fn glCreateTextures(target: u32, count: i32, names: &mut u32);
+
+axiom rb_gl::ffi::glTextureStorage2D, of the symbol `glTextureStorage2D`
+    // Its type is `fn(u32, i32, u32, i32, i32) -> ()`.
+    pub(crate) safe fn glTextureStorage2D(texture: u32, levels: i32, internal: u32, width: i32, height: i32);
+
+axiom rb_gl::ffi::glTextureStorage3D, of the symbol `glTextureStorage3D`
+    // Its type is `fn(u32, i32, u32, i32, i32, i32) -> ()`.
+    pub(crate) safe fn glTextureStorage3D(texture: u32, levels: i32, internal: u32, width: i32, height: i32, depth: i32);
+
+axiom rb_gl::ffi::glTextureStorage2DMultisample, of the symbol `glTextureStorage2DMultisample`
+    // Its type is `fn(u32, i32, u32, i32, i32, u8) -> ()`.
+    pub(crate) safe fn glTextureStorage2DMultisample(texture: u32, samples: i32, internal: u32, width: i32, height: i32, fixed: u8);
+
+axiom rb_gl::ffi::glTextureSubImage2D, of the symbol `glTextureSubImage2D`
+    // Its type is `fn(u32, i32, i32, i32, i32, i32, u32, u32, *const u8) -> ()`.
+    pub(crate) safe fn glTextureSubImage2D(texture: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: *const u8);
+
+axiom rb_gl::ffi::glGenerateTextureMipmap, of the symbol `glGenerateTextureMipmap`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glGenerateTextureMipmap(texture: u32);
+
+axiom rb_gl::ffi::glTextureParameteri, of the symbol `glTextureParameteri`
+    // Its type is `fn(u32, u32, i32) -> ()`.
+    pub(crate) safe fn glTextureParameteri(texture: u32, name: u32, value: i32);
+
+axiom rb_gl::ffi::glTextureParameterf, of the symbol `glTextureParameterf`
+    // Its type is `fn(u32, u32, f32) -> ()`.
+    pub(crate) safe fn glTextureParameterf(texture: u32, name: u32, value: f32);
+
+axiom rb_gl::ffi::glBindTextureUnit, of the symbol `glBindTextureUnit`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glBindTextureUnit(unit: u32, texture: u32);
+
+axiom rb_gl::ffi::glDeleteTextures, of the symbol `glDeleteTextures`
+    // Its type is `fn(i32, &'0 u32) -> ()`.
+    pub(crate) safe fn glDeleteTextures(count: i32, names: &u32);
+
+axiom rb_gl::ffi::glCreateFramebuffers, of the symbol `glCreateFramebuffers`
+    // Its type is `fn(i32, &'0 mut u32) -> ()`.
+    pub(crate) safe fn glCreateFramebuffers(count: i32, names: &mut u32);
+
+axiom rb_gl::ffi::glBindFramebuffer, of the symbol `glBindFramebuffer`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glBindFramebuffer(target: u32, framebuffer: u32);
+
+axiom rb_gl::ffi::glNamedFramebufferTexture, of the symbol `glNamedFramebufferTexture`
+    // Its type is `fn(u32, u32, u32, i32) -> ()`.
+    pub(crate) safe fn glNamedFramebufferTexture(framebuffer: u32, attachment: u32, texture: u32, level: i32);
+
+axiom rb_gl::ffi::glNamedFramebufferTextureLayer, of the symbol `glNamedFramebufferTextureLayer`
+    // Its type is `fn(u32, u32, u32, i32, i32) -> ()`.
+    pub(crate) safe fn glNamedFramebufferTextureLayer(framebuffer: u32, attachment: u32, texture: u32, level: i32, layer: i32);
+
+axiom rb_gl::ffi::glNamedFramebufferDrawBuffer, of the symbol `glNamedFramebufferDrawBuffer`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glNamedFramebufferDrawBuffer(framebuffer: u32, buffer: u32);
+
+axiom rb_gl::ffi::glNamedFramebufferReadBuffer, of the symbol `glNamedFramebufferReadBuffer`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glNamedFramebufferReadBuffer(framebuffer: u32, buffer: u32);
+
+axiom rb_gl::ffi::glCheckNamedFramebufferStatus, of the symbol `glCheckNamedFramebufferStatus`
+    // Its type is `fn(u32, u32) -> u32`.
+    pub(crate) safe fn glCheckNamedFramebufferStatus(framebuffer: u32, target: u32) -> u32;
+
+axiom rb_gl::ffi::glBlitNamedFramebuffer, of the symbol `glBlitNamedFramebuffer`
+    // Its type is `fn(u32, u32, i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) -> ()`.
+    pub(crate) safe fn glBlitNamedFramebuffer(source: u32, target: u32, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32);
+
+axiom rb_gl::ffi::glCopyImageSubData, of the symbol `glCopyImageSubData`
+    // Its type is `fn(u32, u32, i32, i32, i32, i32, u32, u32, i32, i32, i32, i32, i32, i32, i32) -> ()`.
+    pub(crate) safe fn glCopyImageSubData(source: u32, source_target: u32, source_level: i32, sx: i32, sy: i32, sz: i32, target: u32, target_target: u32, target_level: i32, dx: i32, dy: i32, dz: i32, width: i32, height: i32, depth: i32);
+
+axiom rb_gl::ffi::glDeleteFramebuffers, of the symbol `glDeleteFramebuffers`
+    // Its type is `fn(i32, &'0 u32) -> ()`.
+    pub(crate) safe fn glDeleteFramebuffers(count: i32, names: &u32);
+
+axiom rb_gl::ffi::glCreateShader, of the symbol `glCreateShader`
+    // Its type is `fn(u32) -> u32`.
+    pub(crate) safe fn glCreateShader(kind: u32) -> u32;
+
+axiom rb_gl::ffi::glShaderSource, of the symbol `glShaderSource`
+    // Its type is `fn(u32, i32, &'0 *const u8, &'1 i32) -> ()`.
+    pub(crate) safe fn glShaderSource(shader: u32, count: i32, string: &*const u8, length: &i32);
+
+axiom rb_gl::ffi::glCompileShader, of the symbol `glCompileShader`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glCompileShader(shader: u32);
+
+axiom rb_gl::ffi::glGetShaderiv, of the symbol `glGetShaderiv`
+    // Its type is `fn(u32, u32, &'0 mut i32) -> ()`.
+    pub(crate) safe fn glGetShaderiv(shader: u32, name: u32, value: &mut i32);
+
+axiom rb_gl::ffi::glGetShaderInfoLog, of the symbol `glGetShaderInfoLog`
+    // Its type is `fn(u32, i32, &'0 mut i32, core::slice::MutSlice<'1, u8>) -> ()`.
+    pub(crate) safe fn glGetShaderInfoLog(shader: u32, size: i32, length: &mut i32, log: &mut [u8]);
+
+axiom rb_gl::ffi::glDeleteShader, of the symbol `glDeleteShader`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glDeleteShader(shader: u32);
+
+axiom rb_gl::ffi::glCreateProgram, of the symbol `glCreateProgram`
+    // Its type is `fn() -> u32`.
+    pub(crate) safe fn glCreateProgram() -> u32;
+
+axiom rb_gl::ffi::glAttachShader, of the symbol `glAttachShader`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glAttachShader(program: u32, shader: u32);
+
+axiom rb_gl::ffi::glLinkProgram, of the symbol `glLinkProgram`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glLinkProgram(program: u32);
+
+axiom rb_gl::ffi::glGetProgramiv, of the symbol `glGetProgramiv`
+    // Its type is `fn(u32, u32, &'0 mut i32) -> ()`.
+    pub(crate) safe fn glGetProgramiv(program: u32, name: u32, value: &mut i32);
+
+axiom rb_gl::ffi::glGetProgramInfoLog, of the symbol `glGetProgramInfoLog`
+    // Its type is `fn(u32, i32, &'0 mut i32, core::slice::MutSlice<'1, u8>) -> ()`.
+    pub(crate) safe fn glGetProgramInfoLog(program: u32, size: i32, length: &mut i32, log: &mut [u8]);
+
+axiom rb_gl::ffi::glUseProgram, of the symbol `glUseProgram`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glUseProgram(program: u32);
+
+axiom rb_gl::ffi::glDeleteProgram, of the symbol `glDeleteProgram`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glDeleteProgram(program: u32);
+
+axiom rb_gl::ffi::glDrawElementsInstancedBaseInstance, of the symbol `glDrawElementsInstancedBaseInstance`
+    // Its type is `fn(u32, i32, u32, usize, i32, u32) -> ()`.
+    pub(crate) safe fn glDrawElementsInstancedBaseInstance(mode: u32, count: i32, kind: u32, offset: usize, instances: i32, base: u32);
+
+axiom rb_gl::ffi::glDrawArraysInstanced, of the symbol `glDrawArraysInstanced`
+    // Its type is `fn(u32, i32, i32, i32) -> ()`.
+    pub(crate) safe fn glDrawArraysInstanced(mode: u32, first: i32, count: i32, instances: i32);
+
+axiom rb_gl::ffi::glCreateQueries, of the symbol `glCreateQueries`
+    // Its type is `fn(u32, i32, &'0 mut u32) -> ()`.
+    pub(crate) safe fn glCreateQueries(target: u32, count: i32, names: &mut u32);
+
+axiom rb_gl::ffi::glQueryCounter, of the symbol `glQueryCounter`
+    // Its type is `fn(u32, u32) -> ()`.
+    pub(crate) safe fn glQueryCounter(query: u32, target: u32);
+
+axiom rb_gl::ffi::glGetQueryObjectui64v, of the symbol `glGetQueryObjectui64v`
+    // Its type is `fn(u32, u32, &'0 mut u64) -> ()`.
+    pub(crate) safe fn glGetQueryObjectui64v(query: u32, name: u32, value: &mut u64);
+
+axiom rb_gl::ffi::glReadPixels, of the symbol `glReadPixels`
+    // Its type is `fn(i32, i32, i32, i32, u32, u32, core::slice::MutSlice<'0, u8>) -> ()`.
+    pub(crate) safe fn glReadPixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: &mut [u8]);
+
+axiom rb_gl::ffi::glDispatchCompute, of the symbol `glDispatchCompute`
+    // Its type is `fn(u32, u32, u32) -> ()`.
+    pub(crate) safe fn glDispatchCompute(x: u32, y: u32, z: u32);
+
+axiom rb_gl::ffi::glMemoryBarrier, of the symbol `glMemoryBarrier`
+    // Its type is `fn(u32) -> ()`.
+    pub(crate) safe fn glMemoryBarrier(barriers: u32);
+
+axiom rb_gl::ffi::glCopyNamedBufferSubData, of the symbol `glCopyNamedBufferSubData`
+    // Its type is `fn(u32, u32, usize, usize, usize) -> ()`.
+    pub(crate) safe fn glCopyNamedBufferSubData(read: u32, write: u32, read_offset: usize, write_offset: usize, size: usize);
+
+axiom rb_gl::ffi::glGetNamedBufferSubData, of the symbol `glGetNamedBufferSubData`
+    // Its type is `fn(u32, usize, usize, core::slice::MutSlice<'0, u8>) -> ()`.
+    pub(crate) safe fn glGetNamedBufferSubData(buffer: u32, offset: usize, size: usize, data: &mut [u8]);
+
+axiom rb_gl::ffi::glFenceSync, of the symbol `glFenceSync`
+    // Its type is `fn(u32, u32) -> usize`.
+    pub(crate) safe fn glFenceSync(condition: u32, flags: u32) -> usize;
+
+axiom rb_gl::ffi::glClientWaitSync, of the symbol `glClientWaitSync`
+    // Its type is `fn(usize, u32, u64) -> u32`.
+    pub(crate) safe fn glClientWaitSync(sync: usize, flags: u32, timeout: u64) -> u32;
+
+axiom rb_gl::ffi::glDeleteSync, of the symbol `glDeleteSync`
+    // Its type is `fn(usize) -> ()`.
+    pub(crate) safe fn glDeleteSync(sync: usize);
+
+axiom rb_gl::ffi::glFlush, of the symbol `glFlush`
+    // Its type is `fn() -> ()`.
+    pub(crate) safe fn glFlush();
+
+axiom rb_gl::ffi::glGetString, of the symbol `glGetString`
+    // Its type is `fn(u32) -> *const u8`.
+    pub(crate) safe fn glGetString(name: u32) -> *const u8;
+
+axiom rb_gl::ffi::puts, of the symbol `puts`
+    // Its type is `fn(*const u8) -> i32`.
+    pub(crate) safe fn puts(text: *const u8) -> i32;
+
+axiom rb_gl::ffi::fflush, of the symbol `fflush`
+    // Its type is `fn(usize) -> i32`.
+    pub(crate) safe fn fflush(stream: usize) -> i32;
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.

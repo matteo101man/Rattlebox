@@ -1,0 +1,127 @@
+//! The cube's mesh, its texture and its shaders.
+
+use core::simd::prelude::*;
+use rb_math::Mat4;
+use std::vec::Vec;
+
+pub const VERTEX_SHADER: &[u8] = b"#version 460 core
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 3) in vec2 place;
+layout(std140, binding = 0) uniform Frame { mat4 mvp; mat4 model; vec4 light; };
+out vec3 world_normal;
+out vec2 uv;
+void main() {
+    world_normal = mat3(model) * normal;
+    uv = place;
+    gl_Position = mvp * vec4(position, 1.0);
+}
+";
+
+pub const FRAGMENT_SHADER: &[u8] = b"#version 460 core
+layout(std140, binding = 0) uniform Frame { mat4 mvp; mat4 model; vec4 light; };
+layout(binding = 0) uniform sampler2D colors;
+in vec3 world_normal;
+in vec2 uv;
+out vec4 color;
+void main() {
+    float lit = 0.15 + 0.85 * max(dot(normalize(world_normal), normalize(light.xyz)), 0.0);
+    color = vec4(texture(colors, uv).rgb * lit, 1.0);
+}
+";
+
+fn put_float(out: &mut Vec<u8>, value: f32) {
+    for &b in value.to_bits().to_le_bytes().as_slice() {
+        out.push(b);
+    }
+}
+
+pub fn put_lanes(out: &mut Vec<u8>, lanes: f32x4) {
+    let a = lanes.to_array();
+    for &value in a.as_slice() {
+        put_float(out, value);
+    }
+}
+
+pub fn put_matrix(out: &mut Vec<u8>, m: Mat4) {
+    put_lanes(out, m.x);
+    put_lanes(out, m.y);
+    put_lanes(out, m.z);
+    put_lanes(out, m.w);
+}
+
+/// Each face: its normal, and two directions along it with `u × v = normal`, so that it turns counterclockwise.
+const FACES: [[f32; 9]; 6] = [
+    [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0],
+    [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0],
+    [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+];
+
+/// The corners' places along `u` and `v`: -1 or 1.
+const CORNERS: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+
+/// 24 vertices of the static format: position, normal, tangent, two texture places; 56 bytes.
+pub fn vertices() -> Vec<u8> {
+    let mut out = Vec::new();
+    for &face in FACES.as_slice() {
+        let normal = f32x4::from_array([face[0], face[1], face[2], 0.0]);
+        let u = f32x4::from_array([face[3], face[4], face[5], 0.0]);
+        let v = f32x4::from_array([face[6], face[7], face[8], 0.0]);
+        for &corner in CORNERS.as_slice() {
+            let at = normal + u * f32x4::splat(corner[0]) + v * f32x4::splat(corner[1]);
+            let at = at.to_array();
+            put_float(&mut out, at[0]);
+            put_float(&mut out, at[1]);
+            put_float(&mut out, at[2]);
+            put_float(&mut out, face[0]);
+            put_float(&mut out, face[1]);
+            put_float(&mut out, face[2]);
+            let place = (f32x4::from_array([corner[0], corner[1], 0.0, 0.0]) * f32x4::splat(0.5)
+                + f32x4::splat(0.5))
+            .to_array();
+            put_float(&mut out, face[3]);
+            put_float(&mut out, face[4]);
+            put_float(&mut out, face[5]);
+            put_float(&mut out, 1.0);
+            put_float(&mut out, place[0]);
+            put_float(&mut out, place[1]);
+            put_float(&mut out, place[0]);
+            put_float(&mut out, place[1]);
+        }
+    }
+    out
+}
+
+/// Two triangles a face.
+pub fn indices() -> Vec<u8> {
+    let pattern: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let mut out = Vec::new();
+    let mut face: u32 = 0;
+    while face < 6 {
+        for &k in pattern.as_slice() {
+            for &b in face.wrapping_mul(4).wrapping_add(k).to_le_bytes().as_slice() {
+                out.push(b);
+            }
+        }
+        face = face.wrapping_add(1);
+    }
+    out
+}
+
+/// An 8 by 8 checkerboard in RGBA.
+pub fn checker() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: u32 = 0;
+    while i < 64 {
+        let light = (i ^ (i >> 3)) & 1 == 0;
+        out.push(if light { 230 } else { 180 });
+        out.push(if light { 200 } else { 60 });
+        out.push(if light { 120 } else { 40 });
+        out.push(255);
+        i = i.wrapping_add(1);
+    }
+    out
+}

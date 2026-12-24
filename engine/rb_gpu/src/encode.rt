@@ -1,0 +1,260 @@
+//! Writing commands. Each contract gives the number of bytes added.
+
+use crate::command::{Bind, Copy_, Draw, Pass, Target, Texture, Update};
+use crate::consts::*;
+use std::vec::Vec;
+
+pub fn put_u32(out: &mut Vec<u8>, value: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let b = value.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+pub fn put_f32(out: &mut Vec<u8>, value: f32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    put_u32(out, value.to_bits());
+}
+
+pub fn put_bytes(out: &mut Vec<u8>, s: &[u8])
+    ensures { length out.new ≡ length out.old + length s.now }
+{
+    for &b in s {
+        out.push(b);
+    }
+}
+
+/// A payload over `MAX_PAYLOAD` is written with a length that the decoder refuses.
+fn head(out: &mut Vec<u8>, opcode: u32, size: usize)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    put_u32(out, opcode);
+    let shown = if size > 0x7fff_ffff { 0x7fff_ffff } else { size };
+    put_u32(out, (shown & 0xffff_ffff) as u32);
+}
+
+pub fn open(out: &mut Vec<u8>, window: u32, width: u32, height: u32)
+    ensures { length out.new ≡ length out.old + 20 }
+{
+    head(out, OPEN, 12);
+    put_u32(out, window);
+    put_u32(out, width);
+    put_u32(out, height);
+}
+
+pub fn resize(out: &mut Vec<u8>, width: u32, height: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    head(out, RESIZE, 8);
+    put_u32(out, width);
+    put_u32(out, height);
+}
+
+pub fn present(out: &mut Vec<u8>, vsync: u32)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    head(out, PRESENT, 4);
+    put_u32(out, vsync);
+}
+
+pub fn capture(out: &mut Vec<u8>)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    head(out, CAPTURE, 0);
+}
+
+pub fn mesh(out: &mut Vec<u8>, id: u32, format: u32, vertices: &[u8], indices: &[u8])
+    ensures { length out.new ≡ length out.old + 20 + length vertices.now + length indices.now }
+{
+    head(out, CREATE_MESH, vertices.len().saturating_add(indices.len()).saturating_add(12));
+    put_u32(out, id);
+    put_u32(out, format);
+    put_u32(out, (vertices.len() & 0xffff_ffff) as u32);
+    put_bytes(out, vertices);
+    put_bytes(out, indices);
+}
+
+pub fn texture(out: &mut Vec<u8>, t: Texture<'_>)
+    ensures { length out.new ≡ length out.old + 28 + length t.pixels.now }
+{
+    head(out, CREATE_TEXTURE, t.pixels.len().saturating_add(20));
+    put_u32(out, t.id);
+    put_u32(out, t.format);
+    put_u32(out, t.flags);
+    put_u32(out, t.width);
+    put_u32(out, t.height);
+    put_bytes(out, t.pixels);
+}
+
+pub fn update_texture(out: &mut Vec<u8>, u: Update<'_>)
+    ensures { length out.new ≡ length out.old + 28 + length u.pixels.now }
+{
+    head(out, UPDATE_TEXTURE, u.pixels.len().saturating_add(20));
+    put_u32(out, u.id);
+    put_u32(out, u.x);
+    put_u32(out, u.y);
+    put_u32(out, u.width);
+    put_u32(out, u.height);
+    put_bytes(out, u.pixels);
+}
+
+pub fn target(out: &mut Vec<u8>, t: Target)
+    ensures { length out.new ≡ length out.old + 40 }
+{
+    head(out, CREATE_TARGET, 32);
+    put_u32(out, t.id);
+    put_u32(out, t.format);
+    put_u32(out, t.kind);
+    put_u32(out, t.flags);
+    put_u32(out, t.width);
+    put_u32(out, t.height);
+    put_u32(out, t.layers);
+    put_u32(out, t.samples);
+}
+
+pub fn buffer(out: &mut Vec<u8>, id: u32, size: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    head(out, CREATE_BUFFER, 8);
+    put_u32(out, id);
+    put_u32(out, size);
+}
+
+pub fn write_buffer(out: &mut Vec<u8>, id: u32, offset: u32, data: &[u8])
+    ensures { length out.new ≡ length out.old + 16 + length data.now }
+{
+    head(out, WRITE_BUFFER, data.len().saturating_add(8));
+    put_u32(out, id);
+    put_u32(out, offset);
+    put_bytes(out, data);
+}
+
+pub fn pipeline(out: &mut Vec<u8>, id: u32, state: u32, vertex: &[u8], fragment: &[u8])
+    ensures { length out.new ≡ length out.old + 20 + length vertex.now + length fragment.now }
+{
+    head(out, CREATE_PIPELINE, vertex.len().saturating_add(fragment.len()).saturating_add(12));
+    put_u32(out, id);
+    put_u32(out, state);
+    put_u32(out, (vertex.len() & 0xffff_ffff) as u32);
+    put_bytes(out, vertex);
+    put_bytes(out, fragment);
+}
+
+pub fn begin_pass(out: &mut Vec<u8>, p: Pass)
+    ensures { length out.new ≡ length out.old + 44 }
+{
+    head(out, BEGIN_PASS, 36);
+    put_u32(out, p.flags);
+    put_u32(out, p.color);
+    put_u32(out, p.depth);
+    put_u32(out, p.color_layer);
+    put_u32(out, p.depth_layer);
+    put_u32(out, p.clear[0]);
+    put_u32(out, p.clear[1]);
+    put_u32(out, p.clear[2]);
+    put_u32(out, p.clear[3]);
+}
+
+pub fn bind_texture(out: &mut Vec<u8>, unit: u32, id: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    head(out, BIND_TEXTURE, 8);
+    put_u32(out, unit);
+    put_u32(out, id);
+}
+
+pub fn bind_buffer(out: &mut Vec<u8>, b: Bind)
+    ensures { length out.new ≡ length out.old + 28 }
+{
+    head(out, BIND_BUFFER, 20);
+    put_u32(out, b.kind);
+    put_u32(out, b.point);
+    put_u32(out, b.id);
+    put_u32(out, b.offset);
+    put_u32(out, b.size);
+}
+
+pub fn draw(out: &mut Vec<u8>, d: Draw)
+    ensures { length out.new ≡ length out.old + 32 }
+{
+    head(out, DRAW, 24);
+    put_u32(out, d.pipeline);
+    put_u32(out, d.mesh);
+    put_u32(out, d.first);
+    put_u32(out, d.count);
+    put_u32(out, d.instances);
+    put_u32(out, d.base_instance);
+}
+
+/// `records` holds 16 bytes a draw: count, instances, first index, base instance.
+pub fn draw_list(out: &mut Vec<u8>, pipeline: u32, mesh: u32, records: &[u8])
+    ensures { length out.new ≡ length out.old + 16 + length records.now }
+{
+    head(out, DRAW_LIST, records.len().saturating_add(8));
+    put_u32(out, pipeline);
+    put_u32(out, mesh);
+    put_bytes(out, records);
+}
+
+pub fn draw_arrays(out: &mut Vec<u8>, pipeline: u32, count: u32, instances: u32)
+    ensures { length out.new ≡ length out.old + 20 }
+{
+    head(out, DRAW_ARRAYS, 12);
+    put_u32(out, pipeline);
+    put_u32(out, count);
+    put_u32(out, instances);
+}
+
+pub fn scissor(out: &mut Vec<u8>, x: u32, y: u32, width: u32, height: u32)
+    ensures { length out.new ≡ length out.old + 24 }
+{
+    head(out, SCISSOR, 16);
+    put_u32(out, x);
+    put_u32(out, y);
+    put_u32(out, width);
+    put_u32(out, height);
+}
+
+pub fn timer_begin(out: &mut Vec<u8>, slot: u32)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    head(out, TIMER_BEGIN, 4);
+    put_u32(out, slot);
+}
+
+pub fn timer_end(out: &mut Vec<u8>, slot: u32)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    head(out, TIMER_END, 4);
+    put_u32(out, slot);
+}
+
+pub fn destroy(out: &mut Vec<u8>, id: u32)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    head(out, DESTROY, 4);
+    put_u32(out, id);
+}
+
+pub fn resolve(out: &mut Vec<u8>, source: u32, target: u32)
+    ensures { length out.new ≡ length out.old + 16 }
+{
+    head(out, RESOLVE, 8);
+    put_u32(out, source);
+    put_u32(out, target);
+}
+
+pub fn copy(out: &mut Vec<u8>, c: Copy_)
+    ensures { length out.new ≡ length out.old + 28 }
+{
+    head(out, COPY, 20);
+    put_u32(out, c.source);
+    put_u32(out, c.target);
+    put_u32(out, c.source_layer);
+    put_u32(out, c.target_layer);
+    put_u32(out, c.count);
+}

@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_platform.crate.given use wire-put_bytes-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≡◌
+
+abbrev pub wire-put_bytes {𝓁} : wire-put_bytes-given {𝓁, _}
+wire-put_bytes = record {
+  loop-b = λ now. length now.out.old + length now.b-iterator ≡ length now.args.out.old + length now.s.now;
+}

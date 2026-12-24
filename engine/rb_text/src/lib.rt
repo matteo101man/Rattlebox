@@ -1,0 +1,302 @@
+//! Text: an original stroke font in two weights and a brush face, a TrueType loader for the player's own
+//! fonts, one atlas of rendered glyphs, and line layout. No IO.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod atlas;
+pub mod glyphs;
+pub mod num;
+pub mod path;
+pub mod raster;
+pub mod ttf;
+
+use crate::atlas::{Atlas, Place};
+use crate::num::{plain, real, small};
+use crate::raster::{Bitmap, Pen};
+use std::vec::Vec;
+
+/// Which letters. `size` is always the em in pixels; capitals are 0.7 of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    Regular,
+    Bold,
+    /// For titles.
+    Brush,
+    /// A loaded TrueType font, by its number.
+    User(u8),
+}
+
+/// One glyph in the atlas. An empty one (a space) has no width.
+#[derive(Clone, Copy)]
+pub struct Glyph {
+    pub code: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// From the pen's point on the baseline to the bitmap's first pixel, y down.
+    pub left: i32,
+    pub top: i32,
+    /// How far the pen moves, in 1/64 pixel.
+    pub advance: u32,
+}
+
+/// A glyph at its place in a line or a block of text.
+#[derive(Clone, Copy)]
+pub struct Placed {
+    pub glyph: Glyph,
+    /// The bitmap's first pixel, from the block's top left.
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Drop)]
+struct Strike {
+    face: Face,
+    /// The size in quarter pixels.
+    size: u32,
+    glyphs: Vec<Glyph>,
+}
+
+#[derive(Drop)]
+pub struct Text {
+    pub atlas: Atlas,
+    strikes: Vec<Strike>,
+    fonts: Vec<ttf::Font>,
+}
+
+fn pen(face: Face) -> Pen {
+    match face {
+        Face::Bold => Pen { width: 11.5, level: 0.8, brush: false },
+        Face::Brush => Pen { width: 9.5, level: 1.0, brush: true },
+        Face::Regular => Pen { width: 7.2, level: 0.86, brush: false },
+        Face::User(_) => Pen { width: 7.2, level: 0.86, brush: false },
+    }
+}
+
+/// The size in quarter pixels, from 4 to 512 pixels.
+fn quarters(size: f32) -> u32 {
+    let q: u32 = core::num::casts::FloatCast::cast(plain(real(size) * real(4.0) + real(0.5)));
+    q.min(2048).max(16)
+}
+
+/// The advance of a stroke glyph in 1/64 pixel: its own width and the face's extra for the stroke.
+fn advance_of(units: f32, face: Face, size: f32) -> u32 {
+    let extra: f32 = match face {
+        Face::Bold => 4.0,
+        Face::Brush => 3.0,
+        Face::Regular => 1.0,
+        Face::User(_) => 0.0,
+    };
+    let px = (real(units) + real(extra)) * real(size) * real(0.64);
+    core::num::casts::FloatCast::cast(plain(px + real(0.5)))
+}
+
+impl Text {
+    pub fn new(atlas_width: u32, atlas_height: u32) -> Text {
+        Text { atlas: Atlas::new(atlas_width, atlas_height), strikes: Vec::new(), fonts: Vec::new() }
+    }
+
+    /// Adds a TrueType font; None where the file can't be read.
+    pub fn add_font(&mut self, data: Vec<u8>) -> Option<Face> {
+        if self.fonts.len() >= 8 {
+            return None;
+        }
+        let number = (self.fonts.len() & 7) as u8;
+        match ttf::Font::parse(data) {
+            Some(font) => {
+                self.fonts.push(font);
+                Some(Face::User(number))
+            }
+            None => None,
+        }
+    }
+
+    fn render(&self, face: Face, code: u32, size: f32) -> (Bitmap, u32) {
+        if let Face::User(n) = face {
+            if let Some(font) = self.fonts.get(n as usize) {
+                let g = font.glyph_of(code);
+                let scale = real(size) / real(small((font.units_per_em & 0xffff) as i32));
+                let px = real(small((font.advance(g) & 0xffff) as i32)) * scale * real(64.0);
+                let advance: u32 = core::num::casts::FloatCast::cast(plain(px + real(0.5)));
+                return (font.render(g, size), advance);
+            }
+        }
+        let data = match glyphs::glyph(code) {
+            Some(d) => d,
+            // A box for a character that the font lacks.
+            None => "56 M 9 0 L 9 70 L 47 70 L 47 0 L 9 0",
+        };
+        let (units, segments) = path::parse(data);
+        let mut nib = pen(face);
+        // The stretched shapes are painted with a broad brush.
+        if code == 0xe000 {
+            nib = Pen { width: 9.0, level: 1.0, brush: true };
+        } else if code == 0xe001 {
+            nib = Pen { width: 8.0, level: 1.0, brush: true };
+        }
+        (raster::strokes(segments.as_slice(), nib, size), advance_of(units, face, size))
+    }
+
+    fn strike(&mut self, face: Face, size: u32) -> usize {
+        let mut i: usize = 0;
+        while i < self.strikes.len() {
+            if let Some(s) = self.strikes.get(i) {
+                if s.face == face && s.size == size {
+                    return i;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.strikes.push(Strike { face, size, glyphs: Vec::new() });
+        self.strikes.len().saturating_sub(1)
+    }
+
+    /// The glyph from the atlas, rendered now if it isn't there. A full atlas is emptied first; glyphs
+    /// given before then are stale, which `atlas.resets` lets a caller see.
+    pub fn glyph(&mut self, face: Face, code: u32, size: f32) -> Glyph {
+        let q = quarters(size);
+        let strike = self.strike(face, q);
+        if let Some(s) = self.strikes.get(strike) {
+            let mut i: usize = 0;
+            while i < s.glyphs.len() {
+                if let Some(&g) = s.glyphs.get(i) {
+                    if g.code == code {
+                        return g;
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        let px = plain(real(small((q & 0xffff) as i32)) * real(0.25));
+        let (bitmap, advance) = self.render(face, code, px);
+        let mut glyph = Glyph {
+            code,
+            x: 0,
+            y: 0,
+            width: bitmap.width,
+            height: bitmap.height,
+            left: bitmap.left,
+            top: bitmap.top,
+            advance,
+        };
+        if bitmap.width > 0 {
+            let place = match self.atlas.add(&bitmap) {
+                Some(p) => Some(p),
+                None => {
+                    self.atlas.clear();
+                    let mut i: usize = 0;
+                    while i < self.strikes.len() {
+                        if let Some(s) = self.strikes.get_mut(i) {
+                            s.glyphs.clear();
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    self.atlas.add(&bitmap)
+                }
+            };
+            match place {
+                Some(p) => {
+                    glyph.x = p.x;
+                    glyph.y = p.y;
+                }
+                None => {
+                    glyph.width = 0;
+                    glyph.height = 0;
+                }
+            }
+        }
+        if let Some(s) = self.strikes.get_mut(strike) {
+            s.glyphs.push(glyph);
+        }
+        glyph
+    }
+
+    /// The width in pixels of a line, rounded up. `spacing` is extra pixels after each character.
+    pub fn width(&mut self, face: Face, size: f32, spacing: u32, line: &str) -> u32 {
+        let data = line.as_bytes();
+        let mut at: usize = 0;
+        let mut pen_x: u32 = 0;
+        let mut count: u32 = 0;
+        while at < data.len() {
+            let (code, next) = decode(data, at);
+            at = next;
+            let g = self.glyph(face, code, size);
+            pen_x = pen_x.saturating_add(g.advance);
+            count = count.saturating_add(1);
+        }
+        (pen_x.saturating_add(63) / 64).saturating_add(count.saturating_sub(1).saturating_mul(spacing))
+    }
+
+    /// Places a line's glyphs with the pen at (`x`, `baseline`) and appends them.
+    pub fn place(&mut self, face: Face, size: f32, spacing: u32, x: i32, baseline: i32, line: &str, out: &mut Vec<Placed>) {
+        let data = line.as_bytes();
+        let mut at: usize = 0;
+        let mut pen_x: u32 = 0;
+        let mut count: u32 = 0;
+        while at < data.len() {
+            let (code, next) = decode(data, at);
+            at = next;
+            let g = self.glyph(face, code, size);
+            if g.width > 0 {
+                let whole = i32::from_le_bytes(((pen_x.saturating_add(32) / 64).saturating_add(count.saturating_mul(spacing))).to_le_bytes());
+                out.push(Placed {
+                    glyph: g,
+                    x: x.saturating_add(whole).saturating_add(g.left),
+                    y: baseline.saturating_add(g.top),
+                });
+            }
+            pen_x = pen_x.saturating_add(g.advance);
+            count = count.saturating_add(1);
+        }
+    }
+}
+
+/// From the top of a line to its baseline, and the line's whole height, in pixels.
+pub fn line_metrics(size: f32) -> (u32, u32) {
+    let up: u32 = core::num::casts::FloatCast::cast(plain(real(size) * real(0.82) + real(0.5)));
+    let all: u32 = core::num::casts::FloatCast::cast(plain(real(size) * real(1.16) + real(0.5)));
+    (up.min(4096), all.min(8192))
+}
+
+/// The UTF-8 character at `at` and the place after it. A wrong byte gives U+FFFD and moves on by one.
+pub fn decode(data: &[u8], at: usize) -> (u32, usize)
+    ensures forward { at < length data.now → at < result.1 }
+{
+    if at >= data.len() {
+        return (0xfffd, data.len());
+    }
+    let first = data[at];
+    let next = at + 1;
+    if first < 0x80 {
+        return (first as u32, next);
+    }
+    let (count, mut code): (u32, u32) = if first >= 0xc2 && first < 0xe0 {
+        (1, (first & 0x1f) as u32)
+    } else if first >= 0xe0 && first < 0xf0 {
+        (2, (first & 0x0f) as u32)
+    } else if first >= 0xf0 && first < 0xf5 {
+        (3, (first & 0x07) as u32)
+    } else {
+        return (0xfffd, next);
+    };
+    let mut here = next;
+    let mut k: u32 = 0;
+    while k < count {
+        let c = match data.get(here) {
+            Some(&c) => c,
+            None => return (0xfffd, next),
+        };
+        if c < 0x80 || c > 0xbf {
+            return (0xfffd, next);
+        }
+        code = code.wrapping_mul(64) | ((c & 0x3f) as u32);
+        here = here.saturating_add(1);
+        k = k + 1;
+    }
+    (code, here)
+}
+
+#[cfg(test)]
+mod tests;

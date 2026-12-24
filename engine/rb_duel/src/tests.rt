@@ -1,0 +1,112 @@
+use crate::house::{HouseData, ItemData};
+use crate::nav::Nav;
+use crate::scene::{Phase, Scene, SceneKind};
+use rb_combat::Level;
+use rb_destruct::{Breakable, Piece, State};
+use rb_math::Vec3;
+use rb_physics::geom::Obb;
+
+/// A match in the bare room: its end, the number of rounds started and the hash.
+fn play(seed: u32) -> (bool, u32, u64) {
+    let mut scene = Scene::new(HouseData::bare(), None, None, Level::Master, Level::Novice, seed);
+    let mut rounds: u32 = 1;
+    for _ in 0..40000u32 {
+        scene.update(None, None);
+        for e in scene.events.iter() {
+            if e.kind == SceneKind::RoundStart {
+                rounds = rounds.saturating_add(1);
+            }
+        }
+        if scene.phase == Phase::MatchOver {
+            break;
+        }
+    }
+    (scene.phase == Phase::MatchOver, rounds, scene.hash(1))
+}
+
+#[test]
+fn a_match_ends_after_two_won_rounds_and_repeats()
+    panics_only_if { ⊤ }
+{
+    let one = play(3);
+    assert!(one.0);
+    assert!(one.1 >= 2);
+    assert!(play(3).2 == one.2);
+}
+
+#[test]
+fn the_way_goes_round_a_wall()
+    panics_only_if { ⊤ }
+{
+    let mut data = HouseData::bare();
+    data.walls.push(Obb::axis_aligned(Vec3::new(0.0, 1.0, -1.0), Vec3::new(0.1, 1.0, 4.0)));
+    let items: Vec<Breakable> = Vec::new();
+    let mut nav = Nav::new(&data, items.as_slice());
+    let way = nav.way(Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0));
+    // The only opening is at z beyond 3: the first steps head for it.
+    assert!(match way {
+        Some(way) => way.toward.z() > 0.5,
+        None => false,
+    });
+}
+
+/// The bare room cut in two by a wall whose only opening is filled by a paper door.
+fn divided() -> HouseData {
+    let mut data = HouseData::bare();
+    data.walls.push(Obb::axis_aligned(Vec3::new(0.0, 1.5, -2.8), Vec3::new(0.05, 1.5, 2.3)));
+    data.walls.push(Obb::axis_aligned(Vec3::new(0.0, 1.5, 2.8), Vec3::new(0.05, 1.5, 2.3)));
+    let mut pieces: Vec<Piece> = Vec::new();
+    for row in 0..4u32 {
+        let y = rb_math::scalar::add(0.25, rb_math::scalar::mul(rb_math::scalar::of_u32(row), 0.5));
+        for &z in [-0.25f32, 0.25].iter() {
+            pieces.push(Piece {
+                offset: Vec3::new(z, y, 0.0),
+                half: Vec3::new(0.25, 0.25, 0.015),
+                frame: false,
+                attached: true,
+                id: row,
+            });
+        }
+    }
+    data.items.push(ItemData {
+        name: Vec::new(),
+        kind: Vec::new(),
+        prop: false,
+        index: 0,
+        position: Vec3::zero(),
+        yaw: 1.5707964,
+        half: Vec3::new(0.5, 1.0, 0.02),
+        solid: true,
+        health: 40,
+        pieces,
+    });
+    data
+}
+
+#[test]
+fn the_computer_breaks_the_door_between_them_and_a_new_round_mends_it()
+    panics_only_if { ⊤ }
+{
+    let mut scene = Scene::new(divided(), None, None, Level::Master, Level::Master, 5);
+    let mut broken = false;
+    for _ in 0..3000u32 {
+        scene.update(None, None);
+        for e in scene.events.iter() {
+            if e.kind == SceneKind::Break {
+                broken = true;
+            }
+        }
+        if broken {
+            break;
+        }
+    }
+    assert!(broken);
+    scene.restart(6);
+    assert!(match scene.items.first() {
+        Some(door) => match door.state {
+            State::Intact => true,
+            _ => false,
+        },
+        None => false,
+    });
+}

@@ -1,0 +1,238 @@
+//! The skeleton, a pose (one local transform a node), blending, model space and the GPU's matrices.
+
+use rb_data::{Node, Skin};
+use rb_math::scalar::mul;
+use rb_math::{Quat, Vec3};
+
+#[derive(Clone, Copy)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+impl Transform {
+    pub fn identity() -> Transform {
+        Transform { translation: Vec3::zero(), rotation: Quat::identity(), scale: Vec3::splat(1.0) }
+    }
+
+    pub fn blend(self, other: Transform, weight: f32) -> Transform {
+        Transform {
+            translation: self.translation.lerp(other.translation, weight),
+            rotation: self.rotation.nlerp(other.rotation, weight),
+            scale: self.scale.lerp(other.scale, weight),
+        }
+    }
+}
+
+/// Parents come before children.
+#[derive(Drop)]
+pub struct Skeleton {
+    pub names: Vec<Vec<u8>>,
+    pub parents: Vec<Option<u32>>,
+    pub rest: Vec<Transform>,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_name(a: &[u8], b: &[u8]) -> bool {
+    same(a, b)
+}
+
+impl Skeleton {
+    pub fn new() -> Skeleton {
+        Skeleton { names: Vec::new(), parents: Vec::new(), rest: Vec::new() }
+    }
+
+    /// Adds a joint under an earlier one and returns its index.
+    pub fn add(&mut self, name: &str, parent: Option<u32>, rest: Transform) -> u32 {
+        let index = self.parents.len();
+        let mut bytes: Vec<u8> = Vec::new();
+        for &b in name.as_bytes() {
+            bytes.push(b);
+        }
+        self.names.push(bytes);
+        self.parents.push(parent);
+        self.rest.push(rest);
+        match u32::try_from(index) {
+            Ok(i) => i,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn from_nodes(nodes: &[Node]) -> Skeleton {
+        let mut out = Skeleton::new();
+        for node in nodes {
+            let mut bytes: Vec<u8> = Vec::new();
+            for &b in node.name.as_slice() {
+                bytes.push(b);
+            }
+            out.names.push(bytes);
+            out.parents.push(node.parent);
+            out.rest.push(Transform {
+                translation: Vec3::from_array(node.local.translation),
+                rotation: Quat::from_array(node.local.rotation),
+                scale: Vec3::from_array(node.local.scale),
+            });
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.parents.len()
+    }
+
+    pub fn find(&self, name: &str) -> Option<usize> {
+        for (i, have) in self.names.iter().enumerate() {
+            if same(have.as_slice(), name.as_bytes()) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn rest_pose(&self, out: &mut Vec<Transform>) {
+        out.clear();
+        for &t in self.rest.as_slice() {
+            out.push(t);
+        }
+    }
+
+    /// A weight for each joint: 1 for `root` and everything under it, else 0.
+    pub fn mask(&self, root: &str) -> Vec<f32> {
+        let mut out: Vec<f32> = Vec::new();
+        let start = self.find(root);
+        for (i, parent) in self.parents.iter().enumerate() {
+            let under = match *parent {
+                Some(p) => match out.get(p as usize) {
+                    Some(&w) => w > 0.5,
+                    None => false,
+                },
+                None => false,
+            };
+            out.push(if under || start == Some(i) { 1.0 } else { 0.0 });
+        }
+        out
+    }
+}
+
+/// `into` goes toward `other` by `weight`, scaled by the mask where there is one.
+pub fn blend(into: &mut [Transform], other: &[Transform], weight: f32, mask: &[f32]) {
+    for (i, (a, &b)) in into.iter_mut().zip(other.iter()).enumerate() {
+        let w = match mask.get(i) {
+            Some(&m) => mul(weight, m),
+            None => weight,
+        };
+        if w > 0.0 {
+            *a = (*a).blend(b, w.min(1.0));
+        }
+    }
+}
+
+/// Adds the difference of `pose` from `reference`, scaled by `weight` and the mask.
+pub fn blend_additive(into: &mut [Transform], pose: &[Transform], reference: &[Transform], weight: f32, mask: &[f32]) {
+    for (i, ((a, &p), &r)) in into.iter_mut().zip(pose.iter()).zip(reference.iter()).enumerate() {
+        let w = match mask.get(i) {
+            Some(&m) => mul(weight, m),
+            None => weight,
+        };
+        if w > 0.0 {
+            let turn = Quat::identity().nlerp(r.rotation.conjugate() * p.rotation, w.min(1.0));
+            a.rotation = (a.rotation * turn).normalize();
+            a.translation = a.translation + (p.translation - r.translation).scale(w);
+        }
+    }
+}
+
+/// A node in model space: the matrix for drawing, and the position and rotation for IK and springs.
+#[derive(Clone, Copy)]
+pub struct Model {
+    pub x: Vec3,
+    pub y: Vec3,
+    pub z: Vec3,
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+impl Model {
+    pub fn identity() -> Model {
+        Model {
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            position: Vec3::zero(),
+            rotation: Quat::identity(),
+        }
+    }
+
+    fn vector(self, v: Vec3) -> Vec3 {
+        self.x.scale(v.x()) + self.y.scale(v.y()) + self.z.scale(v.z())
+    }
+
+    pub fn point(self, p: Vec3) -> Vec3 {
+        self.vector(p) + self.position
+    }
+
+    pub fn child(self, t: Transform) -> Model {
+        let k = t.scale;
+        Model {
+            x: self.vector(t.rotation.rotate(Vec3::new(k.x(), 0.0, 0.0))),
+            y: self.vector(t.rotation.rotate(Vec3::new(0.0, k.y(), 0.0))),
+            z: self.vector(t.rotation.rotate(Vec3::new(0.0, 0.0, k.z()))),
+            position: self.point(t.translation),
+            rotation: self.rotation * t.rotation,
+        }
+    }
+}
+
+/// Model space for every node of a pose.
+pub fn model_space(skeleton: &Skeleton, pose: &[Transform], out: &mut Vec<Model>) {
+    out.clear();
+    for (&parent, &local) in skeleton.parents.iter().zip(pose.iter()) {
+        let base = match parent {
+            Some(p) => match out.get(p as usize) {
+                Some(&m) => m,
+                None => Model::identity(),
+            },
+            None => Model::identity(),
+        };
+        out.push(base.child(local));
+    }
+}
+
+fn column(m: &[f32; 16], start: usize) -> Vec3 {
+    let get = |i: usize| match m.get(i) {
+        Some(&v) => v,
+        None => 0.0,
+    };
+    Vec3::new(get(start), get(start.saturating_add(1)), get(start.saturating_add(2)))
+}
+
+/// The matrices the vertex shader takes, column by column: model space times inverse bind, for the
+/// skin's joints in the skin's order.
+pub fn palette(models: &[Model], skin: &Skin, out: &mut Vec<[f32; 16]>) {
+    out.clear();
+    for (&joint, inverse) in skin.joints.iter().zip(skin.inverse_bind.iter()) {
+        let m = match models.get(joint as usize) {
+            Some(&m) => m,
+            None => Model::identity(),
+        };
+        let x = m.vector(column(inverse, 0)).to_array();
+        let y = m.vector(column(inverse, 4)).to_array();
+        let z = m.vector(column(inverse, 8)).to_array();
+        let t = m.point(column(inverse, 12)).to_array();
+        out.push([
+            x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, t[0], t[1], t[2], 1.0,
+        ]);
+    }
+}

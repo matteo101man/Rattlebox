@@ -1,0 +1,453 @@
+//! Runs without a person: the computer plays the player, a script walks the menus and takes pictures at
+//! named moments, timings are kept, and the state is printed for tests of the real input path.
+
+use crate::game::World;
+use crate::ppm;
+use rb_combat::Action;
+use rb_duel::{Phase, SceneKind};
+use rb_duel_ui::{Command, Screen};
+use rb_ecs::Cursor;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Auto {
+    pub bot: bool,
+    pub shots: Option<&'static str>,
+    pub bench_seconds: u32,
+    /// Where to put the frames of a short film, and the frames of the duel so far.
+    pub film: Option<&'static str>,
+    pub filmed: u32,
+    pub dump: bool,
+    said: &'static str,
+    silent: u32,
+    /// The picture to take of the next frame.
+    pub capture: Option<&'static str>,
+    /// Which pictures are taken.
+    taken: u32,
+    /// Ticks until a picture that an event asked for.
+    due: [u32; 6],
+    on_screen: u32,
+    screen: u32,
+    pub frames: Vec<u32>,
+    /// Microseconds in all, over the frames: making the picture, sending its commands, waiting at present.
+    pub spent: [u64; 3],
+    pub drawn: u64,
+    pub frame_count: u64,
+    matches: u32,
+    read: Cursor,
+    ticks: u32,
+}
+
+impl Auto {
+    pub fn new() -> Auto {
+        Auto {
+            bot: false,
+            shots: None,
+            bench_seconds: 0,
+            film: None,
+            filmed: 0,
+            dump: false,
+            said: "",
+            silent: 0,
+            capture: None,
+            taken: 0,
+            due: [0; 6],
+            on_screen: 0,
+            screen: 99,
+            frames: Vec::new(),
+            spent: [0; 3],
+            drawn: 0,
+            frame_count: 0,
+            matches: 0,
+            read: Cursor::new(),
+            ticks: 0,
+        }
+    }
+}
+
+const NAMES: [&str; 18] = [
+    "01-title", "02-settings", "03-intro", "04-draw", "05-stance", "06-clash", "07-parry", "08-break",
+    "09-debris", "10-final-blow", "11-pause", "12-victory", "13-defeat", "14-hit",
+    "15-moves", "16-fall", "17-training", "18-training-pause",
+];
+
+/// The pictures that must be there before the run may end.
+const WANTED: u32 = 0xcfff;
+
+fn take(auto: &mut Auto, number: u32) {
+    let bit = 1u32 << (number % 32);
+    if auto.taken & bit == 0 && auto.capture == None {
+        if let Some(&name) = NAMES.get(number as usize) {
+            auto.capture = Some(name);
+            auto.taken |= bit;
+        }
+    }
+}
+
+fn taken(auto: &Auto, number: u32) -> bool {
+    auto.taken & (1u32 << (number % 32)) != 0
+}
+
+fn screen_number(screen: Screen) -> u32 {
+    match screen {
+        Screen::Title => 0,
+        Screen::Settings => 1,
+        Screen::Loading => 2,
+        Screen::Duel => 3,
+        Screen::Paused => 4,
+        Screen::Victory => 5,
+        Screen::Defeat => 6,
+        Screen::Moves => 7,
+    }
+}
+
+/// An event's picture: which, and the ticks to wait.
+const DUE: [(u32, u32); 6] = [(5, 2), (6, 3), (7, 9), (8, 50), (9, 45), (13, 4)];
+
+fn ask(auto: &mut Auto, slot: usize) {
+    if let Some(d) = auto.due.as_mut_slice().get_mut(slot) {
+        let number = match DUE.get(slot) {
+            Some(&(number, _)) => number,
+            None => 0,
+        };
+        if *d == 0 && auto.taken & (1u32 << (number % 32)) == 0 {
+            *d = match DUE.get(slot) {
+                Some(&(_, wait)) => wait,
+                None => 1,
+            };
+        }
+    }
+}
+
+pub fn count(auto: &mut Auto, marks: [u64; 4]) {
+    let parts = [marks[1].saturating_sub(marks[0]), marks[2].saturating_sub(marks[1]), marks[3].saturating_sub(marks[2])];
+    auto.spent = [
+        auto.spent[0].saturating_add(parts[0]),
+        auto.spent[1].saturating_add(parts[1]),
+        auto.spent[2].saturating_add(parts[2]),
+    ];
+    auto.drawn = auto.drawn.saturating_add(1);
+}
+
+/// The script's turn, once a frame.
+#[partial]
+#[unconfined]
+pub fn direct(world: &mut World) {
+    if world.auto.shots == None && world.auto.bench_seconds == 0 && world.auto.film.is_none() {
+        return;
+    }
+    let screen = world.menu.model.screen;
+    let number = screen_number(screen);
+    if number != world.auto.screen {
+        world.auto.screen = number;
+        world.auto.on_screen = 0;
+    }
+    world.auto.on_screen = world.auto.on_screen.saturating_add(1);
+    let here = world.auto.on_screen;
+    if world.auto.film.is_some() {
+        if screen == Screen::Title && here == 30 {
+            world.commands_from_script.push(Command::Begin);
+        }
+        return;
+    }
+    if world.auto.bench_seconds > 0 {
+        if screen == Screen::Title && here == 30 {
+            world.commands_from_script.push(Command::Begin);
+        }
+        if (screen == Screen::Victory || screen == Screen::Defeat) && here == 60 {
+            world.commands_from_script.push(Command::Restart);
+        }
+        return;
+    }
+    let mut read = world.auto.read;
+    while let Some(&e) = world.happened.next(&mut read) {
+        if screen != Screen::Duel {
+            continue;
+        }
+        match e.kind {
+            SceneKind::Block | SceneKind::Lock => ask(&mut world.auto, 0),
+            SceneKind::Parry => ask(&mut world.auto, 1),
+            SceneKind::Break | SceneKind::Crash => {
+                ask(&mut world.auto, 2);
+                ask(&mut world.auto, 3);
+            }
+            SceneKind::FinalBlow => ask(&mut world.auto, 4),
+            SceneKind::Hit => ask(&mut world.auto, 5),
+            _ => {}
+        }
+    }
+    world.auto.read = read;
+    let mut slot: usize = 0;
+    while slot < 6 {
+        let mut now = false;
+        if let Some(d) = world.auto.due.as_mut_slice().get_mut(slot) {
+            if *d > 0 && world.auto.capture == None {
+                *d = d.saturating_sub(1);
+                now = *d == 0;
+            }
+        }
+        if now {
+            if let Some(&(picture, _)) = DUE.get(slot) {
+                take(&mut world.auto, picture);
+            }
+        }
+        slot = slot.saturating_add(1);
+    }
+    match screen {
+        Screen::Title => {
+            if !taken(&world.auto, 0) {
+                if here == 150 {
+                    take(&mut world.auto, 0);
+                }
+            } else if !taken(&world.auto, 1) {
+                if here > 160 {
+                    world.commands_from_script.push(Command::OpenSettings);
+                }
+            } else if !taken(&world.auto, 14) {
+                if here > 20 {
+                    world.commands_from_script.push(Command::OpenMoves);
+                }
+            } else if ends_done(&world.auto) {
+                if here > 20 {
+                    world.commands_from_script.push(Command::Train);
+                }
+            } else if here > 20 && world.auto.matches < 6 {
+                world.commands_from_script.push(Command::Begin);
+            }
+        }
+        Screen::Settings => {
+            if here == 40 {
+                take(&mut world.auto, 1);
+            }
+            if here == 50 {
+                world.commands_from_script.push(Command::Back);
+            }
+        }
+        Screen::Duel => {
+            if here == 1 {
+                world.auto.matches = world.auto.matches.saturating_add(1);
+                world.auto.ticks = 0;
+            }
+            world.auto.ticks = world.auto.ticks.saturating_add(1);
+            if here == 45 {
+                take(&mut world.auto, 2);
+            }
+            if world.menu.model.training {
+                if here == 420 {
+                    take(&mut world.auto, 16);
+                }
+                if here == 440 {
+                    world.commands_from_script.push(Command::Pause);
+                }
+                return;
+            }
+            if let Some(scene) = &world.bout.scene {
+                if scene.phase == Phase::RoundOver && scene.phase_ticks >= 120 {
+                    take(&mut world.auto, 15);
+                }
+            }
+            let mut drawing = false;
+            let mut ready = false;
+            if let Some(scene) = &world.bout.scene {
+                let one = scene.duel.one;
+                drawing = match one.action {
+                    Action::Draw => one.ticks >= 16,
+                    _ => false,
+                };
+                ready = match one.action {
+                    Action::Ready => scene.phase == Phase::Fight,
+                    _ => false,
+                };
+            }
+            if drawing {
+                take(&mut world.auto, 3);
+            }
+            if ready && here > 100 {
+                take(&mut world.auto, 4);
+            }
+            if world.auto.ticks == 420 && !taken(&world.auto, 10) {
+                world.commands_from_script.push(Command::Pause);
+            }
+        }
+        Screen::Paused => {
+            if world.menu.model.training {
+                if here == 25 {
+                    take(&mut world.auto, 17);
+                }
+                if here == 35 {
+                    world.quit = true;
+                }
+                return;
+            }
+            if here == 25 {
+                take(&mut world.auto, 10);
+            }
+            if here == 35 {
+                world.commands_from_script.push(Command::Resume);
+            }
+        }
+        Screen::Victory => {
+            if here == 50 {
+                take(&mut world.auto, 11);
+            }
+            if here == 70 {
+                finish_or_again(world);
+            }
+        }
+        Screen::Defeat => {
+            if here == 50 {
+                take(&mut world.auto, 12);
+            }
+            if here == 70 {
+                finish_or_again(world);
+            }
+        }
+        Screen::Loading => {}
+        Screen::Moves => {
+            if here == 40 {
+                take(&mut world.auto, 14);
+            }
+            if here == 50 {
+                world.commands_from_script.push(Command::Back);
+            }
+        }
+    }
+}
+
+/// Every picture of a match is taken (of victory and defeat one will do), or four matches have been
+/// played: the training pictures are next.
+fn ends_done(auto: &Auto) -> bool {
+    let ends = auto.taken | if auto.taken & 0x1800 != 0 { 0x0800 } else { 0 };
+    ends & WANTED == WANTED || auto.matches >= 4
+}
+
+#[partial]
+#[unconfined]
+fn finish_or_again(world: &mut World) {
+    world.commands_from_script.push(Command::ToTitle);
+}
+
+#[partial]
+#[unconfined]
+pub fn save(directory: &str, name: &str, rgba: &[u8], width: u32, height: u32) {
+    let path = format!("{}/{}.ppm", directory, name);
+    let image = ppm::from_rgba(rgba, width, height);
+    if std::fs::write(path.as_str(), image).is_err() {
+        eprintln!("rattlebox: can't write {}", path);
+    }
+}
+
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::Sheathed => "sheathed",
+        Action::Draw => "draw",
+        Action::Sheathe => "sheathe",
+        Action::Ready => "ready",
+        Action::Attack(m) => m.clip(),
+        Action::Guard => "guard",
+        Action::GuardHit => "guard_hit",
+        Action::Parry => "parry",
+        Action::Parried => "parried",
+        Action::Hit => "hit",
+        Action::Stagger => "stagger",
+        Action::Dodge => "dodge",
+        Action::Lock => "lock",
+        Action::Dead => "dead",
+    }
+}
+
+fn screen_name(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Title => "Title",
+        Screen::Settings => "Settings",
+        Screen::Loading => "Loading",
+        Screen::Duel => "Duel",
+        Screen::Paused => "Paused",
+        Screen::Victory => "Victory",
+        Screen::Defeat => "Defeat",
+        Screen::Moves => "Moves",
+    }
+}
+
+/// One line of state, every 6 ticks and at each new action or screen.
+#[partial]
+#[unconfined]
+pub fn dump(world: &mut World) {
+    if !world.auto.dump {
+        return;
+    }
+    let screen = screen_name(world.menu.model.screen);
+    let doing = match &world.bout.scene {
+        Some(scene) => action_name(scene.duel.one.action),
+        None => screen,
+    };
+    world.auto.silent = world.auto.silent.saturating_add(1);
+    if doing == world.auto.said && world.auto.silent < 6 {
+        return;
+    }
+    world.auto.said = doing;
+    world.auto.silent = 0;
+    if let Some(scene) = &world.bout.scene {
+        let one = scene.duel.one;
+        println!(
+            "state frame={} screen={} live={} x={:.2} z={:.2} action={} health={} rival={} rival_action={} locked={} view={:.2} width={} height={} sword={} training={} apart={:.2}",
+            world.stage.frame,
+            screen,
+            world.bout.live,
+            one.body.position.x(),
+            one.body.position.z(),
+            action_name(one.action),
+            one.vitals.health,
+            scene.duel.two.vitals.health,
+            action_name(scene.duel.two.action),
+            world.controls.locked,
+            world.rig.yaw,
+            world.device.width,
+            world.device.height,
+            one.sword_in_hand(),
+            world.menu.model.training,
+            (scene.duel.two.body.position - one.body.position).length()
+        );
+    } else {
+        println!("state frame={} screen={}", world.stage.frame, screen);
+    }
+}
+
+fn percentile(sorted: &Vec<u32>, per_mille: usize) -> u32 {
+    let at = sorted.len().saturating_mul(per_mille) / 1000;
+    match sorted.as_slice().get(at.min(sorted.len().saturating_sub(1))) {
+        Some(&v) => v,
+        None => 0,
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn print_timings(auto: &mut Auto) {
+    if auto.frames.len() == 0 {
+        return;
+    }
+    auto.frames.as_mut_slice().sort_unstable();
+    let mut total: u64 = 0;
+    for &f in auto.frames.iter() {
+        total = total.saturating_add(u64::from(f));
+    }
+    let count = auto.frames.len() as u64;
+    let mean = total / count.max(1);
+    let drawn = auto.drawn.max(1);
+    println!(
+        "per frame: picture {} us, commands {} us, present {} us",
+        auto.spent[0] / drawn,
+        auto.spent[1] / drawn,
+        auto.spent[2] / drawn
+    );
+    println!(
+        "bench: {} frames, mean {} us, median {} us, 95% {} us, 99% {} us, worst {} us",
+        count,
+        mean,
+        percentile(&auto.frames, 500),
+        percentile(&auto.frames, 950),
+        percentile(&auto.frames, 990),
+        percentile(&auto.frames, 1000)
+    );
+}

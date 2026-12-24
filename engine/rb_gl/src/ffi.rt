@@ -1,0 +1,109 @@
+//! The imports. Handles of X and GLX go as `usize`. A raw pointer is only read, and only for the length that
+//! the wrapper in `gl.rt` has checked.
+
+unsafe extern "C" {
+    /// A null name opens the display of `DISPLAY`. Returns 0 if it can't.
+    pub(crate) safe fn XOpenDisplay(name: usize) -> usize;
+    /// Fills an `XWindowAttributes`, 136 bytes; the visual's pointer is its fourth word. 0 on failure.
+    pub(crate) safe fn XGetWindowAttributes(display: usize, window: usize, attributes: &mut [u64; 32]) -> i32;
+    pub(crate) safe fn XVisualIDFromVisual(visual: usize) -> u64;
+    /// `template` is an `XVisualInfo`, 64 bytes. Returns a list that Xlib allocated, or 0.
+    pub(crate) safe fn XGetVisualInfo(display: usize, mask: i64, template: &[u64; 8], count: &mut i32) -> usize;
+    pub(crate) safe fn glXCreateContext(display: usize, visual: usize, share: usize, direct: i32) -> usize;
+    pub(crate) safe fn glXMakeCurrent(display: usize, drawable: usize, context: usize) -> i32;
+
+    pub(crate) safe fn glViewport(x: i32, y: i32, width: i32, height: i32);
+    pub(crate) safe fn glScissor(x: i32, y: i32, width: i32, height: i32);
+    pub(crate) safe fn glClipControl(origin: u32, depth: u32);
+    pub(crate) safe fn glEnable(capability: u32);
+    pub(crate) safe fn glDisable(capability: u32);
+    pub(crate) safe fn glCullFace(face: u32);
+    pub(crate) safe fn glDepthFunc(function: u32);
+    pub(crate) safe fn glDepthMask(on: u8);
+    pub(crate) safe fn glColorMask(r: u8, g: u8, b: u8, a: u8);
+    pub(crate) safe fn glBlendFuncSeparate(source: u32, destination: u32, source_alpha: u32, destination_alpha: u32);
+    pub(crate) safe fn glPolygonOffset(factor: f32, units: f32);
+    pub(crate) safe fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    pub(crate) safe fn glClear(mask: u32);
+    pub(crate) safe fn glGetError() -> u32;
+    pub(crate) safe fn glFinish();
+    /// Ends the process without running exit handlers.
+    pub(crate) safe fn _exit(status: i32) -> !;
+    pub(crate) safe fn glPixelStorei(name: u32, value: i32);
+
+    pub(crate) safe fn glCreateBuffers(count: i32, names: &mut u32);
+    pub(crate) safe fn glNamedBufferData(buffer: u32, size: usize, data: *const u8, usage: u32);
+    pub(crate) safe fn glNamedBufferSubData(buffer: u32, offset: usize, size: usize, data: *const u8);
+    pub(crate) safe fn glBindBufferRange(target: u32, index: u32, buffer: u32, offset: usize, size: usize);
+    pub(crate) safe fn glDeleteBuffers(count: i32, names: &u32);
+
+    pub(crate) safe fn glCreateVertexArrays(count: i32, names: &mut u32);
+    pub(crate) safe fn glBindVertexArray(array: u32);
+    pub(crate) safe fn glVertexArrayVertexBuffer(array: u32, binding: u32, buffer: u32, offset: usize, stride: i32);
+    pub(crate) safe fn glVertexArrayElementBuffer(array: u32, buffer: u32);
+    pub(crate) safe fn glEnableVertexArrayAttrib(array: u32, index: u32);
+    pub(crate) safe fn glVertexArrayAttribFormat(array: u32, index: u32, size: i32, kind: u32, normalized: u8, offset: u32);
+    pub(crate) safe fn glVertexArrayAttribIFormat(array: u32, index: u32, size: i32, kind: u32, offset: u32);
+    pub(crate) safe fn glVertexArrayAttribBinding(array: u32, index: u32, binding: u32);
+    pub(crate) safe fn glDeleteVertexArrays(count: i32, names: &u32);
+
+    pub(crate) safe fn glCreateTextures(target: u32, count: i32, names: &mut u32);
+    pub(crate) safe fn glTextureStorage2D(texture: u32, levels: i32, internal: u32, width: i32, height: i32);
+    pub(crate) safe fn glTextureStorage3D(texture: u32, levels: i32, internal: u32, width: i32, height: i32, depth: i32);
+    pub(crate) safe fn glTextureStorage2DMultisample(texture: u32, samples: i32, internal: u32, width: i32, height: i32, fixed: u8);
+    pub(crate) safe fn glTextureSubImage2D(texture: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: *const u8);
+    pub(crate) safe fn glGenerateTextureMipmap(texture: u32);
+    pub(crate) safe fn glTextureParameteri(texture: u32, name: u32, value: i32);
+    pub(crate) safe fn glTextureParameterf(texture: u32, name: u32, value: f32);
+    pub(crate) safe fn glBindTextureUnit(unit: u32, texture: u32);
+    pub(crate) safe fn glDeleteTextures(count: i32, names: &u32);
+
+    pub(crate) safe fn glCreateFramebuffers(count: i32, names: &mut u32);
+    pub(crate) safe fn glBindFramebuffer(target: u32, framebuffer: u32);
+    pub(crate) safe fn glNamedFramebufferTexture(framebuffer: u32, attachment: u32, texture: u32, level: i32);
+    pub(crate) safe fn glNamedFramebufferTextureLayer(framebuffer: u32, attachment: u32, texture: u32, level: i32, layer: i32);
+    pub(crate) safe fn glNamedFramebufferDrawBuffer(framebuffer: u32, buffer: u32);
+    pub(crate) safe fn glNamedFramebufferReadBuffer(framebuffer: u32, buffer: u32);
+    pub(crate) safe fn glCheckNamedFramebufferStatus(framebuffer: u32, target: u32) -> u32;
+    pub(crate) safe fn glBlitNamedFramebuffer(source: u32, target: u32, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32);
+    pub(crate) safe fn glCopyImageSubData(source: u32, source_target: u32, source_level: i32, sx: i32, sy: i32, sz: i32, target: u32, target_target: u32, target_level: i32, dx: i32, dy: i32, dz: i32, width: i32, height: i32, depth: i32);
+    pub(crate) safe fn glDeleteFramebuffers(count: i32, names: &u32);
+
+    pub(crate) safe fn glCreateShader(kind: u32) -> u32;
+    pub(crate) safe fn glShaderSource(shader: u32, count: i32, string: &*const u8, length: &i32);
+    pub(crate) safe fn glCompileShader(shader: u32);
+    pub(crate) safe fn glGetShaderiv(shader: u32, name: u32, value: &mut i32);
+    /// C takes four arguments. The slice also passes its length, which C ignores.
+    pub(crate) safe fn glGetShaderInfoLog(shader: u32, size: i32, length: &mut i32, log: &mut [u8]);
+    pub(crate) safe fn glDeleteShader(shader: u32);
+    pub(crate) safe fn glCreateProgram() -> u32;
+    pub(crate) safe fn glAttachShader(program: u32, shader: u32);
+    pub(crate) safe fn glLinkProgram(program: u32);
+    pub(crate) safe fn glGetProgramiv(program: u32, name: u32, value: &mut i32);
+    pub(crate) safe fn glGetProgramInfoLog(program: u32, size: i32, length: &mut i32, log: &mut [u8]);
+    pub(crate) safe fn glUseProgram(program: u32);
+    pub(crate) safe fn glDeleteProgram(program: u32);
+
+    pub(crate) safe fn glDrawElementsInstancedBaseInstance(mode: u32, count: i32, kind: u32, offset: usize, instances: i32, base: u32);
+    pub(crate) safe fn glDrawArraysInstanced(mode: u32, first: i32, count: i32, instances: i32);
+
+    pub(crate) safe fn glCreateQueries(target: u32, count: i32, names: &mut u32);
+    pub(crate) safe fn glQueryCounter(query: u32, target: u32);
+    pub(crate) safe fn glGetQueryObjectui64v(query: u32, name: u32, value: &mut u64);
+
+    /// C takes seven arguments. The slice also passes its length, which C ignores.
+    pub(crate) safe fn glReadPixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: &mut [u8]);
+    pub(crate) safe fn glDispatchCompute(x: u32, y: u32, z: u32);
+    pub(crate) safe fn glMemoryBarrier(barriers: u32);
+    pub(crate) safe fn glCopyNamedBufferSubData(read: u32, write: u32, read_offset: usize, write_offset: usize, size: usize);
+    /// C takes four arguments. The slice also passes its length, which C ignores.
+    pub(crate) safe fn glGetNamedBufferSubData(buffer: u32, offset: usize, size: usize, data: &mut [u8]);
+    pub(crate) safe fn glFenceSync(condition: u32, flags: u32) -> usize;
+    pub(crate) safe fn glClientWaitSync(sync: usize, flags: u32, timeout: u64) -> u32;
+    pub(crate) safe fn glDeleteSync(sync: usize);
+    pub(crate) safe fn glFlush();
+    /// Returns a string of the driver's, which only `puts` reads.
+    pub(crate) safe fn glGetString(name: u32) -> *const u8;
+    pub(crate) safe fn puts(text: *const u8) -> i32;
+    pub(crate) safe fn fflush(stream: usize) -> i32;
+}

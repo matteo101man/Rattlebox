@@ -1,0 +1,288 @@
+//! One component's storage: a sparse set, dense values beside the entities that own them.
+//!
+//! This is not Bevy's archetype table. Insert and remove are constant time; a query walks the dense
+//! array of one column and looks the others up by entity.
+//!
+//! Invariant: `gens`, `values`, `added` and `changed` are as long as the index map's keys, and position
+//! `d` of each of them belongs to the entity whose index is `keys[d]`.
+
+use crate::entity::Entity;
+use crate::index_map::IndexMap;
+use crate::messages::Messages;
+
+/// Everything about a column except the values themselves.
+#[derive(Drop)]
+struct Dense {
+    map: IndexMap,
+    gens: Vec<u32>,
+    added: Vec<u64>,
+    changed: Vec<u64>,
+    ghost aligned: {
+        (length gens ≡ length map.keys) × (length added ≡ length map.keys) × (length changed ≡ length map.keys)
+    },
+}
+
+impl Dense {
+    fn new() -> Dense
+        ensures empty { result.map.keys ≡ [] }
+    {
+        Dense { map: IndexMap::new(), gens: Vec::new(), added: Vec::new(), changed: Vec::new() }
+    }
+
+    fn position(&self, entity: Entity) -> Option<usize>
+        ensures owner {
+            (d : ℕ) → result ≡ Some d
+                → (get_elem? self.now.map.keys d ≡ Some entity.index) × (get_elem? self.now.gens d ≡ Some entity.generation)
+        }
+        ensures inside { (d : ℕ) → result ≡ Some d → d < length self.now.map.keys }
+    {
+        let _ = &self.map;
+        match self.map.position(entity.index) {
+            Some(d) => {
+                let gens = self.gens.as_slice();
+                if d < gens.len() && gens[d] == entity.generation { Some(d) } else { None }
+            }
+            None => None,
+        }
+    }
+
+    /// Makes a position for an index that has none.
+    fn push(&mut self, entity: Entity, tick: u64) -> bool
+        ensures grew { result ≡ true → length self.new.map.keys ≡ length self.old.map.keys + 1 }
+        ensures kept { result ≡ false → length self.new.map.keys ≡ length self.old.map.keys }
+    {
+        if self.map.push(entity.index) {
+            self.gens.push(entity.generation);
+            self.added.push(tick);
+            self.changed.push(tick);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn rewrite(&mut self, d: usize, generation: u32, tick: u64)
+        ensures same { self.new.map.keys ≡ self.old.map.keys }
+    {
+        if let Some(slot) = self.gens.get_mut(d) {
+            *slot = generation;
+        }
+        if let Some(slot) = self.changed.get_mut(d) {
+            *slot = tick;
+        }
+    }
+
+    fn touch_all(&mut self, tick: u64) {
+        for slot in self.changed.iter_mut() {
+            *slot = tick;
+        }
+    }
+
+    fn take(&mut self, entity: Entity) -> Option<usize>
+        ensures inside { (d : ℕ) → result ≡ Some d → d < length self.old.map.keys }
+        ensures shorter { (d : ℕ) → result ≡ Some d → length self.new.map.keys + 1 ≡ length self.old.map.keys }
+        ensures kept { result ≡ None → length self.new.map.keys ≡ length self.old.map.keys }
+    {
+        match self.position(entity) {
+            Some(_) => {}
+            None => return None,
+        }
+        let d = match self.map.swap_remove(entity.index) {
+            Some(d) => d,
+            None => return None,
+        };
+        let _ = self.gens.swap_remove(d);
+        let _ = self.added.swap_remove(d);
+        let _ = self.changed.swap_remove(d);
+        Some(d)
+    }
+}
+
+/// Who owns each position of a column, readable while its values are being written.
+#[derive(Clone, Copy, Drop)]
+pub struct Owners<'a> {
+    keys: &'a [u32],
+    gens: &'a [u32],
+}
+
+impl<'a> Owners<'a> {
+    pub fn at(&self, d: usize) -> Option<Entity> {
+        match (self.keys.get(d), self.gens.get(d)) {
+            (Some(&index), Some(&generation)) => Some(Entity { index, generation }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct SparseSet<T: Drop> {
+    dense: Dense,
+    values: Vec<T>,
+    removed: Messages<Entity>,
+    /// The tick that writes are stamped with. The world sets it before each system.
+    now: u64,
+}
+
+impl<T: Drop> SparseSet<T> {
+    pub fn new() -> SparseSet<T>
+        ensures aligned { length result.values ≡ length result.dense.map.keys }
+    {
+        SparseSet { dense: Dense::new(), values: Vec::new(), removed: Messages::new(), now: 1 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.dense.map.len()
+    }
+
+    /// The owner of dense position `d`.
+    pub fn entity_at(&self, d: usize) -> Option<Entity> {
+        match (self.dense.map.key_at(d), self.dense.gens.get(d)) {
+            (Some(index), Some(&generation)) => Some(Entity { index, generation }),
+            _ => None,
+        }
+    }
+
+    /// The dense position of this entity's value.
+    pub fn position(&self, entity: Entity) -> Option<usize>
+        ensures owner {
+            (d : ℕ) → result ≡ Some d
+                → (get_elem? self.now.dense.map.keys d ≡ Some entity.index)
+                  × (get_elem? self.now.dense.gens d ≡ Some entity.generation)
+        }
+    {
+        self.dense.position(entity)
+    }
+
+    /// Every value, in dense order (position `d` belongs to `entity_at(d)`).
+    pub fn values(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    /// Every value, for bulk or parallel work (`rb_tasks`). Marks all of them changed.
+    pub fn values_mut(&mut self) -> &mut [T] {
+        self.dense.touch_all(self.now);
+        self.values.as_mut_slice()
+    }
+
+    /// The owners and the values of a column apart, for parallel work that needs to know whose value
+    /// it holds. Marks everything changed.
+    pub fn split_mut(&mut self) -> (Owners<'_>, &mut [T]) {
+        self.dense.touch_all(self.now);
+        let owners = Owners { keys: self.dense.map.keys(), gens: self.dense.gens.as_slice() };
+        (owners, self.values.as_mut_slice())
+    }
+
+    pub fn contains(&self, entity: Entity) -> bool {
+        self.position(entity).is_some()
+    }
+
+    pub fn get(&self, entity: Entity) -> Option<&T> {
+        match self.position(entity) {
+            Some(d) => self.values.get(d),
+            None => None,
+        }
+    }
+
+    pub fn set_tick(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// The only entity that has this component, if there is exactly one.
+    pub fn single(&self) -> Option<Entity> {
+        if self.len() == 1 { self.entity_at(0) } else { None }
+    }
+
+    /// Mutable access; marks the value changed.
+    pub fn get_mut(&mut self, entity: Entity) -> Option<&mut T> {
+        let d = match self.position(entity) {
+            Some(d) => d,
+            None => return None,
+        };
+        if let Some(changed) = self.dense.changed.get_mut(d) {
+            *changed = self.now;
+        }
+        self.values.get_mut(d)
+    }
+
+    /// Mutable access that does not mark the value changed.
+    pub fn get_mut_untracked(&mut self, entity: Entity) -> Option<&mut T> {
+        match self.position(entity) {
+            Some(d) => self.values.get_mut(d),
+            None => None,
+        }
+    }
+
+    /// When the value was added, or zero if the entity has none.
+    pub fn added_tick(&self, entity: Entity) -> u64 {
+        match self.position(entity) {
+            Some(d) => match self.dense.added.get(d) { Some(&t) => t, None => 0 },
+            None => 0,
+        }
+    }
+
+    /// When the value was last written, or zero if the entity has none.
+    pub fn changed_tick(&self, entity: Entity) -> u64 {
+        match self.position(entity) {
+            Some(d) => match self.dense.changed.get(d) { Some(&t) => t, None => 0 },
+            None => 0,
+        }
+    }
+
+    /// Gives the entity this value, replacing one it had. `true` if it had none.
+    pub fn insert(&mut self, entity: Entity, value: T) -> bool
+        ensures aligned {
+            length self.old.values ≡ length self.old.dense.map.keys
+                → length self.new.values ≡ length self.new.dense.map.keys
+        }
+    {
+        let tick = self.now;
+        let found = self.dense.map.position(entity.index);
+        match found {
+            Some(d) => {
+                self.dense.rewrite(d, entity.generation, tick);
+                if d < self.values.len() {
+                    self.values[d] = value;
+                }
+                false
+            }
+            None => {
+                if self.dense.push(entity, tick) {
+                    self.values.push(value);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Takes the value out, and tells `removed` about it.
+    pub fn remove(&mut self, entity: Entity) -> Option<T>
+        ensures aligned {
+            length self.old.values ≡ length self.old.dense.map.keys
+                → length self.new.values ≡ length self.new.dense.map.keys
+        }
+    {
+        let d = match self.dense.take(entity) {
+            Some(d) => d,
+            None => return None,
+        };
+        if d >= self.values.len() {
+            return None;
+        }
+        let value = self.values.swap_remove(d);
+        self.removed.send(entity);
+        Some(value)
+    }
+
+    /// The entities that lost this component, as messages.
+    pub fn removed(&self) -> &Messages<Entity> {
+        &self.removed
+    }
+
+    pub fn update_removed(&mut self) {
+        self.removed.update();
+    }
+}
+
+ghost { from native.List use get_elem? };

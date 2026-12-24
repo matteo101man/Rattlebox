@@ -1,0 +1,264 @@
+//! Times spawn, iterate, insert, remove and despawn at 10k and 100k entities, and the cost of a
+//! parallel call. Each figure is the best of `RUNS`.
+
+#![targets("x86_64-linux")]
+
+use rb_ecs::{AppWorld, Command, query, world};
+use rb_math::Vec3;
+use rb_tasks::{Job, Pool, par_chunks};
+use std::time::Instant;
+
+const RUNS: u32 = 7;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Position(pub Vec3);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Velocity(pub Vec3);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Health(pub u32);
+
+world! {
+    pub struct World {
+        components { position: Position, velocity: Velocity, health: Health, }
+        resources { }
+        messages { }
+        events { }
+        hashed { }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Times {
+    spawn: u64,
+    query: u64,
+    changed: u64,
+    column: u64,
+    insert: u64,
+    commands: u64,
+    remove: u64,
+    despawn: u64,
+}
+
+#[unconfined]
+#[partial]
+fn since(start: Instant) -> u64 {
+    (start.elapsed().as_nanos() & 0xffff_ffff_ffff) as u64
+}
+
+#[unconfined]
+#[partial]
+fn run(count: u32) -> Times {
+    let mut world = World::new();
+    let mut entities = Vec::new();
+
+    let start = Instant::now();
+    for _ in 0..count {
+        let e = world.spawn((Position(Vec3::zero()), Velocity(Vec3::new(1.0, 2.0, 3.0))));
+        entities.push(e);
+    }
+    let spawn = since(start);
+
+    let _ = world.begin_system(0);
+    let start = Instant::now();
+    query!(world, (entity, p: mut position, v: ref velocity) {
+        p.0 = p.0 + v.0;
+    });
+    let query = since(start);
+
+    let last = world.tick;
+    let _ = world.begin_system(last);
+    let mut seen: u32 = 0;
+    let start = Instant::now();
+    query!(world, (entity, p: ref position) filter(changed position) {
+        seen = seen.wrapping_add(1);
+    });
+    let changed = since(start);
+
+    let start = Instant::now();
+    for p in world.position.values_mut() {
+        p.0 = p.0 + Vec3::new(1.0, 2.0, 3.0);
+    }
+    let column = since(start);
+
+    let start = Instant::now();
+    for &e in entities.as_slice() {
+        let _ = world.insert(e, Health(100));
+    }
+    let insert = since(start);
+
+    let start = Instant::now();
+    for &e in entities.as_slice() {
+        world.commands.push(Command::Insert(e, Stored::health(Health(50))));
+    }
+    world.apply_commands();
+    let commands = since(start);
+
+    let start = Instant::now();
+    for &e in entities.as_slice() {
+        let _ = world.remove::<Health>(e);
+    }
+    let remove = since(start);
+
+    let mut total: u32 = 0;
+    for &e in entities.as_slice() {
+        if let Some(p) = world.position.get(e) {
+            total = total.wrapping_add(p.0.x().to_bits());
+        }
+    }
+
+    let start = Instant::now();
+    for &e in entities.as_slice() {
+        let _ = world.despawn(e);
+    }
+    let despawn = since(start);
+
+    // Use the results, so that the loops are not removed.
+    if world.entities.len() != 0 || seen != 0 || total == 1 {
+        println!("unexpected: {} left, {} changed, {}", world.entities.len(), seen, total);
+    }
+    Times { spawn, query, changed, column, insert, commands, remove, despawn }
+}
+
+fn least(a: Times, b: Times) -> Times {
+    Times {
+        spawn: a.spawn.min(b.spawn),
+        query: a.query.min(b.query),
+        changed: a.changed.min(b.changed),
+        column: a.column.min(b.column),
+        insert: a.insert.min(b.insert),
+        commands: a.commands.min(b.commands),
+        remove: a.remove.min(b.remove),
+        despawn: a.despawn.min(b.despawn),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn line(what: &str, total: u64, count: u32) {
+    let each = (total.saturating_mul(100)) / (count.max(1) as u64);
+    println!("  {:<34} {:>9} us  {:>6}.{:02} ns/entity", what, total / 1000, each / 100, each % 100);
+}
+
+/// Work heavy enough to be worth splitting: many vector additions per item.
+fn heavy(_first: usize, chunk: &mut [Position]) {
+    let step = Vec3::new(0.001, 0.002, 0.003);
+    for p in chunk {
+        let mut v = p.0;
+        for _ in 0..64 {
+            v = v + step;
+        }
+        p.0 = v;
+    }
+}
+
+fn nothing(_first: usize, _chunk: &mut [Position]) {}
+
+#[unconfined]
+#[partial]
+fn parallel(count: u32) {
+    let mut items = Vec::new();
+    for _ in 0..count {
+        items.push(Position(Vec3::zero()));
+    }
+    for workers in [1usize, 2, 4, 8, 16] {
+        let mut empty = u64::MAX;
+        let mut work = u64::MAX;
+        for _ in 0..50u32 {
+            let start = Instant::now();
+            par_chunks(items.as_mut_slice(), workers, &nothing);
+            empty = empty.min(since(start));
+            let start = Instant::now();
+            par_chunks(items.as_mut_slice(), workers, &heavy);
+            work = work.min(since(start));
+        }
+        println!("  {:>2} chunks: empty call {:>5} us, 64 adds/item over {} items {:>6} us", workers, empty / 1000, count, work / 1000);
+    }
+}
+
+#[derive(Drop)]
+struct Block {
+    items: Vec<Position>,
+    adds: u32,
+}
+
+impl Job for Block {
+    fn run(&mut self) {
+        let step = Vec3::new(0.001, 0.002, 0.003);
+        for p in self.items.iter_mut() {
+            let mut v = p.0;
+            for _ in 0..self.adds {
+                v = v + step;
+            }
+            p.0 = v;
+        }
+    }
+}
+
+fn blocks(count: u32, parts: u32, adds: u32) -> Vec<Block> {
+    let mut all = Vec::new();
+    for _ in 0..parts {
+        let mut items = Vec::new();
+        for _ in 0..count / parts.max(1) {
+            items.push(Position(Vec3::zero()));
+        }
+        all.push(Block { items, adds });
+    }
+    all
+}
+
+/// The long-lived pool: one job for each of `parts`, on `parts - 1` workers and the caller.
+#[unconfined]
+#[partial]
+fn pooled(count: u32) {
+    for parts in [2u32, 4, 8, 16] {
+        let mut pool: Pool<Block> = Pool::new(parts.saturating_sub(1) as usize);
+        let mut jobs = blocks(0, parts, 0);
+        let mut empty_total: u64 = 0;
+        let mut empty_best = u64::MAX;
+        for _ in 0..1000u32 {
+            let start = Instant::now();
+            jobs = pool.run(jobs);
+            let took = since(start);
+            empty_total = empty_total.saturating_add(took);
+            empty_best = empty_best.min(took);
+        }
+        let mut jobs = blocks(count, parts, 64);
+        let mut work = u64::MAX;
+        for _ in 0..50u32 {
+            let start = Instant::now();
+            jobs = pool.run(jobs);
+            work = work.min(since(start));
+        }
+        pool.shutdown();
+        println!(
+            "  {:>2} jobs: empty call mean {:>6} ns best {:>6} ns, 64 adds/item over {} items {:>6} us",
+            parts, empty_total / 1000, empty_best, count, work / 1000
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn main() {
+    for count in [10_000u32, 100_000] {
+        let mut best = run(count);
+        for _ in 1..RUNS {
+            best = least(best, run(count));
+        }
+        println!("{} entities, best of {}:", count, RUNS);
+        line("spawn (Position, Velocity)", best.spawn, count);
+        line("query mut position, ref velocity", best.query, count);
+        line("query filter(changed), no match", best.changed, count);
+        line("values_mut single column", best.column, count);
+        line("insert Health (new)", best.insert, count);
+        line("commands insert + apply (replace)", best.commands, count);
+        line("remove Health", best.remove, count);
+        line("despawn", best.despawn, count);
+    }
+    println!("rb_tasks, scoped (threads per call):");
+    parallel(100_000);
+    println!("rb_tasks, pool:");
+    pooled(100_000);
+}

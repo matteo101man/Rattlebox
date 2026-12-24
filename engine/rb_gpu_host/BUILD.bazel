@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Takes the foreign contracts of rb_gl as axioms: no theorem covers this executable.
+rattle_binary(
+    name = "rb_gpu_host",
+    axioms = ["rb_gl"],
+    cc_deps = [],
+    foreign_stack = 4194304,
+    o3 = True,
+    processor = "x86-64-v3",
+    deps = [
+        "//rb_gl",
+        "//rb_gpu",
+        "//rb_platform",
+        "@rattle//library/std",
+    ],
+)

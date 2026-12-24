@@ -1,0 +1,268 @@
+//! The house: `house.json` with the pieces of its doors and props from their GLB files.
+
+use rb_anim::pose::same_name;
+use rb_asset::house::{Breakable as Entry, House};
+use rb_data::Model as Glb;
+use rb_destruct::{Breakable, Durability, Piece, State};
+use rb_math::scalar::{mul, sub};
+use rb_math::{Quat, Vec3};
+use rb_physics::World;
+use rb_physics::geom::Obb;
+
+/// `Body::kind` of a piece from the props file; else it is from the doors file. The rest is the node's
+/// index in that file's `Model`.
+pub const PROP_PIECE: u32 = 0x1_0000;
+
+#[derive(Drop)]
+pub struct ItemData {
+    pub name: Vec<u8>,
+    /// "shoji", "fusuma", "andon" and so on.
+    pub kind: Vec<u8>,
+    pub prop: bool,
+    /// Its place in `House::doors` or `House::props`.
+    pub index: u32,
+    pub position: Vec3,
+    pub yaw: f32,
+    pub half: Vec3,
+    pub solid: bool,
+    pub health: u32,
+    pub pieces: Vec<Piece>,
+}
+
+impl ItemData {
+    /// A whole one, not yet in a world.
+    pub fn build(&self) -> Breakable {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for &p in self.pieces.as_slice() {
+            pieces.push(p);
+        }
+        Breakable {
+            position: self.position,
+            yaw: self.yaw,
+            half: self.half,
+            durability: Durability::new(self.health),
+            pieces,
+            collider: None,
+            state: State::Intact,
+            kind: if self.prop { PROP_PIECE } else { 0 },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Start {
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
+/// A box the camera may be in, by its corners.
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    pub low: Vec3,
+    pub high: Vec3,
+}
+
+#[derive(Drop)]
+pub struct HouseData {
+    pub walls: Vec<Obb>,
+    /// Slabs whose top is the floor of the rooms.
+    pub floors: Vec<Obb>,
+    pub ground: f32,
+    pub items: Vec<ItemData>,
+    pub first: Start,
+    pub second: Start,
+    /// Places a round may start around; empty: at the two spawns.
+    pub rooms: Vec<Vec3>,
+    /// Where the house lets the camera be. Not every surface of a room has a collider.
+    pub camera: Vec<Bounds>,
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in bytes {
+        out.push(b);
+    }
+    out
+}
+
+fn radians(degrees: f32) -> f32 {
+    mul(degrees, 0.017453292)
+}
+
+fn turned(center: [f32; 3], half: [f32; 3], yaw_deg: f32) -> Obb {
+    Obb { center: Vec3::from_array(center), rotation: Quat::from_yaw(radians(yaw_deg)), half: Vec3::from_array(half) }
+}
+
+/// The half size of a node's mesh about the node's origin.
+fn half_of(model: &Glb, mesh: Option<u32>) -> Vec3 {
+    let mut half: [f32; 3] = [0.005, 0.005, 0.005];
+    let found = match mesh {
+        Some(m) => model.meshes.get(m as usize),
+        None => None,
+    };
+    if let Some(mesh) = found {
+        for part in mesh.parts.iter() {
+            let (low, high) = (part.bounds.low, part.bounds.high);
+            half[0] = half[0].max(high[0].abs()).max(low[0].abs());
+            half[1] = half[1].max(high[1].abs()).max(low[1].abs());
+            half[2] = half[2].max(high[2].abs()).max(low[2].abs());
+        }
+    }
+    Vec3::from_array(half)
+}
+
+fn health_of(kind: &[u8]) -> u32 {
+    if same_name(kind, b"shoji") {
+        40
+    } else if same_name(kind, b"fusuma") {
+        44
+    } else if same_name(kind, b"table") {
+        44
+    } else if same_name(kind, b"screen") {
+        35
+    } else if same_name(kind, b"andon") {
+        20
+    } else {
+        10
+    }
+}
+
+fn item(entry: &Entry, index: u32, prop: bool, model: &Glb) -> ItemData {
+    let position = Vec3::from_array(entry.position);
+    let yaw = radians(entry.yaw_deg);
+    let back = Quat::from_yaw(yaw).conjugate();
+    let half = Vec3::new(mul(entry.size[0], 0.5), mul(entry.size[1], 0.5), mul(entry.size[2], 0.5));
+    let mut pieces: Vec<Piece> = Vec::new();
+    for name in entry.fracture_nodes.iter() {
+        let mut node_index: u32 = 0;
+        for node in model.nodes.iter() {
+            if same_name(node.name.as_slice(), name.as_slice()) {
+                let offset = back.rotate(Vec3::from_array(node.local.translation) - position);
+                let size = half_of(model, node.mesh);
+                // A door's frame is the wood at its two sides.
+                let frame = !prop && size.z() > 0.01 && offset.x().abs() > mul(half.x(), 0.55) && size.x() < 0.2;
+                let tag = if prop { PROP_PIECE } else { 0 };
+                pieces.push(Piece {
+                    offset,
+                    half: size,
+                    frame,
+                    attached: true,
+                    id: tag | (node_index & 0xffff),
+                });
+                break;
+            }
+            node_index = node_index.saturating_add(1);
+        }
+    }
+    ItemData {
+        name: copy(entry.name.as_slice()),
+        kind: copy(entry.kind.as_slice()),
+        prop,
+        index,
+        position,
+        yaw,
+        half,
+        solid: if prop { entry.blocks_movement } else { !entry.initially_slid_open },
+        health: health_of(entry.kind.as_slice()),
+        pieces,
+    }
+}
+
+fn floor_slab(x_low: f32, z_low: f32, x_high: f32, z_high: f32, top: f32) -> Obb {
+    Obb::axis_aligned(
+        Vec3::new(mul(rb_math::scalar::add(x_low, x_high), 0.5), sub(top, 0.25), mul(rb_math::scalar::add(z_low, z_high), 0.5)),
+        Vec3::new(mul(sub(x_high, x_low), 0.5), 0.25, mul(sub(z_high, z_low), 0.5)),
+    )
+}
+
+impl HouseData {
+    /// `doors` and `props` are the GLB files that `house.json` names.
+    pub fn new(house: &House, doors: &Glb, props: &Glb) -> HouseData {
+        let mut walls: Vec<Obb> = Vec::new();
+        for c in house.collision.iter() {
+            walls.push(turned(c.shape.center, c.shape.half_extents, c.shape.yaw_deg));
+        }
+        // The floors are the camera's rooms, a little wider, so that neighbours meet.
+        let mut floors: Vec<Obb> = Vec::new();
+        let top = house.arena_floor_y;
+        let low = house.camera_main.low;
+        let high = house.camera_main.high;
+        floors.push(floor_slab(sub(low[0], 0.45), sub(low[2], 0.45), rb_math::scalar::add(high[0], 0.45), rb_math::scalar::add(high[2], 0.45), top));
+        for room in house.camera_extra.iter() {
+            let (low, high) = (room.low, room.high);
+            floors.push(floor_slab(sub(low[0], 0.45), sub(low[2], 0.45), rb_math::scalar::add(high[0], 0.45), rb_math::scalar::add(high[2], 0.45), top));
+        }
+        let mut items: Vec<ItemData> = Vec::new();
+        let mut i: u32 = 0;
+        for entry in house.doors.iter() {
+            items.push(item(entry, i, false, doors));
+            i = i.saturating_add(1);
+        }
+        let mut i: u32 = 0;
+        for entry in house.props.iter() {
+            items.push(item(entry, i, true, props));
+            i = i.saturating_add(1);
+        }
+        let first = Start {
+            position: Vec3::from_array(house.player_spawn.position),
+            yaw: yaw_toward(house.player_spawn.forward),
+        };
+        let second = Start {
+            position: Vec3::from_array(house.enemy_spawn.position),
+            yaw: yaw_toward(house.enemy_spawn.forward),
+        };
+        let mut rooms: Vec<Vec3> = Vec::new();
+        let middle = (first.position + second.position).scale(0.5);
+        rooms.push(middle);
+        for spawn in house.extra_spawns.iter() {
+            rooms.push(Vec3::from_array(spawn.position).scale(0.6) + middle.scale(0.4));
+        }
+        for slab in floors.as_slice() {
+            rooms.push(Vec3::new(slab.center.x(), top, slab.center.z()));
+        }
+        let mut camera: Vec<Bounds> = Vec::new();
+        camera.push(Bounds { low: Vec3::from_array(house.camera_main.low), high: Vec3::from_array(house.camera_main.high) });
+        for room in house.camera_extra.iter() {
+            camera.push(Bounds { low: Vec3::from_array(room.low), high: Vec3::from_array(room.high) });
+        }
+        HouseData { walls, floors, ground: house.garden_floor_y, items, first, second, rooms, camera }
+    }
+
+    /// A bare room of 10 m, for when there are no files.
+    pub fn bare() -> HouseData {
+        let mut walls: Vec<Obb> = Vec::new();
+        walls.push(Obb::axis_aligned(Vec3::new(0.0, 1.5, -5.1), Vec3::new(5.2, 1.5, 0.1)));
+        walls.push(Obb::axis_aligned(Vec3::new(0.0, 1.5, 5.1), Vec3::new(5.2, 1.5, 0.1)));
+        walls.push(Obb::axis_aligned(Vec3::new(-5.1, 1.5, 0.0), Vec3::new(0.1, 1.5, 5.2)));
+        walls.push(Obb::axis_aligned(Vec3::new(5.1, 1.5, 0.0), Vec3::new(0.1, 1.5, 5.2)));
+        let mut floors: Vec<Obb> = Vec::new();
+        floors.push(floor_slab(-5.0, -5.0, 5.0, 5.0, 0.0));
+        HouseData {
+            walls,
+            floors,
+            ground: -0.5,
+            items: Vec::new(),
+            rooms: Vec::new(),
+            camera: Vec::new(),
+            first: Start { position: Vec3::new(-3.0, 0.0, 0.0), yaw: 1.5707964 },
+            second: Start { position: Vec3::new(3.0, 0.0, 0.0), yaw: -1.5707964 },
+        }
+    }
+
+    /// The static world: floors and walls. Breakables place themselves.
+    pub fn world(&self) -> World {
+        let mut world = World::new();
+        world.set_ground(self.ground);
+        for &shape in self.floors.as_slice() {
+            let _ = world.add(shape);
+        }
+        for &shape in self.walls.as_slice() {
+            let _ = world.add(shape);
+        }
+        world
+    }
+}
+
+fn yaw_toward(forward: [f32; 3]) -> f32 {
+    rb_math::yaw_of(forward[0], forward[2])
+}

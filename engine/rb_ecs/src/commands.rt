@@ -1,0 +1,89 @@
+//! The deferred command queue. Commands run in the order they were queued. A command queued while
+//! another is applied (by a hook or an observer) runs right after that one, before the rest.
+
+use crate::component::{Bundle, Named};
+use crate::entity::{Entities, Entity};
+
+/// `S` is the world's enum of component values, `K` its enum of component names.
+#[derive(Drop)]
+pub enum Command<S: Drop, K: Copy + Drop> {
+    Insert(Entity, S),
+    Remove(Entity, K),
+    Despawn(Entity),
+    /// A custom command: an event, whose observers are the code.
+    Trigger(S),
+}
+
+/// Implemented by each event of a world, so that it can be queued.
+pub trait Queued<S: Drop>: Drop {
+    fn stored(self) -> S;
+}
+
+#[derive(Drop)]
+pub struct Commands<S: Drop, K: Copy + Drop> {
+    queue: Vec<Command<S, K>>,
+}
+
+impl<S: Drop, K: Copy + Drop> Commands<S, K> {
+    pub fn new() -> Commands<S, K> {
+        Commands { queue: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn push(&mut self, command: Command<S, K>)
+        ensures { self.new.queue ≡ self.old.queue ++ [ command ] }
+    {
+        self.queue.push(command);
+    }
+
+    /// Reserves an entity now; its components arrive when the queue is applied.
+    pub fn spawn_empty(&mut self, entities: &mut Entities) -> Entity {
+        match entities.alloc() {
+            Some(entity) => entity,
+            None => Entity::PLACEHOLDER,
+        }
+    }
+
+    /// Reserves an entity and queues its components.
+    pub fn spawn<W, B: Bundle<W, S, K>>(&mut self, entities: &mut Entities, bundle: B) -> Entity
+        panics_only_if { ⊤ }
+    {
+        let entity = self.spawn_empty(entities);
+        bundle.queue_into(self, entity);
+        entity
+    }
+
+    pub fn insert<W, B: Bundle<W, S, K>>(&mut self, entity: Entity, bundle: B)
+        panics_only_if { ⊤ }
+    {
+        bundle.queue_into(self, entity);
+    }
+
+    /// `commands.remove::<Velocity>(entity)`.
+    pub fn remove<T: Named<K>>(&mut self, entity: Entity)
+        panics_only_if { ⊤ }
+    {
+        self.queue.push(Command::Remove(entity, T::kind()));
+    }
+
+    /// Queues an event: its observers run when the queue is applied, with the world to themselves.
+    pub fn trigger<E: Queued<S>>(&mut self, event: E)
+        panics_only_if { ⊤ }
+    {
+        self.queue.push(Command::Trigger(event.stored()));
+    }
+
+    pub fn despawn(&mut self, entity: Entity) {
+        self.queue.push(Command::Despawn(entity));
+    }
+
+    /// Moves the queue on top of `stack`, so that popping `stack` gives the first queued first.
+    pub fn move_onto(&mut self, stack: &mut Vec<Command<S, K>>) {
+        while let Some(command) = self.queue.pop() {
+            stack.push(command);
+        }
+    }
+}

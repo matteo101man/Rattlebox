@@ -1,0 +1,19 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List, ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌, subst, sym
+
+-- The bits of a finite `f32` in [-1, 1].
+abbrev pub InRange : ℕ → Type 0
+InRange b = (b ≤ 1065353216) ⊎ ((2147483648 ≤ b) × (b ≤ 3212836864))
+
+abbrev pub AllInRange : List ℕ → Type 0
+AllInRange std.List.[] = Unit {0}
+AllInRange (x ∷ xs) = InRange x × AllInRange xs
+
+pub all-snoc : (xs : List ℕ) (x : ℕ) → AllInRange xs → InRange x → AllInRange (xs ++ (x ∷ std.List.[]))
+all-snoc std.List.[] x _ h = (h, tt)
+all-snoc (y ∷ ys) x (a, b) h = (a, all-snoc ys x b h)
+
+pub all-snoc-eq : (xs ys : List ℕ) (x : ℕ) → ys ≡ xs ++ (x ∷ std.List.[]) → AllInRange xs → InRange x → AllInRange ys
+all-snoc-eq xs ys x e h k = subst AllInRange (sym e) (all-snoc xs x h k)

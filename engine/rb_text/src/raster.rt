@@ -1,0 +1,343 @@
+//! Coverage bitmaps of glyphs: from strokes by their distance, from outlines by scanlines.
+
+use crate::num::{Real, plain, real, small};
+use crate::path::Segment;
+use std::vec::Vec;
+
+/// How a face draws the skeletons.
+#[derive(Clone, Copy)]
+pub struct Pen {
+    /// The stroke's width in units (100 to the em).
+    pub width: f32,
+    /// Below 1, level strokes are thinner than upright ones.
+    pub level: f32,
+    /// A brush: a slanted nib, pressure along the stroke and a ragged edge.
+    pub brush: bool,
+}
+
+/// A grey bitmap. `left` and `top` place its first pixel from the pen's point on the baseline, in pixels,
+/// with y down.
+#[derive(Drop)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub pixels: Vec<u8>,
+}
+
+pub const MOST_SIDE: u32 = 1024;
+
+fn empty() -> Bitmap {
+    Bitmap { width: 0, height: 0, left: 0, top: 0, pixels: Vec::new() }
+}
+
+fn floor_i(x: f32) -> i32 {
+    let f = x.floor();
+    if f > 100000.0 {
+        100000
+    } else if f < -100000.0 {
+        -100000
+    } else {
+        core::num::casts::FloatCast::cast(f)
+    }
+}
+
+/// Value noise on the integer grid, from 0 to 1.
+fn hash_noise(x: i32, y: i32) -> f32 {
+    let mut h = u32::from_le_bytes(x.to_le_bytes()).wrapping_mul(0x8da6_b343)
+        ^ u32::from_le_bytes(y.to_le_bytes()).wrapping_mul(0xd816_3841);
+    h = (h ^ (h >> 13)).wrapping_mul(0x85eb_ca6b);
+    plain(real(((h >> 16) & 0xffff) as f32) * real(1.0 / 65535.0))
+}
+
+fn smooth_noise(x: f32, y: f32) -> Real {
+    let ix = floor_i(x);
+    let iy = floor_i(y);
+    let fx = real(x) - real(small(ix));
+    let fy = real(y) - real(small(iy));
+    let a = real(hash_noise(ix, iy));
+    let b = real(hash_noise(ix.saturating_add(1), iy));
+    let c = real(hash_noise(ix, iy.saturating_add(1)));
+    let d = real(hash_noise(ix.saturating_add(1), iy.saturating_add(1)));
+    let top = a + (b - a) * fx;
+    let low = c + (d - c) * fx;
+    top + (low - top) * fy
+}
+
+/// Renders strokes at `size` pixels to the em.
+pub fn strokes(segments: &[Segment], pen: Pen, size: f32) -> Bitmap {
+    if segments.len() == 0 || !(size > 1.0) {
+        return empty();
+    }
+    let scale = real(size) * real(0.01);
+    let half = real(pen.width) * real(0.5);
+    let mut min_x: f32 = 10000.0;
+    let mut max_x: f32 = -10000.0;
+    let mut min_y: f32 = 10000.0;
+    let mut max_y: f32 = -10000.0;
+    for &s in segments {
+        let lx = if s.ax < s.bx { s.ax } else { s.bx };
+        let hx = if s.ax > s.bx { s.ax } else { s.bx };
+        let ly = if s.ay < s.by { s.ay } else { s.by };
+        let hy = if s.ay > s.by { s.ay } else { s.by };
+        if lx < min_x {
+            min_x = lx;
+        }
+        if hx > max_x {
+            max_x = hx;
+        }
+        if ly < min_y {
+            min_y = ly;
+        }
+        if hy > max_y {
+            max_y = hy;
+        }
+    }
+    let grow = plain(half * real(1.8) * scale + real(2.0));
+    let left = floor_i(plain(real(min_x) * scale - real(grow)));
+    let right = floor_i(plain(real(max_x) * scale + real(grow))).saturating_add(1);
+    let top = floor_i(plain(real(0.0) - real(max_y) * scale - real(grow)));
+    let bottom = floor_i(plain(real(0.0) - real(min_y) * scale + real(grow))).saturating_add(1);
+    let w = right.saturating_sub(left);
+    let h = bottom.saturating_sub(top);
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 {
+        return empty();
+    }
+    let width = w.unsigned_abs();
+    let height = h.unsigned_abs();
+    let count = (width as usize).saturating_mul(height as usize);
+    let mut pixels = vec![0u8; count];
+    let unit = plain(real(1.0) / scale);
+    for &s in segments {
+        // The box that this segment can touch.
+        let reach = plain(half * real(1.9) * scale + real(1.5));
+        let x0 = floor_i(plain(real(if s.ax < s.bx { s.ax } else { s.bx }) * scale - real(reach))).saturating_sub(left);
+        let x1 = floor_i(plain(real(if s.ax > s.bx { s.ax } else { s.bx }) * scale + real(reach))).saturating_sub(left);
+        let y0 = floor_i(plain(real(0.0) - real(if s.ay > s.by { s.ay } else { s.by }) * scale - real(reach)))
+            .saturating_sub(top);
+        let y1 = floor_i(plain(real(0.0) - real(if s.ay < s.by { s.ay } else { s.by }) * scale + real(reach)))
+            .saturating_sub(top);
+        let mut py = y0.max(0);
+        while py <= y1 && py < h {
+            let mut px = x0.max(0);
+            while px <= x1 && px < w {
+                // The pixel's centre in units, y up.
+                let ux = plain((real(small(left.saturating_add(px))) + real(0.5)) * real(unit));
+                let uy = plain((real(0.0) - (real(small(top.saturating_add(py))) + real(0.5))) * real(unit));
+                let value = cover(s, pen, ux, uy, scale);
+                let at = (py.unsigned_abs() as usize).saturating_mul(width as usize)
+                    .saturating_add(px.unsigned_abs() as usize);
+                if let Some(slot) = pixels.get_mut(at) {
+                    if value > *slot {
+                        *slot = value;
+                    }
+                }
+                px = px.saturating_add(1);
+            }
+            py = py.saturating_add(1);
+        }
+    }
+    Bitmap { width, height, left, top, pixels }
+}
+
+/// How much of the pixel at (x, y) one segment covers.
+fn cover(s: Segment, pen: Pen, x: f32, y: f32, scale: Real) -> u8 {
+    // The pen's space, in which the nib is round.
+    let (mut px, mut py) = (real(x), real(y));
+    let (mut ax, mut ay) = (real(s.ax), real(s.ay));
+    let (mut bx, mut by) = (real(s.bx), real(s.by));
+    if pen.brush {
+        // A nib held at 40 degrees, twice as long as it is wide.
+        let c = real(0.766);
+        let q = real(0.643);
+        let turn = |u: Real, v: Real| ((u * c + v * q) * real(0.78), (v * c - u * q) * real(1.45));
+        let p = turn(px, py);
+        let a = turn(ax, ay);
+        let b = turn(bx, by);
+        px = p.0;
+        py = p.1;
+        ax = a.0;
+        ay = a.1;
+        bx = b.0;
+        by = b.1;
+    } else {
+        let k = real(1.0) / real(pen.level);
+        py = py * k;
+        ay = ay * k;
+        by = by * k;
+    }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let squared = plain(dx * dx + dy * dy);
+    let mut t = real(0.0);
+    if squared > 0.000001 {
+        t = ((px - ax) * dx + (py - ay) * dy) / real(squared);
+        if plain(t) < 0.0 {
+            t = real(0.0);
+        }
+        if plain(t) > 1.0 {
+            t = real(1.0);
+        }
+    }
+    let ex = px - (ax + dx * t);
+    let ey = py - (ay + dy * t);
+    let distance = plain(ex * ex + ey * ey).sqrt();
+    let along = real(s.from) + (real(s.to) - real(s.from)) * t;
+    let mut radius = real(pen.width) * real(0.5);
+    if s.dot {
+        radius = radius * real(1.3);
+    } else if pen.brush {
+        if s.sweep {
+            // Heavy at the start, then out to a fine point.
+            let a = plain(along);
+            let rest = real(1.0) - along;
+            radius = radius * (real(0.12) + real(1.35) * real(plain(rest).sqrt()));
+            if a < 0.08 {
+                radius = radius * (real(0.8) + real(2.5) * along);
+            }
+        } else {
+            // Pressed at the start and the end, lighter between.
+            let m = along - real(0.55);
+            radius = radius * (real(0.9) + real(1.15) * m * m);
+            if plain(along) < 0.07 {
+                radius = radius * (real(0.75) + real(3.5) * along);
+            }
+        }
+    }
+    // Signed distance in pixels, negative inside.
+    let mut edge = (real(distance) - radius) * scale;
+    if pen.brush {
+        let grain = smooth_noise(plain(real(x) * real(0.55)), plain(real(y) * real(0.55)));
+        edge = edge + (grain - real(0.5)) * scale * real(2.2);
+    }
+    let value = real(0.5) - edge * real(if pen.brush { 0.85 } else { 1.0 });
+    let v = plain(value);
+    if v >= 1.0 {
+        255
+    } else if v > 0.0 {
+        let byte: u32 = core::num::casts::FloatCast::cast(plain(value * real(255.0)));
+        byte.min(255) as u8
+    } else {
+        0
+    }
+}
+
+/// An edge of an outline, in pixels with y down.
+#[derive(Clone, Copy)]
+pub struct Edge {
+    pub ax: f32,
+    pub ay: f32,
+    pub bx: f32,
+    pub by: f32,
+}
+
+/// Fills closed contours by the non-zero rule: 5 sample rows a pixel, exact along the row.
+pub fn fill(edges: &[Edge], left: i32, top: i32, width: u32, height: u32) -> Bitmap {
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return empty();
+    }
+    let w = width as usize;
+    let count = w.saturating_mul(height as usize);
+    let mut pixels = vec![0u8; count];
+    let mut row = vec![0.0f32; w];
+    let mut crossings: Vec<(f32, bool)> = Vec::new();
+    let mut y: u32 = 0;
+    while y < height {
+        let mut i: usize = 0;
+        while i < row.len() {
+            if let Some(v) = row.get_mut(i) {
+                *v = 0.0;
+            }
+            i = i.saturating_add(1);
+        }
+        let mut sample: u32 = 0;
+        while sample < 5 {
+            let line = plain(
+                real(small(top.saturating_add((y & 0xffff) as i32))) + (real((sample & 7) as f32) + real(0.5)) * real(0.2),
+            );
+            crossings.clear();
+            for &e in edges {
+                let down = e.ay <= line && e.by > line;
+                let up = e.by <= line && e.ay > line;
+                if down || up {
+                    let t = (real(line) - real(e.ay)) / (real(e.by) - real(e.ay));
+                    let x = plain(real(e.ax) + (real(e.bx) - real(e.ax)) * t - real(small(left)));
+                    insert_sorted(&mut crossings, x, down);
+                }
+            }
+            let mut winding: i32 = 0;
+            let mut start: f32 = 0.0;
+            for &(x, down) in crossings.as_slice() {
+                let before = winding;
+                winding = if down { winding.saturating_add(1) } else { winding.saturating_sub(1) };
+                if before == 0 && winding != 0 {
+                    start = x;
+                } else if before != 0 && winding == 0 {
+                    span(row.as_mut_slice(), start, x, 0.2);
+                }
+            }
+            sample = sample + 1;
+        }
+        let base = (y as usize).saturating_mul(w);
+        let mut x: usize = 0;
+        while x < w {
+            let v = match row.get(x) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            let byte: u32 = core::num::casts::FloatCast::cast(plain(real(v) * real(255.0) + real(0.5)));
+            if let Some(slot) = pixels.get_mut(base.saturating_add(x)) {
+                *slot = byte.min(255) as u8;
+            }
+            x = x.saturating_add(1);
+        }
+        y = y + 1;
+    }
+    Bitmap { width, height, left, top, pixels }
+}
+
+fn insert_sorted(list: &mut Vec<(f32, bool)>, x: f32, down: bool) {
+    list.push((x, down));
+    let mut i = list.len().saturating_sub(1);
+    while i > 0 {
+        let before = match list.get(i - 1) {
+            Some(&p) => p,
+            None => break,
+        };
+        if before.0 <= x {
+            break;
+        }
+        if let Some(slot) = list.get_mut(i) {
+            *slot = before;
+        }
+        i = i - 1;
+    }
+    if let Some(slot) = list.get_mut(i) {
+        *slot = (x, down);
+    }
+}
+
+/// Adds `weight` times the covered part of each pixel between `from` and `to`.
+fn span(row: &mut [f32], from: f32, to: f32, weight: f32) {
+    let end = small((row.len() & 0xffff) as i32);
+    let a = if from > 0.0 { from } else { 0.0 };
+    let b = if to < end { to } else { end };
+    if !(b > a) {
+        return;
+    }
+    let first = floor_i(a);
+    let last = floor_i(b);
+    let mut x = first;
+    while x <= last {
+        let low = if small(x) > a { small(x) } else { a };
+        let next = small(x.saturating_add(1));
+        let high = if next < b { next } else { b };
+        if x >= 0 && high > low {
+            if let Some(v) = row.get_mut(x.unsigned_abs() as usize) {
+                *v = plain(real(*v) + (real(high) - real(low)) * real(weight));
+            }
+        }
+        x = x.saturating_add(1);
+    }
+}

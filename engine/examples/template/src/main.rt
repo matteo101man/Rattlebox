@@ -1,0 +1,111 @@
+//! A starter game: move the box with W A S D or the arrows, and collect the balls.
+#![targets("x86_64-linux")]
+
+use rb::mesh::{cuboid, sphere};
+use rb::pbr::Light;
+use rb::random::Rng;
+use rb::{Affine, App, DefaultPlugins, Engine, Model, Quat, Sfx, Stage, Time, Vec3, has_engine, query, system, timed_world, world};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Position(pub Vec3);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Shape(pub Model);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Player;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ball;
+
+world! {
+    pub struct World {
+        components { position: Position, shape: Shape, player: Player, ball: Ball, }
+        resources { time: Time, engine: Engine, rng: Rng, score: u32, }
+        messages { }
+        events { }
+        hashed { }
+    }
+}
+timed_world!(World, time);
+has_engine!(World, engine);
+
+/// A place on the floor.
+fn somewhere(rng: &mut Rng) -> Vec3 {
+    rng.in_box(Vec3::new(-4.0, 0.3, -3.0), Vec3::new(4.0, 0.3, 2.0))
+}
+
+#[partial]
+#[unconfined]
+fn setup(world: &mut World) {
+    let block = world.engine.model(&cuboid(Vec3::new(0.6, 0.6, 0.6)), [0.2, 0.5, 0.9, 1.0], 0.5, 0.0);
+    let pearl = world.engine.model(&sphere(0.25, 24, 16), [0.9, 0.7, 0.2, 1.0], 0.3, 0.8);
+    let floor = world.engine.model(&cuboid(Vec3::new(10.0, 0.2, 8.0)), [0.3, 0.3, 0.35, 1.0], 0.9, 0.0);
+    let _ = world.spawn((Position(Vec3::new(0.0, -0.1, 0.0)), Shape(floor)));
+    let _ = world.spawn((Position(Vec3::new(0.0, 0.3, 0.0)), Shape(block), Player));
+    for _ in 0..6 {
+        let at = somewhere(&mut world.rng);
+        let _ = world.spawn((Position(at), Shape(pearl), Ball));
+    }
+    world.engine.camera.eye = Vec3::new(0.0, 6.0, 6.0);
+}
+
+/// -1, 0 or 1 from two pairs of keys.
+fn axis(world: &World, low: u32, low_arrow: u32, high: u32, high_arrow: u32) -> f32 {
+    let input = &world.engine.input;
+    if input.down(low) || input.down(low_arrow) {
+        -1.0
+    } else if input.down(high) || input.down(high_arrow) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn play(world: &mut World) {
+    let step = rb::math::scalar::mul(world.time.delta_secs(), 4.0);
+    // Letter keys have their character codes; the arrows are X11 key symbols.
+    let x = axis(world, 0x61, 0xff51, 0x64, 0xff53);
+    let z = axis(world, 0x77, 0xff52, 0x73, 0xff54);
+    let mut at = Vec3::zero();
+    query!(world, (entity, p: mut position) filter(with player) {
+        p.0 = p.0 + Vec3::new(x, 0.0, z).scale(step);
+        at = p.0;
+    });
+    let mut taken: u32 = 0;
+    query!(world, (entity, p: mut position) filter(with ball) {
+        if (p.0 - at).length() < 0.6 {
+            p.0 = somewhere(&mut world.rng);
+            taken = taken.saturating_add(1);
+        }
+    });
+    if taken > 0 {
+        world.score = world.score.saturating_add(taken);
+        world.engine.play(Sfx::Confirm);
+    }
+}
+
+fn draw(world: &mut World) {
+    world.engine.light(Light::point(Vec3::new(2.0, 5.0, 3.0), [1.0, 0.9, 0.75], 120.0, 30.0));
+    query!(world, (entity, p: ref position, s: ref shape) {
+        world.engine.draw(s.0, Affine::from_scale_rotation_translation(Vec3::splat(1.0), Quat::identity(), p.0));
+    });
+    let mut line = String::from("balls: ");
+    line.push_str(world.score.to_string().as_str());
+    world.engine.write(32, 56, 32, [255, 255, 255, 255], line.as_str());
+    if world.engine.input.pressed(rb::platform::KEY_ESCAPE) {
+        world.engine.quit = true;
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Some(engine) = Engine::open("template", 1280, 720) else { std::process::exit(1) };
+    let mut app = App::new(World::new(Time::new(), engine, Rng::new(7), 0));
+    DefaultPlugins.add_to(&mut app);
+    app.add_system(Stage::Startup, setup);
+    app.add(Stage::Update, system(play));
+    app.add(Stage::PostUpdate, system(draw));
+    rb::run(app);
+}

@@ -1,0 +1,27 @@
+//! The game's sound: a float mixer with voices and buses, and sounds and music made from code. No IO.
+//!
+//! - `Mixer` mixes blocks of 64 stereo frames at 48 kHz, eight samples at a time (`f32x8`).
+//! - `limit` turns a sample into bits that are a finite value in [-1, 1]; every output sample goes through it.
+//! - `synth` makes the effects, `music` makes and plays the score, `spatial` places a sound in the world.
+//!
+//! The mixer runs where the caller puts it; `rb_audio_device` puts it on the audio thread.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod clip;
+pub mod effects;
+pub mod limit;
+pub mod mixer;
+pub mod music;
+pub mod num;
+pub mod ring;
+pub mod spatial;
+pub mod stream;
+pub mod synth;
+
+pub use clip::{Bank, Clip};
+pub use mixer::{Bus, Command, Mixer, Play};
+
+#[cfg(test)]
+mod tests;

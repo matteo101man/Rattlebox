@@ -1,0 +1,260 @@
+//! Rays against boxes, spheres, capsules and triangles, and the ray under a pixel.
+//!
+//! A hit is the distance along the ray in units of the direction's length: the point is
+//! `origin + direction * t` with `t` at least 0. A ray that starts inside a solid hits at 0.
+//! `closest` is proved to give an index into its list.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod num;
+
+use num::{Real, plain, real};
+use rb_math::{Vec3, sin_cos};
+
+pub mod events;
+
+#[derive(Clone, Copy)]
+pub struct Ray {
+    pub origin: Vec3,
+    pub dir: Vec3,
+}
+
+type V = [Real; 3];
+
+#[inline(always)]
+#[never_panics]
+fn v(a: Vec3) -> V {
+    let a = a.0.to_array();
+    [real(a[0]), real(a[1]), real(a[2])]
+}
+
+#[inline(always)]
+#[never_panics]
+fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline(always)]
+#[never_panics]
+fn dot(a: V, b: V) -> Real {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline(always)]
+#[never_panics]
+fn cross(a: V, b: V) -> V {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The slab test on an axis-aligned box given from the ray's origin: `low` and `high` corners.
+fn slabs(dir: V, low: V, high: V) -> Option<f32> {
+    let mut near: f32 = 0.0;
+    let mut far: f32 = f32::INFINITY;
+    let mut i: usize = 0;
+    while i < 3 {
+        let d = plain(dir[i % 3]);
+        let a = plain(low[i % 3]);
+        let b = plain(high[i % 3]);
+        if d == 0.0 {
+            // Parallel to these two faces: inside them or never.
+            if !(a <= 0.0 && b >= 0.0) {
+                return None;
+            }
+        } else {
+            let t0 = plain(real(a) / real(d));
+            let t1 = plain(real(b) / real(d));
+            let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            if t0 > near {
+                near = t0;
+            }
+            if t1 < far {
+                far = t1;
+            }
+        }
+        i = i + 1;
+    }
+    if near <= far { Some(near) } else { None }
+}
+
+/// The box from `min` to `max` along the world's axes.
+pub fn ray_box(ray: Ray, min: Vec3, max: Vec3) -> Option<f32> {
+    let o = v(ray.origin);
+    slabs(v(ray.dir), sub(v(min), o), sub(v(max), o))
+}
+
+/// A turned box: its centre, three unit axes at right angles and the half size along each.
+pub fn ray_obb(ray: Ray, centre: Vec3, axes: [Vec3; 3], half: Vec3) -> Option<f32> {
+    let to = sub(v(centre), v(ray.origin));
+    let d = v(ray.dir);
+    let h = v(half);
+    let x = v(axes[0]);
+    let y = v(axes[1]);
+    let z = v(axes[2]);
+    // Into the box's frame.
+    let dir = [dot(d, x), dot(d, y), dot(d, z)];
+    let mid = [dot(to, x), dot(to, y), dot(to, z)];
+    let low = sub(mid, h);
+    let high = [mid[0] + h[0], mid[1] + h[1], mid[2] + h[2]];
+    slabs(dir, low, high)
+}
+
+/// The nearer root that is not behind the origin, of `a t^2 + 2 b t + c = 0`; 0 if the origin is inside.
+fn first_root(a: Real, b: Real, c: Real) -> Option<f32> {
+    if plain(c) <= 0.0 {
+        return Some(0.0);
+    }
+    let disc = plain(b * b - a * c);
+    if !(disc >= 0.0) || !(plain(a) > 0.0) {
+        return None;
+    }
+    let t = plain((real(0.0) - b - real(disc.sqrt())) / a);
+    if t >= 0.0 { Some(t) } else { None }
+}
+
+pub fn ray_sphere(ray: Ray, centre: Vec3, radius: f32) -> Option<f32> {
+    let m = sub(v(ray.origin), v(centre));
+    let d = v(ray.dir);
+    first_root(dot(d, d), dot(m, d), dot(m, m) - real(radius) * real(radius))
+}
+
+/// The capsule of all points within `radius` of the segment from `a` to `b`.
+pub fn ray_capsule(ray: Ray, a: Vec3, b: Vec3, radius: f32) -> Option<f32> {
+    let ends = nearer(ray_sphere(ray, a, radius), ray_sphere(ray, b, radius));
+    let axis = sub(v(b), v(a));
+    let long = dot(axis, axis);
+    if !(plain(long) > 0.0) {
+        return ends;
+    }
+    let m = sub(v(ray.origin), v(a));
+    let d = v(ray.dir);
+    // The parts across the axis, against an endless cylinder.
+    let md = dot(m, axis) / long;
+    let dd = dot(d, axis) / long;
+    let across_m = [m[0] - axis[0] * md, m[1] - axis[1] * md, m[2] - axis[2] * md];
+    let across_d = [d[0] - axis[0] * dd, d[1] - axis[1] * dd, d[2] - axis[2] * dd];
+    let side = first_root(
+        dot(across_d, across_d),
+        dot(across_m, across_d),
+        dot(across_m, across_m) - real(radius) * real(radius),
+    );
+    let side = match side {
+        Some(t) => {
+            // Only between the two ends.
+            let s = plain(md + dd * real(t));
+            if s >= 0.0 && s <= 1.0 { Some(t) } else { None }
+        }
+        None => None,
+    };
+    nearer(ends, side)
+}
+
+/// Either face of the triangle.
+pub fn ray_triangle(ray: Ray, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let d = v(ray.dir);
+    let e1 = sub(v(b), v(a));
+    let e2 = sub(v(c), v(a));
+    let p = cross(d, e2);
+    let det = plain(dot(e1, p));
+    if !(det.abs() > 0.000000001) {
+        return None;
+    }
+    let inv = real(1.0) / real(det);
+    let s = sub(v(ray.origin), v(a));
+    let u = plain(dot(s, p) * inv);
+    let q = cross(s, e1);
+    let w = plain(dot(d, q) * inv);
+    let t = plain(dot(e2, q) * inv);
+    if u >= 0.0 && w >= 0.0 && plain(real(u) + real(w)) <= 1.0 && t >= 0.0 { Some(t) } else { None }
+}
+
+pub fn nearer(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match a {
+        Some(x) => match b {
+            Some(y) => Some(if y < x { y } else { x }),
+            None => a,
+        },
+        None => b,
+    }
+}
+
+/// The index of the nearest hit, if anything was hit.
+pub fn closest(hits: &[Option<f32>]) -> Option<usize>
+    ensures inside { (d : ℕ) → result ≡ Some d → d < length hits.now }
+{
+    let mut best: Option<usize> = None;
+    let mut near: f32 = f32::INFINITY;
+    let mut i: usize = 0;
+    while i < hits.len()
+    {
+        if let Some(&Some(t)) = hits.get(i) {
+            if t < near {
+                near = t;
+                best = Some(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    match best {
+        Some(k) => if k < hits.len() { Some(k) } else { None },
+        None => None,
+    }
+}
+
+/// The ray from a camera through pixel (`px`, `py`) of a window, as `Mat4::look_at_rh` and
+/// `Mat4::perspective_rh` see it. `up` need not be at right angles to the view.
+pub fn camera_ray(eye: Vec3, target: Vec3, up: Vec3, fov_y: f32, width: f32, height: f32, px: f32, py: f32) -> Ray {
+    let forward = unit(sub(v(target), v(eye)));
+    let side = unit(cross(forward, v(up)));
+    let above = cross(side, forward);
+    let (s, c) = sin_cos(plain(real(fov_y) * real(0.5)));
+    let tan = real(s) / real(c);
+    let h = real(height);
+    let across = (real(px) * real(2.0) - real(width)) / h * tan;
+    let down = (h - real(py) * real(2.0)) / h * tan;
+    let d = unit([
+        forward[0] + side[0] * across + above[0] * down,
+        forward[1] + side[1] * across + above[1] * down,
+        forward[2] + side[2] * across + above[2] * down,
+    ]);
+    Ray { origin: eye, dir: Vec3::new(plain(d[0]), plain(d[1]), plain(d[2])) }
+}
+
+fn unit(a: V) -> V {
+    let n = plain(dot(a, a)).sqrt();
+    if n > 0.0 {
+        let k = real(1.0) / real(n);
+        [a[0] * k, a[1] * k, a[2] * k]
+    } else {
+        a
+    }
+}
+
+/// The nearest triangle of a mesh that the ray meets: how far, and the triangle's number. `indices` are
+/// threes into `positions`; a bad one skips its triangle.
+pub fn ray_mesh(ray: Ray, positions: &[Vec3], indices: &[u32]) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    let mut i: usize = 0;
+    while indices.len().saturating_sub(i) >= 3 {
+        let corner = |k: usize| -> Option<Vec3> {
+            let at = *indices.get(i.saturating_add(k))?;
+            positions.get(at as usize).copied()
+        };
+        if let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) {
+            if let Some(t) = ray_triangle(ray, a, b, c) {
+                let nearer = match best {
+                    Some((d, _)) => t < d,
+                    None => true,
+                };
+                if nearer {
+                    best = Some((t, i / 3));
+                }
+            }
+        }
+        i = i.saturating_add(3);
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests;

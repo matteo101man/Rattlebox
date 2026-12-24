@@ -1,0 +1,150 @@
+//! The game played by a script.
+
+use std::vec::Vec;
+
+use rb_ecs::AppWorld;
+use rb_input::event;
+use rb_input::Input;
+use rb_render::UiList;
+use rb_sprite::Canvas;
+use rb_text::Text;
+
+use crate::*;
+
+const FRAME: u64 = 16_666_667;
+
+fn tap(game: &mut Game, key: u32)
+    panics_only_if { ⊤ }
+{
+    game.frame(&[Input::Down(key)], FRAME);
+    game.frame(&[Input::Up(key)], FRAME);
+}
+
+/// Plays on by itself until the screen is no longer `Playing`, or for `most` frames; gives the frames.
+fn play_on(game: &mut Game, most: u32) -> u32
+    panics_only_if { ⊤ }
+{
+    let mut frame = 0u32;
+    while frame < most && matches!(game.screen(), Screen::Playing) {
+        let inputs = autoplay(&mut game.app.world, frame);
+        game.frame(inputs.as_slice(), FRAME);
+        frame = frame.saturating_add(1);
+    }
+    frame
+}
+
+#[test]
+fn menu_play_pause_and_back()
+    panics_only_if { ⊤ }
+{
+    let mut game = Game::new(960, 720);
+    game.frame(&[], FRAME);
+    assert!(matches!(game.screen(), Screen::Menu));
+    tap(&mut game, event::DOWN);
+    assert!(game.app.world.menu_row == 1);
+    tap(&mut game, event::UP);
+    tap(&mut game, event::ENTER);
+    assert!(matches!(game.screen(), Screen::Playing));
+    assert!(game.app.world.bricks_left() == 36 && game.app.world.lives == 3);
+    // Holding right moves the paddle to the wall and no further.
+    game.frame(&[Input::Down(event::RIGHT)], FRAME);
+    for _ in 0..90u32 {
+        game.frame(&[], FRAME);
+    }
+    game.frame(&[Input::Up(event::RIGHT)], FRAME);
+    assert!(game.app.world.paddle == 208.0);
+    // The mouse in the middle of the window brings it back.
+    game.frame(&[Input::Move(480, 600)], FRAME);
+    assert!(game.app.world.paddle == 0.0);
+    tap(&mut game, event::ESCAPE);
+    assert!(matches!(game.screen(), Screen::Paused));
+    let before = game.app.world.state_hash();
+    for _ in 0..30u32 {
+        game.frame(&[Input::Down(event::LEFT)], FRAME);
+    }
+    assert!(game.app.world.state_hash() == before && game.app.world.paddle == 0.0);
+    game.frame(&[Input::Up(event::LEFT)], FRAME);
+    tap(&mut game, 0x71);
+    assert!(matches!(game.screen(), Screen::Menu));
+    tap(&mut game, event::DOWN);
+    tap(&mut game, event::ENTER);
+    assert!(game.app.world.quit);
+}
+
+#[test]
+fn three_missed_balls_end_the_game()
+    panics_only_if { ⊤ }
+{
+    let mut game = Game::new(960, 720);
+    tap(&mut game, event::ENTER);
+    let mut frames = 0u32;
+    while frames < 4000 && matches!(game.screen(), Screen::Playing) {
+        // Launch, then keep the paddle far from where the ball comes down.
+        let key = if frames % 20 == 0 { Input::Down(event::SPACE) } else { Input::Up(event::SPACE) };
+        let x = match autoplay(&mut game.app.world, 1).len() {
+            _ => ball_x(&mut game.app.world),
+        };
+        game.frame(&[key, Input::Move(if x < 0.0 { 950 } else { 10 }, 0)], FRAME);
+        frames = frames.saturating_add(1);
+    }
+    assert!(matches!(game.screen(), Screen::Over));
+    assert!(game.app.world.lives == 0);
+}
+
+fn ball_x(world: &mut World) -> f32 {
+    let mut x = 0.0;
+    rb_ecs::query!(world, (entity, b: ref ball) {
+        x = b.at[0];
+    });
+    x
+}
+
+#[test]
+fn the_bot_clears_all_levels_the_same_way_twice()
+    panics_only_if { ⊤ }
+{
+    let mut hashes = [0u64; 2];
+    for run in 0..2usize {
+        let mut game = Game::new(960, 720);
+        tap(&mut game, event::ENTER);
+        for level in 0..3u32 {
+            let used = play_on(&mut game, 60_000);
+            assert!(used < 60_000);
+            assert!(matches!(game.screen(), Screen::Cleared));
+            assert!(game.app.world.level == level && game.app.world.bricks_left() == 0);
+            tap(&mut game, event::SPACE);
+            tap(&mut game, event::LEFT);
+        }
+        assert!(matches!(game.screen(), Screen::Won));
+        assert!(game.app.world.score > 3000 && game.app.world.best == game.app.world.score);
+        if let Some(h) = hashes.get_mut(run) {
+            *h = game.app.state_hash() ^ (game.app.world.score as u64);
+        }
+    }
+    assert!(hashes[0] == hashes[1]);
+}
+
+#[test]
+fn every_screen_draws()
+    panics_only_if { ⊤ }
+{
+    let mut game = Game::new(960, 720);
+    game.frame(&[], FRAME);
+    let mut text = Text::new(1024, 1024);
+    let mut canvas = Canvas::new();
+    let mut list = UiList::new();
+    draw(&mut game.app.world, &mut text, &mut canvas, &mut list);
+    // The floor of 180 tiles, the panel and the words.
+    assert!(list.len() > 240 && list.len() < 400);
+    tap(&mut game, event::ENTER);
+    draw(&mut game.app.world, &mut text, &mut canvas, &mut list);
+    // The floor, 36 bricks, the paddle, the ball and the words.
+    assert!(list.len() > 220 && list.len() < 300);
+    assert!(atlas_pixels().len() == 262144);
+    assert!(level_of(2) == 2 && level_of(3) == 0 && lose_life(0) == 0);
+    for level in 0..LEVELS {
+        for line in rows(level) {
+            assert!(line.len() == 12);
+        }
+    }
+}

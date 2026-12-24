@@ -1,0 +1,178 @@
+//! A spinning lit cube, drawn by rb_gpu_host into this program's window.
+//! Usage: pilot_gpu SOCKET [SECONDS [WIDTH HEIGHT [CAPTURE.ppm]]]. Escape ends it.
+//! With a path, the frame shown after one second is also written there.
+
+#![targets("x86_64-linux")]
+
+mod cube;
+mod ppm;
+
+use rb_gpu::command::{Bind, Draw, Pass, Texture};
+use rb_gpu::consts::*;
+use rb_gpu::encode;
+use rb_math::{Mat4, Quat, Vec3, Vec4};
+use rb_platform::{Clock, Event, KEY_ESCAPE, Window};
+use rb_render::Gpu;
+
+/// A decimal number, or `otherwise`.
+fn number(text: &[u8], otherwise: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut digits = false;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            value = value.saturating_mul(10).saturating_add((b.wrapping_sub(b'0')) as u64);
+            digits = true;
+        } else {
+            return otherwise;
+        }
+    }
+    if digits { value } else { otherwise }
+}
+
+/// A window's side, from 16 to 4096.
+fn side(value: u64) -> u16 {
+    if value < 16 { 16 } else if value > 4096 { 4096 } else { (value & 0x1fff) as u16 }
+}
+
+#[partial]
+#[unconfined]
+fn fail(why: &str) -> ! {
+    eprintln!("pilot_gpu: {}", why);
+    std::process::exit(1);
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let path = match arguments.next_bytes() {
+        Some(bytes) => match core::str::from_utf8(bytes) {
+            Ok(path) => path,
+            Err(_) => fail("the path isn't UTF-8"),
+        },
+        None => fail("usage: pilot_gpu SOCKET [SECONDS]"),
+    };
+    let seconds = match arguments.next_bytes() {
+        Some(text) => number(text, 10),
+        None => 10,
+    };
+
+    let width = match arguments.next_bytes() {
+        Some(text) => side(number(text, 1280)),
+        None => 1280,
+    };
+    let height = match arguments.next_bytes() {
+        Some(text) => side(number(text, 720)),
+        None => 720,
+    };
+    let mut capture_to = match arguments.next_bytes() {
+        Some(bytes) => match core::str::from_utf8(bytes) {
+            Ok(path) => Some(path),
+            Err(_) => fail("the capture path isn't UTF-8"),
+        },
+        None => None,
+    };
+
+    let mut window = match Window::open(width, height, b"Rattlebox GPU pilot") {
+        Ok(window) => window,
+        Err(_) => fail("no window"),
+    };
+    let mut gpu = match Gpu::connect(path) {
+        Some(gpu) => gpu,
+        None => fail("no host"),
+    };
+    if !gpu.open(window.id(), u32::from(width), u32::from(height)) {
+        fail("the host didn't open");
+    }
+
+    let (mesh, texture, pipeline, frame) = (gpu.id(), gpu.id(), gpu.id(), gpu.id());
+    let vertices = cube::vertices();
+    let indices = cube::indices();
+    let pixels = cube::checker();
+    encode::mesh(&mut gpu.out, mesh, STATIC_VERTEX, vertices.as_slice(), indices.as_slice());
+    encode::texture(&mut gpu.out, Texture {
+        id: texture,
+        format: FORMAT_RGBA8,
+        flags: TEXTURE_NEAREST,
+        width: 8,
+        height: 8,
+        pixels: pixels.as_slice(),
+    });
+    encode::pipeline(
+        &mut gpu.out,
+        pipeline,
+        CULL_BACK | DEPTH_TEST | DEPTH_WRITE,
+        cube::VERTEX_SHADER,
+        cube::FRAGMENT_SHADER,
+    );
+    encode::buffer(&mut gpu.out, frame, 144);
+    gpu.flush();
+
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 1.5, 4.0), Vec3::zero(), Vec3::new(0.0, 1.0, 0.0));
+    let aspect = rb_lanes::plain(rb_lanes::real(f32::from(width)) / rb_lanes::real(f32::from(height)));
+    let projection = Mat4::perspective_rh(1.0, aspect, 0.1, 100.0);
+    let camera = projection * view;
+    let axis = Vec3::new(0.3, 1.0, 0.2).normalize();
+    let light = Vec4::new(0.4, 0.8, 0.45, 0.0);
+
+    let clock = Clock::start();
+    let limit = seconds.saturating_mul(1_000_000);
+    let mut frames: u64 = 0;
+    let mut open = true;
+    while open && gpu.alive && clock.micros() < limit {
+        for &event in window.poll().as_slice() {
+            match event {
+                Event::KeyDown(key) => {
+                    if key == KEY_ESCAPE {
+                        open = false;
+                    }
+                }
+                Event::Close => open = false,
+                _ => {}
+            }
+        }
+        // One radian a second, and back to 0 after 6283 ms.
+        let millis = ((clock.micros() / 1000 % 6283) & 0x1fff) as u16;
+        let angle = rb_lanes::plain(rb_lanes::real(f32::from(millis)) * rb_lanes::real(0.001));
+        let model = Mat4::from_quat(Quat::from_axis_angle(axis, angle));
+        let mut uniforms = Vec::new();
+        cube::put_matrix(&mut uniforms, camera * model);
+        cube::put_matrix(&mut uniforms, model);
+        cube::put_lanes(&mut uniforms, light.0);
+
+        encode::write_buffer(&mut gpu.out, frame, 0, uniforms.as_slice());
+        encode::begin_pass(&mut gpu.out, Pass {
+            flags: PASS_SCREEN | PASS_CLEAR_COLOR | PASS_CLEAR_DEPTH,
+            color: 0,
+            depth: 0,
+            color_layer: 0,
+            depth_layer: 0,
+            clear: [0.05f32.to_bits(), 0.08f32.to_bits(), 0.12f32.to_bits(), 1.0f32.to_bits()],
+        });
+        encode::bind_buffer(&mut gpu.out, Bind { kind: UNIFORM, point: 0, id: frame, offset: 0, size: 144 });
+        encode::bind_texture(&mut gpu.out, 0, texture);
+        encode::draw(&mut gpu.out, Draw { pipeline, mesh, first: 0, count: 36, instances: 1, base_instance: 0 });
+
+        let capture = if clock.micros() >= 1_000_000 { capture_to } else { None };
+        match capture {
+            Some(to) => {
+                let pixels = gpu.present_and_capture();
+                if std::fs::write(to, ppm::from_rgba(pixels.as_slice(), width, height)).is_err() {
+                    fail("can't write the capture");
+                }
+                capture_to = None;
+            }
+            None => gpu.present(),
+        }
+        frames = frames.saturating_add(1);
+    }
+    gpu.finish();
+    let total = clock.micros();
+    let tenths = frames.saturating_mul(10_000_000).checked_div(total).unwrap_or(0);
+    let each = total.checked_div(frames).unwrap_or(0);
+    println!("frames {}  fps {}.{}  frame {} us", frames, tenths / 10, tenths % 10, each);
+    if gpu.errors > 0 {
+        fail("the host reported errors");
+    }
+}

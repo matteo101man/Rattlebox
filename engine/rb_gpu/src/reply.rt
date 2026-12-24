@@ -1,0 +1,50 @@
+//! What the host sends back.
+
+use crate::consts::{HEAD, MAX_PAYLOAD};
+use crate::command::word;
+
+pub const HELLO: u32 = 1;
+pub const FRAME: u32 = 2;
+pub const PIXELS: u32 = 3;
+pub const ERROR: u32 = 4;
+
+/// Why the host refused or failed. The codes of `ERROR`.
+pub const ERROR_REFUSED: u32 = 1;
+pub const ERROR_DECODE: u32 = 2;
+pub const ERROR_CONTEXT: u32 = 3;
+pub const ERROR_SHADER: u32 = 4;
+pub const ERROR_GL: u32 = 5;
+pub const ERROR_RESOURCE: u32 = 6;
+
+#[derive(Clone, Copy)]
+pub enum Reply<'a> {
+    /// The renderer's name, after `Open`.
+    Hello(&'a [u8]),
+    /// After each `Present`: records of 12 bytes, a timer's slot and its nanoseconds in two words,
+    /// low first. They are of a frame up to 3 before this one.
+    Frame(&'a [u8]),
+    /// The width, the height and RGBA bytes, the bottom row first.
+    Pixels(u32, u32, &'a [u8]),
+    /// A code, the opcode of the command (or 0), its number from the start (or 0), and a text.
+    Error(u32, u32, u32, &'a [u8]),
+}
+
+/// The reply at the start and how many bytes it took, or nothing when the bytes end early or are no reply.
+#[never_panics]
+pub fn decode_reply<'a>(bytes: &'a [u8]) -> Option<(Reply<'a>, usize)> {
+    let kind = word(bytes, 0)?;
+    let length = word(bytes, 4)? as usize;
+    if length > MAX_PAYLOAD {
+        return None;
+    }
+    let end = length.saturating_add(HEAD);
+    let p = bytes.get(HEAD..end)?;
+    let reply = match kind {
+        HELLO => Reply::Hello(p),
+        FRAME => Reply::Frame(p),
+        PIXELS => Reply::Pixels(word(p, 0)?, word(p, 4)?, p.get(8..)?),
+        ERROR => Reply::Error(word(p, 0)?, word(p, 4)?, word(p, 8)?, p.get(12..)?),
+        _ => return None,
+    };
+    Some((reply, end))
+}

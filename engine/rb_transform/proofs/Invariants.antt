@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_transform.crate.given use propagate-push_all-given
+from Rattle.rb_transform.specs use paired
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌
+
+abbrev pub propagate-push_all {𝓁} : propagate-push_all-given {𝓁, _}
+propagate-push_all = record {
+  loop-child = λ now. now.stack.old ++ paired now.global now.child-iterator ≡ now.args.stack.old ++ paired now.global now.list.now;
+}

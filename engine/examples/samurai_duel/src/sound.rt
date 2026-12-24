@@ -1,0 +1,92 @@
+//! The game's sound: `rb_duel_audio` directs, and this hands it the duel's moments.
+
+use rb_audio::spatial::Listener;
+use rb_audio::{Bank, Bus, Command, Mixer, Play};
+use rb_audio_device::Speaker;
+use rb_duel::SceneKind;
+use rb_duel_audio::{Director, Event, Frame, Kind, Library};
+use rb_math::Vec3;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Sound {
+    speaker: Speaker,
+    director: Director,
+    click: u32,
+    confirm: u32,
+}
+
+/// Every effect and the score are made in code; this takes a second or two.
+#[partial]
+#[unconfined]
+pub fn open() -> Sound {
+    let mut bank = Bank::new();
+    let library = Library::new(&mut bank);
+    let click = library.effects.click;
+    let confirm = library.effects.confirm;
+    let score = rb_audio::music::compose(&mut bank);
+    let mut mixer = Mixer::new(bank);
+    mixer.score = score;
+    let speaker = Speaker::start(mixer);
+    Sound { speaker, director: Director::new(library, 7), click, confirm }
+}
+
+pub fn kind(kind: SceneKind) -> Kind {
+    match kind {
+        SceneKind::RoundStart => Kind::RoundStart,
+        SceneKind::Draw => Kind::Draw,
+        SceneKind::Swing => Kind::Swing,
+        SceneKind::Tell => Kind::Tell,
+        SceneKind::Hit => Kind::Hit,
+        SceneKind::Death => Kind::Death,
+        SceneKind::Block => Kind::Block,
+        SceneKind::Parry => Kind::Parry,
+        SceneKind::GuardBreak => Kind::GuardBreak,
+        SceneKind::Lock => Kind::Lock,
+        SceneKind::LockBroken => Kind::LockBroken,
+        SceneKind::WallStrike => Kind::WallStrike,
+        SceneKind::Cut => Kind::Cut,
+        SceneKind::Break => Kind::Break,
+        SceneKind::Crash => Kind::Crash,
+        SceneKind::BodyFall => Kind::BodyFall,
+        SceneKind::FinalBlow => Kind::FinalBlow,
+        SceneKind::RoundEnd => Kind::RoundEnd,
+        SceneKind::MatchEnd => Kind::MatchEnd,
+    }
+}
+
+impl Sound {
+    /// Volumes from 0 to 1.
+    pub fn volumes(&mut self, master: f32, music: f32, effects: f32) {
+        self.speaker.send(Command::Master(master));
+        self.speaker.send(Command::Volume(Bus::Music, music));
+        self.speaker.send(Command::Volume(Bus::Sfx, effects));
+        self.speaker.send(Command::Volume(Bus::Ui, effects));
+    }
+
+    pub fn muffle(&mut self, cutoff: f32) {
+        self.speaker.send(Command::Muffle(cutoff));
+    }
+
+    pub fn click(&mut self, confirm: bool) {
+        let clip = if confirm { self.confirm } else { self.click };
+        let _voice = self.speaker.play(Play::new(clip, Bus::Ui));
+    }
+
+    /// One frame of the duel, with what happened in it.
+    #[partial]
+    #[unconfined]
+    pub fn frame(&mut self, frame: Frame, events: &Vec<Event>) {
+        let mut commands: Vec<Command> = Vec::new();
+        self.director.update(frame, events.as_slice(), &mut commands);
+        for &command in commands.as_slice() {
+            self.speaker.send(command);
+        }
+    }
+}
+
+pub fn listener(eye: Vec3, target: Vec3) -> Listener {
+    let look = (target - eye).normalize();
+    let right = look.cross(Vec3::new(0.0, 1.0, 0.0)).normalize();
+    Listener { position: eye, right }
+}

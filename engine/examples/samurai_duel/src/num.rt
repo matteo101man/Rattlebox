@@ -1,0 +1,80 @@
+//! Small helpers: float arithmetic on lanes and interpolation.
+
+use core::simd::prelude::*;
+use rb_math::{Affine, Vec3};
+pub use rb_math::scalar::{abs, add, clamp, div, lerp, mul, neg, of_u32, sub, to_u32};
+
+pub fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a + (b - a).scale(t)
+}
+
+pub fn mix_affine(a: Affine, b: Affine, t: f32) -> Affine {
+    Affine {
+        x: mix(a.x, b.x, t),
+        y: mix(a.y, b.y, t),
+        z: mix(a.z, b.z, t),
+        translation: mix(a.translation, b.translation, t),
+    }
+}
+
+pub fn mix_matrix(a: &[f32; 16], b: &[f32; 16], t: f32) -> rb_math::Mat4 {
+    let k = f32x4::splat(t);
+    let lane = |m: &[f32; 16], i: usize| -> f32x4 {
+        match i {
+            0 => f32x4::from_array([m[0], m[1], m[2], m[3]]),
+            1 => f32x4::from_array([m[4], m[5], m[6], m[7]]),
+            2 => f32x4::from_array([m[8], m[9], m[10], m[11]]),
+            _ => f32x4::from_array([m[12], m[13], m[14], m[15]]),
+        }
+    };
+    let one = |i: usize| -> f32x4 {
+        let from = lane(a, i);
+        from + (lane(b, i) - from) * k
+    };
+    rb_math::Mat4 { x: one(0), y: one(1), z: one(2), w: one(3) }
+}
+
+/// The angle brought into -pi to pi.
+pub fn wrap(angle: f32) -> f32 {
+    let (s, c) = rb_math::sin_cos(angle);
+    rb_math::yaw_of(s, c)
+}
+
+/// The direction of a yaw on the ground.
+pub fn heading(yaw: f32) -> Vec3 {
+    let (s, c) = rb_math::sin_cos(yaw);
+    Vec3::new(s, 0.0, c)
+}
+
+/// The next of a small random sequence, and a value from 0 to 1.
+pub fn random(seed: &mut u32) -> f32 {
+    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+    mul(of_u32((*seed >> 8) & 0xffff), 1.0 / 65535.0)
+}
+
+/// From -1 to 1.
+pub fn spread(seed: &mut u32) -> f32 {
+    sub(mul(random(seed), 2.0), 1.0)
+}
+
+pub fn scatter(seed: &mut u32) -> Vec3 {
+    let x = spread(seed);
+    let y = spread(seed);
+    let z = spread(seed);
+    Vec3::new(x, y, z)
+}
+
+/// The player's side of a blade lock, of 1000, from the two counts of presses; four ahead is all of it.
+pub fn lock_share(mine: u32, theirs: u32) -> u32
+    ensures bounded { result ≤ 1000 }
+{
+    let ahead = mine.min(4).saturating_add(4).saturating_sub(theirs.min(4));
+    ahead.saturating_mul(125).min(1000)
+}
+
+/// A small signed count as a float.
+pub fn real_of(n: i32) -> f32 {
+    let n = n.max(-4000).min(4000);
+    let size = of_u32(n.unsigned_abs());
+    if n < 0 { neg(size) } else { size }
+}

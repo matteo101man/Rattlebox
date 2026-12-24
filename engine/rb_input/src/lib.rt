@@ -1,0 +1,26 @@
+//! Keys and mouse for each frame, an action map with rebinding, a buffer for combat presses, a text field,
+//! and recording and replay. No IO and no clock: the same inputs always give the same state.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod actions;
+pub mod buffer;
+pub mod event;
+pub mod gamepad;
+pub mod record;
+pub mod state;
+pub mod text;
+pub mod touch;
+
+pub use actions::ActionMap;
+pub use buffer::PressBuffer;
+pub use event::Input;
+pub use gamepad::Gamepad;
+pub use record::{Recording, Replay};
+pub use state::InputState;
+pub use text::TextField;
+pub use touch::{TouchPhase, Touches};
+
+#[cfg(test)]
+mod tests;

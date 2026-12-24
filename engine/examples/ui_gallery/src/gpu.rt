@@ -1,0 +1,124 @@
+//! The list on the GPU, through `rb_gpu_host`: the UI pass of `rb_post`, the glyph atlas as texture 1 and a
+//! backdrop as texture 2. A game that has the whole renderer passes its `UiList` to that instead, and only
+//! needs the atlas uploads here.
+
+use rb_gpu::consts::{PASS_CLEAR_COLOR, PASS_SCREEN};
+use rb_gpu::{Pass, encode};
+use rb_post::UiPass;
+use rb_render::{Gpu, UiList};
+use rb_text::Text;
+use rb_ui::soft::Texture;
+use rb_ui::{ATLAS_TEXTURE, atlas_rows};
+use std::vec::Vec;
+
+pub const BACKDROP: u32 = 2;
+
+#[derive(Drop)]
+pub struct Screen {
+    pub gpu: Gpu,
+    ui: UiPass,
+    atlas_made: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Screen {
+    /// Connects to the host's socket and opens the X11 window there.
+    #[partial]
+    #[unconfined]
+    pub fn open(socket: &str, window: u32, width: u32, height: u32) -> Option<Screen> {
+        let mut gpu = Gpu::connect(socket)?;
+        if !gpu.open(window, width, height) {
+            return None;
+        }
+        let ui = UiPass::new(&mut gpu);
+        Some(Screen { gpu, ui, atlas_made: false, width, height })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn texture(&mut self, handle: u32, texture: &Texture) {
+        self.ui.texture(&mut self.gpu, handle, texture.width, texture.height, texture.pixels.as_slice());
+    }
+
+    /// Sends the atlas rows that are new, and draws the list on a black screen. `present` comes after.
+    #[partial]
+    #[unconfined]
+    pub fn draw(&mut self, text: &mut Text, list: &UiList) {
+        if let Some((from, rows)) = text.atlas.take_dirty() {
+            let width = text.atlas.width;
+            if self.atlas_made {
+                let pixels = atlas_rows(text, from, rows);
+                self.ui.update(&mut self.gpu, ATLAS_TEXTURE, 0, from, width, rows, pixels.as_slice());
+            } else {
+                let height = text.atlas.height;
+                let pixels = atlas_rows(text, 0, height);
+                self.ui.texture(&mut self.gpu, ATLAS_TEXTURE, width, height, pixels.as_slice());
+                self.atlas_made = true;
+            }
+        }
+        let pass = Pass { flags: PASS_SCREEN | PASS_CLEAR_COLOR, color: 0, depth: 0, color_layer: 0, depth_layer: 0, clear: [0; 4] };
+        encode::begin_pass(&mut self.gpu.out, pass);
+        self.ui.draw(&mut self.gpu, list, self.width, self.height);
+    }
+}
+
+/// How far a capture of the GPU's (RGBA, bottom row first) is from the software frame: the mean difference of
+/// a channel in 1/1000 of a step, and the share of pixels in 1/1000 that differ by more than 16 steps.
+pub fn difference(capture: &[u8], frame: &[u32], width: u32, height: u32) -> (u64, u64) {
+    let mut total: u64 = 0;
+    let mut far: u64 = 0;
+    let count = (width as u64).saturating_mul(height as u64);
+    let mut y: u32 = 0;
+    while y < height {
+        let mut x: u32 = 0;
+        while x < width {
+            let soft = match frame.get((y as usize).saturating_mul(width as usize).saturating_add(x as usize)) {
+                Some(&p) => p,
+                None => 0,
+            };
+            let row = height.saturating_sub(1).saturating_sub(y);
+            let at = (row as usize).saturating_mul(width as usize).saturating_add(x as usize).saturating_mul(4);
+            let one = |c: usize, shift: u32| -> u32 {
+                let g = match capture.get(at.saturating_add(c)) {
+                    Some(&v) => v as u32,
+                    None => 0,
+                };
+                g.abs_diff((soft >> (shift & 31)) & 255)
+            };
+            let r = one(0, 16);
+            let g = one(1, 8);
+            let b = one(2, 0);
+            total = total.saturating_add(r.saturating_add(g).saturating_add(b) as u64);
+            if r > 16 || g > 16 || b > 16 {
+                far = far.saturating_add(1);
+            }
+            x = x.saturating_add(1);
+        }
+        y = y.saturating_add(1);
+    }
+    let n = count.max(1);
+    (total.saturating_mul(1000) / n.saturating_mul(3), far.saturating_mul(1000) / n)
+}
+
+/// The capture as RGBA rows from the top.
+pub fn upright(capture: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let stride = (width as usize).saturating_mul(4);
+    let mut y: u32 = 0;
+    while y < height {
+        let row = height.saturating_sub(1).saturating_sub(y);
+        let from = (row as usize).saturating_mul(stride);
+        let mut i: usize = 0;
+        while i < stride {
+            let v = match capture.get(from.saturating_add(i)) {
+                Some(&v) => v,
+                None => 0,
+            };
+            out.push(if i % 4 == 3 { 255 } else { v });
+            i = i.saturating_add(1);
+        }
+        y = y.saturating_add(1);
+    }
+    out
+}

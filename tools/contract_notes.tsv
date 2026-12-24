@@ -1,0 +1,163 @@
+# file	function	what it says	what it does not say	mutant that the build refused (docs/evidence/CRATE.md), or -
+rb_anim/src/animator.rt	play	After the call, the current state is the given state.	It says nothing about the fade or the pose.	removed `self.current = state`
+rb_app/src/time.rt	take_fixed_step	A step that is taken lowers the stored surplus of time.	It does not say by how much, or how many steps run.	-
+rb_app/src/time.rt	clamp_delta	A frame counts for 250 ms at most. A shorter frame is not changed.	It says nothing about virtual time or pause.	removed the upper limit
+rb_app/src/timer.rt	tick	A timer never passes its duration, and the duration does not change. A stopwatch never goes back.	It does not say when a timer reports that it finished.	a one-shot timer runs past its duration
+rb_asset/src/model.rt	load_glb	A model that loads obeys `ValidModel`: all indices and references are in range.	It does not say that the model matches the file. Vertex joint numbers and key counts are checked, not proved.	see the validate rows
+rb_asset/src/validate.rt	below	`true` means that all indices are below the bound.	`false` promises nothing.	-
+rb_asset/src/validate.rt	fits	`true` means that the optional index is below the bound.	`false` promises nothing.	-
+rb_asset/src/validate.rt	parts	`true` means that each part names a material that exists.	It says nothing about the index ranges of parts.	-
+rb_asset/src/validate.rt	mesh	`true` means that indices and materials are in range, and skin data is complete or absent.	It says nothing about the values of positions or normals.	dropped the index check
+rb_asset/src/validate.rt	meshes	`true` means that each mesh passes the mesh check.	`false` promises nothing.	-
+rb_asset/src/validate.rt	nodes	`true` means that parents come first, and mesh and skin references exist.	It says nothing about transforms.	weakened the parent check
+rb_asset/src/validate.rt	skins	`true` means that joints are nodes and each joint has one matrix.	It says nothing about matrix values.	-
+rb_asset/src/validate.rt	materials	`true` means that texture references name images that exist.	It says nothing about factors.	-
+rb_asset/src/validate.rt	tracks	`true` means that each track names a node that exists.	It says nothing about key times or values.	`>=` to `>` in the node check
+rb_asset/src/validate.rt	clips	`true` means that all tracks of all clips pass the track check.	It says nothing about clip duration.	-
+rb_asset/src/validate.rt	images	`true` means that each image has width x height x 4 bytes.	It says nothing about pixel values.	-
+rb_asset/src/validate.rt	model	`true` means that the whole model obeys `ValidModel`.	`false` promises nothing. It does not say which part failed.	-
+rb_audio/src/limit.rt	safe_bits	The result is the bits of a number in [-1, 1], for all inputs.	It does not say that the number is near the input.	moved the upper limit one step
+rb_audio/src/limit.rt	push_limited	If the output was in range before, it stays in range.	It says nothing about the count or order of samples.	-
+rb_audio/src/mixer.rt	render	If the output was in range before, it stays in range.	It says nothing about the mix, the length or the timing.	-
+rb_audio/src/ring.rt	wrap_index	With a capacity above zero, the result is below the capacity.	It does not say which slot the result is.	-
+rb_bounds/src/lib.rt	from_points	No points give no box. One point or more gives a box.	It does not say that the box contains the points.	returned `None` for points
+rb_codec/src/hdr.rt	decode	A decoded image has width x height x 3 values.	It does not say that the values are correct.	-
+rb_codec/src/jpeg/pixels.rt	assemble	A result has width x height x 4 bytes.	It does not say that the pixels are correct.	-
+rb_codec/src/jpeg.rt	decode	A result has width x height x 4 bytes.	It does not say that the pixels match the file.	-
+rb_codec/src/png.rt	channels	The result is 1, 2, 3 or 4.	It does not say that the number is right for the color type.	-
+rb_codec/src/png.rt	decode	A result has width x height x 4 bytes.	It does not say that the pixels match the file.	size computed with 3 bytes
+rb_codec/src/png.rt	decode16	A result has width x height x 4 values.	It does not say that the values match the file.	-
+rb_codec/src/vorbis.rt	decode	A sound has 1 to 8 channels.	It says nothing about the samples or their count.	-
+rb_codec/src/wav.rt	layout	A layout has 1 to 8 channels.	It does not say that the data range is in the file.	-
+rb_codec/src/wav.rt	decode	A sound has 1 to 8 channels.	It says nothing about the samples.	-
+rb_codec/src/zlib.rt	inflate_exact	A result has the requested length and equals the output of the reference decoder.	A failure promises nothing. The reference decoder is part of the statement.	removed the length check
+rb_codec/src/zlib.rt	deflate	The reference decoder gives the input back from the result.	It says nothing about the size of the result.	-
+rb_color/src/lib.rt	lut	The table has 32 x 32 x 32 entries of 4 bytes.	It says nothing about the colors.	removed one byte of each entry
+rb_combat/src/fighter.rt	enter	A change of action does not change health.	It does not say that the action is permitted.	-
+rb_combat/src/fighter.rt	start	The start of an attack does not change health.	It says nothing about stamina.	-
+rb_combat/src/fighter.rt	striking	A fighter with no health never strikes.	It does not say when a live fighter strikes.	removed the alive test
+rb_combat/src/fighter.rt	choose	The choice of an action does not change health.	It says nothing about which action is chosen.	-
+rb_combat/src/fighter.rt	step	A dead fighter does not act or begin. A step does not change health.	It says nothing about movement or posture.	the dead branch acts
+rb_combat/src/vitals.rt	alive	No health means not alive.	It does not say that health above zero means alive.	-
+rb_combat/src/vitals.rt	recover	Recovery does not change health.	It says nothing about the recovered amounts.	-
+rb_combat/src/vitals.rt	strain	Strain does not change health.	It says nothing about when posture breaks.	-
+rb_combat/src/vitals.rt	wound	A wound never raises health.	It does not say how much health is lost.	-
+rb_combat/src/vitals.rt	land	A hit never raises health. One swing harms once. A dead attacker does no harm. A guard stops a frontal blockable blow.	It says nothing about posture damage or the reported outcome in all cases.	removed `swing.done`; removed the dead-attacker test; a guard lets damage through
+rb_curve/src/spline.rt	locate	With one segment or more, the segment index is in range.	It does not say that the segment is the correct one.	returned `count` past the end
+rb_destruct/src/durability.rt	take	Health never rises. A repeated swing does no damage.	It does not say when an object breaks.	removed the `last_swing` test
+rb_destruct/src/durability.rt	destroy	Health does not rise.	It does not say that health becomes zero.	-
+rb_dev/src/lib.rt	bar	A bar is not higher than the graph.	It says nothing about the scale.	bar one above the height
+rb_duel/src/scene.rt	score	Scores never fall. A round gives no point to the loser. A draw gives no point.	It does not say that the winner gets exactly one point.	point given to the other side
+rb_duel_audio/src/director.rt	choose	The choice is in range, and differs from the last one if possible.	It does not say that the choices are random or even.	-
+rb_duel_audio/src/director.rt	music_level	The level is 1000 at most.	It says nothing about which level applies to a phase.	-
+rb_duel_ui/src/backdrop.rt	noise	The value is 255 at most.	It says nothing about the pattern.	-
+rb_duel_ui/src/front.rt	fade_alpha	The alpha is 1000 at most.	It does not say that the alpha rises with age.	changed the factor
+rb_duel_ui/src/model.rt	next_screen	Four commands lead to their screens.	It says nothing about the other commands.	`Back` stays on the screen
+rb_duel_ui/src/model.rt	callout_alpha	The alpha is 1000 at most.	It says nothing about the fade shape.	removed the limit
+rb_duel_ui/src/model.rt	hint_alpha	The alpha is 1000 at most.	It says nothing about the fade shape.	-
+rb_ecs/src/commands.rt	push	A command goes to the end of the queue.	It does not say that the world applies the commands in that order. A test checks that.	-
+rb_ecs/src/entity.rt	is_alive	A stale handle is never alive.	It does not say that a fresh handle is alive.	-
+rb_ecs/src/entity.rt	alloc	An allocation keeps all stale handles stale.	It does not say that the new handle differs from all live handles.	-
+rb_ecs/src/entity.rt	free	A successful free makes the handle stale. Stale handles stay stale.	It does not say that the world removes the components.	the generation does not rise
+rb_ecs/src/index_map.rt	IndexMap	The sparse table and the key list always agree.	It says nothing about component values.	see swap_remove
+rb_ecs/src/index_map.rt	new	A new map has no keys.	Nothing more.	-
+rb_ecs/src/index_map.rt	len	The result is the number of keys.	Nothing more.	-
+rb_ecs/src/index_map.rt	keys	The result is the key list.	It does not say that the order is the insertion order.	-
+rb_ecs/src/index_map.rt	key_at	The result is the key at the position, or nothing.	Nothing more.	-
+rb_ecs/src/index_map.rt	position	A position names the key. `None` means that no position names it.	It says nothing about the cost of the search.	-
+rb_ecs/src/index_map.rt	push	A successful push adds the key at the end. A failed push changes no key.	It does not say when a push fails.	-
+rb_ecs/src/index_map.rt	swap_remove	The named key leaves, the last key takes its place, and the list is one shorter.	It says nothing about the result when the key is absent beyond these clauses.	the moved key keeps its old entry
+rb_ecs/src/messages.rt	send	A message goes to the end of the new buffer. Ids do not move.	It does not say that a reader reads it.	-
+rb_ecs/src/messages.rt	at_offset	The result is the retained message at the offset, or nothing past the end.	Nothing more.	-
+rb_ecs/src/messages.rt	next	A cursor never goes back, so it reads an id once. `None` means that nothing retained is left.	It does not say that no message was dropped before the read.	the cursor does not move
+rb_ecs/src/messages.rt	update	The buffers rotate and the start id advances, or nothing changes.	It does not say which of the two occurs.	removed the append; wrong start; removed the clear
+rb_ecs/src/sparse.rt	Dense	Generations and ticks have the same length as the keys.	It says nothing about their values.	-
+rb_ecs/src/sparse.rt	new	A new column is empty, and its values and keys have the same length.	Nothing more.	-
+rb_ecs/src/sparse.rt	position	A position names the entity index and generation.	It does not say that a live entity with the component has a position.	-
+rb_ecs/src/sparse.rt	push	A successful push adds one key. A failed push adds none.	It says nothing about the stored ticks.	-
+rb_ecs/src/sparse.rt	rewrite	A rewrite does not change the keys.	It says nothing about the generation it writes.	-
+rb_ecs/src/sparse.rt	take	A successful take removes one key. A failed take removes none.	It does not say which key leaves.	-
+rb_ecs/src/sparse.rt	insert	Values and keys stay the same length.	It does not say that the value goes to the given entity.	-
+rb_ecs/src/sparse.rt	remove	Values and keys stay the same length.	It does not say that the value returned belongs to the entity.	values shortened by two
+rb_gizmos/src/lib.rt	clear	After the call there are no lines and no labels.	Nothing more.	-
+rb_gizmos/src/lib.rt	line	Below 65536 lines, a call adds one line.	It does not say which points the line has.	the line is pushed twice
+rb_gpu/src/encode.rt	*	The encoder adds exactly the stated number of bytes.	It does not say that the bytes have the right values. Tests check round trips.	-
+rb_gpu/src/validate.rt	draw_fits	`true` means that the index range and the vertices are inside the mesh.	`false` promises nothing.	`<` to `<=`; removed the vertex test
+rb_gpu/src/validate.rt	range_fits	`true` means that the byte range is inside the capacity.	`false` promises nothing.	-
+rb_gpu/src/validate.rt	slot	The result is the slot of the id, or empty.	It does not say that an empty result means a free id.	-
+rb_gpu/src/validate.rt	need_pipeline	Success means that the id is a live pipeline.	A refusal promises nothing.	-
+rb_gpu/src/validate.rt	need_sampled	Success means that the id can be sampled.	A refusal promises nothing.	-
+rb_gpu/src/validate.rt	need_target	Success means that the id is a target or zero.	It says nothing about the layer.	-
+rb_gpu/src/validate.rt	need_range	Success means that the range is inside a live buffer.	A refusal promises nothing.	-
+rb_gpu/src/validate.rt	need_mesh_range	Success means that the draw range is inside a live mesh.	A refusal promises nothing.	-
+rb_gpu/src/validate.rt	check_draw	Success means a live pipeline and a mesh that holds the range.	It says nothing about bound textures or buffers.	-
+rb_gpu/src/validate.rt	check_list	Success means a live pipeline and a live mesh.	It does not state the ranges of the records.	-
+rb_gpu/src/validate.rt	update	Success means that the id is a live texture.	It does not state the rectangle limits.	-
+rb_gpu/src/validate.rt	pass	Success means that each attachment is a target or zero.	It does not say that formats or sizes agree.	-
+rb_gpu/src/validate.rt	bind	Success means that the range is inside a live buffer.	It says nothing about alignment.	-
+rb_gpu/src/validate.rt	resolve	Success means that source and destination are targets.	It does not say that sizes agree.	-
+rb_gpu/src/validate.rt	copy	Success means that source and destination are targets.	It does not say that sizes agree.	-
+rb_gpu/src/validate.rt	accept	An accepted command names live resources of the right kind. Draws stay inside their mesh.	It says nothing about what the driver or the GPU does.	see draw_fits
+rb_input/src/buffer.rt	next_slot	The next slot is below 8.	It does not say that the slots rotate in order.	-
+rb_input/src/event.rt	encode	Each input gets its stated kind and fields.	It says nothing about the unused fields beyond the clauses.	-
+rb_input/src/event.rt	decode	Each stated kind gives its input.	It says nothing about input from X11.	a release decodes as a press
+rb_input/src/event.rt	through_the_wire	Encode and then decode gives the same input.	It says nothing about the file that stores the records.	see decode
+rb_input/src/record.rt	put_word	The writer adds 4 bytes.	It does not say which bytes.	-
+rb_lanes/src/lib.rt	load_f32x8	With 8 elements in range, the result is those 8 elements.	It says nothing about CPU instructions or speed.	-
+rb_lanes/src/lib.rt	store_f32x8	The caller must give 8 elements in range.	No clause says what the function writes.	-
+rb_lanes/src/lib.rt	store_u32x8	The caller must give 8 elements in range.	No clause says what the function writes.	-
+rb_math/src/vec.rt	from_array	The vector keeps the three array values.	It says nothing about the fourth lane.	swapped two lanes
+rb_math/src/vec.rt	to_array	The array is the first three lanes.	Nothing more.	swapped two lanes
+rb_mesh/src/builder.rt	triangle	A triangle is added only if all three indices name vertices. A refusal changes no index.	It says nothing about winding or area.	skipped the check of the third index
+rb_mesh/src/shapes.rt	count	A segment count is 1024 at most.	It does not state the lower limit.	-
+rb_noise/src/lib.rt	wrap	The table index is below 256.	It does not say that the noise is smooth or bounded.	modulo 257
+rb_pbr/src/assets.rt	*	The writer adds exactly the stated number of bytes of the GPU vertex format.	It does not say that the bytes have the right values or order.	put_skin drops the fourth joint
+rb_pbr/src/shadow.rt	now_drawn	After a draw, the cache holds the version and marks all six faces.	It does not say that the GPU drew the faces.	-
+rb_physics/src/debris.rt	spawn	The debris count does not pass the capacity, and the capacity does not change.	It says nothing about which body is replaced or the motion.	`<` to `<=`
+rb_pick/src/lib.rt	closest	A result is an index in the list.	It does not say that the hit is the closest one. Tests check that.	removed the last range check
+rb_platform/src/pulse_wire.rt	*	The writer adds exactly the stated number of bytes.	It does not say that PulseAudio accepts the message.	-
+rb_platform/src/wire.rt	*	Each X11 request writer adds exactly the stated number of bytes.	It does not say that the bytes are a correct request.	put_u8 writes a second byte
+rb_post/src/ui.rt	put4	The writer adds 16 bytes.	It does not say which bytes.	-
+rb_post/src/ui.rt	pack	One quad adds 80 bytes.	It does not say that the shader reads them correctly.	dropped the texture word
+rb_post/src/ui.rt	quad_bytes	The result fits in the quad buffer of 655360 bytes.	It does not say which quads are left out.	-
+rb_random/src/lib.rt	below	With `n` above zero, the result is below `n`.	It does not say that the results are random or even.	returned any `u32`
+rb_random/src/lib.rt	between	The result is `low` or more, and below `high` if the range is not empty.	It says nothing about the distribution.	-
+rb_render/src/graph.rt	plan	The plan has one answer for each pass.	It does not say that the answers are correct. Tests check that.	-
+rb_render/src/ui.rt	push	A push adds one quad.	It does not say which quad.	the quad is pushed twice
+rb_render/src/ui.rt	rect	A rectangle adds one quad.	It says nothing about its position.	-
+rb_render/src/ui.rt	image	An image adds one quad.	It says nothing about its texture.	-
+rb_scene/src/lib.rt	parent_ok	`true` means that the parent comes before the node.	`false` promises nothing.	a node may be its own parent
+rb_settings/src/lib.rt	clamp_to	With a valid range, the result is in the range.	It does not say that a value in the range is kept.	a value above `high` is kept
+rb_settings/src/lib.rt	int	With a valid range, a setting is in the range.	It does not say that the result comes from the file.	see clamp_to
+rb_tasks/src/lib.rt	chunk_len	A chunk has one item or more, and the chunks cover the list.	It does not say that each item is visited once. A test checks that.	rounds down
+rb_text/src/atlas.rt	shelf_place	A returned place is wholly inside the atlas.	It does not say that places do not overlap.	ignored the glyph width
+rb_text/src/atlas.rt	take_dirty	The dirty row range ends at 4096 or less.	It does not say that all changed rows are in it.	-
+rb_text/src/lib.rt	decode	Inside the data, the read position advances.	It does not say that the character is correct.	-
+rb_transform/src/propagate.rt	push_all	Each child is stacked once with the parent global transform.	It does not say that the whole tree is correct. A test checks that.	a child is stacked twice
+rb_ui/src/layout.rt	clamp_into	The result is inside the parent.	It does not say that the result is near the requested place.	the child keeps its width
+rb_ui/src/layout.rt	share	A share is not more than the free space.	It does not say that the shares add to the free space.	-
+rb_ui/src/layout.rt	inner	The inner size is not more than the outer size.	It does not say that the padding is kept.	-
+rb_ui/src/soft.rt	byte_of	The result is 255 at most.	It says nothing about rounding.	-
+rb_pbr/src/lib.rt	next_scale	The render scale stays from 50 to 100.	It does not say that the frame time reaches the target.	-
+rb_ui/src/anim.rt	ease	The eased value is 1000 at most.	It does not say that the value rises with time.	-
+rb_fuzzy/src/lib.rt	places	A match has one place for each letter of the query.	It does not say that the places are in order or hold those letters. A test checks examples.	returns a partial match
+rb_inspector/src/lib.rt	step_cursor	With one item or more, the cursor stays in the list.	It does not say which item comes next.	the wrap test is removed
+rb_reflect/src/lib.rt	set	A change never adds or removes an entry.	It does not say which entry changes, or that the value changes.	`set` also adds an entry
+rb_remote/src/lib.rt	room	A request line cannot pass 65536 bytes.	It says nothing about the number of requests or clients.	the used bytes are not subtracted
+rb_scene/src/lib.rt	add_entity	A refused entity does not change the list.	It does not say that an accepted entity is added.	a refused entity is added
+rb_utils/src/lib.rt	bit_of	With a filter of one bit or more, the bit is inside the filter.	It does not say that the filter never forgets. A test checks that.	one added to the bit
+rb/src/engine.rt	rest_of_frame	The sleep is 6900 microseconds at most, and it fills a shorter frame.	It says nothing about the real sleep time.	a longer sleep
+rb_gpu/src/validate.rt	word_at	A word that is read is the word at that place.	A missing word promises nothing.	-
+rb_gpu/src/validate.rt	record_fits	`true` means that the record asks only for indices inside the mesh.	`false` promises nothing. It says nothing about vertices.	-
+rb_input/src/gamepad.rt	deflection	A stick value is 1000 at most.	It says nothing about the dead zone.	-
+rb_physics2d/src/grid.rt	grid_index	With one cell or more, the index is in the row.	It does not say that it is the nearest cell.	returns `count` past the end
+rb_physics2d/src/grid.rt	cell_of	The column and the row are in the grid.	It does not say that the cell holds the point.	-
+rb_sprite/src/anim.rt	step	With one frame or more, the frame number is in range.	It does not say which frame plays.	-
+rb_sprite/src/canvas.rt	below	With a count above zero, the value is below the count.	Nothing more.	returns the value
+rb_sprite/src/canvas.rt	cell	The column and the row are in the atlas.	It does not say which cell has the index.	the row is not reduced
+rb_sprite/src/canvas.rt	push	A push adds one sprite.	It does not say where the sprite is drawn.	a push is conditional
+rb_sprite/src/canvas.rt	upscale	A result has the size of the larger picture.	It says nothing about the pixels.	removed the size check
+examples/blocks/src/levels.rt	level_of	The level number is below 3.	It does not say which level is used.	returns `n`
+examples/blocks/src/play.rt	lose_life	The number of lives does not rise.	It does not say that one life is lost.	adds a life
+examples/samurai_duel/src/num.rt	lock_share	The player's share of a blade lock is at most 1000.	It says nothing about who is ahead or how the share follows the presses.	saturating_mul(125).min(1000) replaced by saturating_mul(300)
+rb_gpu/src/validate.rt	resource	A texture command that is accepted has only known flag bits (below 16).	It says nothing about the other commands or what the flags do.	-

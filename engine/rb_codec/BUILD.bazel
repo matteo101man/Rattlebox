@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_codec",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//examples/zlib/common",
+        "@rattle//examples/zlib/format",
+        "@rattle//examples/zlib/zip",
+        "//rb_data",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_codec_test",
+    size = "medium",
+    o3 = True,
+    crate = ":rb_codec",
+)

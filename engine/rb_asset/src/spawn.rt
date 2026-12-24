@@ -1,0 +1,94 @@
+//! Turning a loaded model into things to place in a scene.
+
+use std::vec::Vec;
+
+use rb_data::{Model, Pose};
+use rb_math::{Affine, Quat, Vec3};
+
+pub fn affine(p: &Pose) -> Affine {
+    let r = Quat(core::simd::f32x4::from_array(p.rotation));
+    Affine::from_scale_rotation_translation(
+        Vec3::new(p.scale[0], p.scale[1], p.scale[2]),
+        r,
+        Vec3::new(p.translation[0], p.translation[1], p.translation[2]),
+    )
+}
+
+/// The rest transform of every node in model space, one for each node. One pass, since parents come first.
+pub fn world_transforms(model: &Model) -> Vec<Affine> {
+    let mut out: Vec<Affine> = Vec::with_capacity(model.nodes.len());
+    for n in model.nodes.as_slice() {
+        let local = affine(&n.local);
+        let world = match n.parent {
+            Some(p) => match out.get(p as usize) {
+                Some(&above) => above * local,
+                None => local,
+            },
+            None => local,
+        };
+        out.push(world);
+    }
+    out
+}
+
+/// The first node called `name`.
+pub fn find_node(model: &Model, name: &[u8]) -> Option<u32> {
+    for (i, n) in model.nodes.iter().enumerate() {
+        if n.name.as_slice() == name {
+            return Some((i & 0xffff_ffff) as u32);
+        }
+    }
+    None
+}
+
+/// A node that draws something.
+#[derive(Clone, Copy)]
+pub struct Instance {
+    pub node: u32,
+    pub mesh: u32,
+    pub skin: Option<u32>,
+    pub world: Affine,
+}
+
+pub fn instances(model: &Model) -> Vec<Instance> {
+    let worlds = world_transforms(model);
+    let mut out: Vec<Instance> = Vec::new();
+    for (i, (n, &world)) in model.nodes.iter().zip(worlds.as_slice()).enumerate() {
+        if let Some(mesh) = n.mesh {
+            out.push(Instance { node: (i & 0xffff_ffff) as u32, mesh, skin: n.skin, world });
+        }
+    }
+    out
+}
+
+/// `root` and every node below it, in node order (parents first).
+pub fn subtree(model: &Model, root: u32) -> Vec<u32> {
+    let mut inside: Vec<bool> = Vec::with_capacity(model.nodes.len());
+    let mut out: Vec<u32> = Vec::new();
+    for (i, n) in model.nodes.iter().enumerate() {
+        let i = (i & 0xffff_ffff) as u32;
+        let under = i == root
+            || match n.parent {
+                Some(p) => match inside.get(p as usize) {
+                    Some(&b) => b,
+                    None => false,
+                },
+                None => false,
+            };
+        inside.push(under);
+        if under {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// For each node of `target`, the node of `source` with the same name: to play clips of one file (anims.glb) on
+/// the skeleton of another.
+pub fn node_map(source: &Model, target: &Model) -> Vec<Option<u32>> {
+    let mut out: Vec<Option<u32>> = Vec::with_capacity(target.nodes.len());
+    for n in target.nodes.as_slice() {
+        out.push(find_node(source, &n.name));
+    }
+    out
+}

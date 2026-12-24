@@ -1,0 +1,51 @@
+//! Loading of assets: GLB models, PNG images, sounds and the JSON files beside them.
+//!
+//! Contract: a model that `load_glb` returns satisfies `specs.ValidModel` (specs/Valid.antt): indices are below
+//! the vertex count, parts name materials that exist, a parent's number is below its child's, and node, skin,
+//! material, track and image references are in range. Joint numbers and key counts are checked, not proved.
+
+#![targets("x86_64-linux")]
+
+mod accessor;
+pub mod characters;
+mod fields;
+pub mod files;
+pub mod geometry;
+pub mod glb;
+pub mod house;
+pub mod model;
+pub mod parallel;
+pub mod scene;
+pub mod server;
+pub mod spawn;
+pub mod validate;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod scene_tests;
+#[cfg(test)]
+mod server_tests;
+#[cfg(test)]
+mod guide;
+
+pub use files::{load_characters, load_house, load_image, load_model, load_sound};
+pub use model::load_glb;
+pub use scene::{Scene, load_scene};
+pub use server::{AssetServer, Assets, Change, Handle, Load, LoadState, all_of};
+
+/// Why an asset was not loaded.
+#[derive(Clone, Copy, Debug)]
+pub enum Error {
+    /// The file could not be read.
+    Io,
+    Codec(rb_codec::Error),
+    Invalid(&'static str),
+    Unsupported(&'static str),
+}
+
+impl From<rb_codec::Error> for Error {
+    fn from(e: rb_codec::Error) -> Error {
+        Error::Codec(e)
+    }
+}

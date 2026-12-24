@@ -1,0 +1,27 @@
+# Text checks only. No proof build runs here: nothing shows yet that a free GitHub runner has the memory,
+# disk and time for it (the build needs 16 GiB, about 10 GB of disk and a compiler from a third party).
+# Run the proof build on your machine:  bash tools/setup.sh && bash tools/agent_build.sh ci test //...
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  text-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Binding rules
+        run: bash tools/audit.sh
+      - name: No private material
+        run: bash tools/check_public.sh
+      - name: Contract list agrees with the source
+        run: bash tools/list_contracts.sh --check
+      - name: Parity counts agree with the tables
+        run: python3 tools/parity_count.py --check
+      - name: Guide code agrees with the examples
+        run: python3 tools/doc_snippets.py --check
+      - name: Shell syntax
+        run: |
+          status=0
+          for f in $(git ls-files '*.sh'); do bash -n "$f" || status=1; done
+          exit "$status"

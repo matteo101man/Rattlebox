@@ -1,0 +1,55 @@
+//! A lit, spinning torus and a line of text.  Run: `tools/run_game.sh hello`
+#![targets("x86_64-linux")]
+
+use rb::mesh::{cuboid, torus};
+use rb::pbr::Light;
+use rb::{Affine, App, DefaultPlugins, Engine, Model, Quat, Stage, Time, Vec3, has_engine, query, system, timed_world, world};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Shown { pub model: Model, pub position: Vec3, pub spin: f32 }
+
+world! {
+    pub struct World {
+        components { shown: Shown, }
+        resources { time: Time, engine: Engine, }
+        messages { }
+        events { }
+        hashed { }
+    }
+}
+timed_world!(World, time);
+has_engine!(World, engine);
+
+#[partial]
+#[unconfined]
+fn setup(world: &mut World) {
+    let ring = world.engine.model(&torus(1.0, 0.35, 64, 24), [0.8, 0.25, 0.1, 1.0], 0.35, 0.6);
+    let floor = world.engine.model(&cuboid(Vec3::new(8.0, 0.2, 8.0)), [0.3, 0.3, 0.35, 1.0], 0.8, 0.0);
+    let _ = world.spawn(Shown { model: ring, position: Vec3::new(0.0, 0.6, 0.0), spin: 0.9 });
+    let _ = world.spawn(Shown { model: floor, position: Vec3::new(0.0, -1.3, 0.0), spin: 0.0 });
+}
+
+fn draw(world: &mut World) {
+    let seconds = rb::app::time::seconds(world.time.elapsed_ns);
+    world.engine.light(Light::point(Vec3::new(2.0, 3.0, 2.5), [1.0, 0.85, 0.6], 40.0, 20.0));
+    world.engine.light(Light::point(Vec3::new(-3.0, 1.5, 1.0), [0.3, 0.45, 1.0], 20.0, 20.0));
+    query!(world, (entity, s: ref shown) {
+        let turn = Quat::from_axis_angle(Vec3::new(1.0, 1.0, 0.0).normalize(), rb::math::scalar::mul(seconds, s.spin));
+        world.engine.draw(s.model, Affine::from_scale_rotation_translation(Vec3::splat(1.0), turn, s.position));
+    });
+    world.engine.write(32, 64, 40, [255, 240, 220, 255], "Hello from Rattlebox");
+    if world.engine.input.pressed(rb::platform::KEY_ESCAPE) {
+        world.engine.quit = true;
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Some(engine) = Engine::open("hello", 1280, 720) else { std::process::exit(1) };
+    let mut app = App::new(World::new(Time::new(), engine));
+    DefaultPlugins.add_to(&mut app);
+    app.add_system(Stage::Startup, setup);
+    app.add(Stage::Update, system(draw));
+    rb::run(app);
+}

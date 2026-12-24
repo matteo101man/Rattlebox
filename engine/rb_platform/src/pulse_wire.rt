@@ -1,0 +1,249 @@
+//! The PulseAudio native protocol, as bytes: the 20-byte frame descriptor and "tagstructs". No IO.
+//! All integers are big-endian. The reader never panics on any input.
+
+use std::vec::Vec;
+
+pub const DESCRIPTOR: usize = 20;
+/// The channel of a control frame.
+pub const CONTROL: u32 = 0xffff_ffff;
+
+pub const ERROR: u32 = 0;
+pub const REPLY: u32 = 2;
+pub const CREATE_PLAYBACK_STREAM: u32 = 3;
+pub const CREATE_RECORD_STREAM: u32 = 5;
+pub const AUTH: u32 = 8;
+pub const SET_CLIENT_NAME: u32 = 9;
+pub const GET_PLAYBACK_LATENCY: u32 = 14;
+pub const REQUEST: u32 = 61;
+pub const OVERFLOW: u32 = 62;
+pub const UNDERFLOW: u32 = 63;
+pub const STREAM_KILLED: u32 = 64;
+pub const STARTED: u32 = 86;
+
+/// The version that this client speaks. The server answers in the layouts of this version.
+pub const VERSION: u32 = 13;
+
+/// 32-bit little-endian floats.
+pub const FLOAT32LE: u8 = 5;
+/// "No value" for an index or a buffer attribute.
+pub const NONE: u32 = 0xffff_ffff;
+
+pub fn put_u32(out: &mut Vec<u8>, value: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let b = value.to_be_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+pub fn put_descriptor(out: &mut Vec<u8>, size: u32, channel: u32)
+    ensures { length out.new ≡ length out.old + 20 }
+{
+    put_u32(out, size);
+    put_u32(out, channel);
+    put_u32(out, 0);
+    put_u32(out, 0);
+    put_u32(out, 0);
+}
+
+pub fn tag_u32(out: &mut Vec<u8>, value: u32) {
+    out.push(b'L');
+    put_u32(out, value);
+}
+
+pub fn tag_bool(out: &mut Vec<u8>, value: bool) {
+    out.push(if value { b'1' } else { b'0' });
+}
+
+pub fn tag_null_string(out: &mut Vec<u8>) {
+    out.push(b'N');
+}
+
+/// A string without zero bytes.
+pub fn tag_string(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b't');
+    for &b in s {
+        if b != 0 {
+            out.push(b);
+        }
+    }
+    out.push(0);
+}
+
+pub fn tag_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'x');
+    put_u32(out, (s.len() & 0xffff_ffff) as u32);
+    for &b in s {
+        out.push(b);
+    }
+}
+
+pub fn tag_timeval(out: &mut Vec<u8>, seconds: u32, micros: u32) {
+    out.push(b'T');
+    put_u32(out, seconds);
+    put_u32(out, micros);
+}
+
+pub fn tag_sample_spec(out: &mut Vec<u8>, format: u8, channels: u8, rate: u32) {
+    out.push(b'a');
+    out.push(format);
+    out.push(channels);
+    put_u32(out, rate);
+}
+
+/// Mono, or front left and front right.
+pub fn tag_channel_map(out: &mut Vec<u8>, channels: u8) {
+    out.push(b'm');
+    out.push(channels);
+    if channels == 1 {
+        out.push(0);
+    } else {
+        out.push(1);
+        out.push(2);
+        let mut i: u8 = 2;
+        while i < channels {
+            out.push(0);
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+/// Every channel at the normal volume.
+pub fn tag_volume(out: &mut Vec<u8>, channels: u8) {
+    out.push(b'v');
+    out.push(channels);
+    let mut i: u8 = 0;
+    while i < channels {
+        put_u32(out, 0x1_0000);
+        i = i.saturating_add(1);
+    }
+}
+
+pub fn proplist_start(out: &mut Vec<u8>) {
+    out.push(b'P');
+}
+
+/// One property with a text value; the server wants the value with its final zero.
+pub fn property(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    tag_string(out, key);
+    let n = (value.len() & 0xffff) as u32;
+    let size = n.saturating_add(1);
+    tag_u32(out, size);
+    out.push(b'x');
+    put_u32(out, size);
+    let mut i: u32 = 0;
+    while i < n {
+        out.push(match value.get(i as usize) {
+            Some(&b) => b,
+            None => 0,
+        });
+        i = i.saturating_add(1);
+    }
+    out.push(0);
+}
+
+/// A reader of a tagstruct. After a wrong tag or the end of the data every read gives 0 and `ok` is false.
+#[derive(Drop)]
+pub struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+    pub ok: bool,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(data: &'a [u8]) -> Reader<'a> {
+        Reader { data, at: 0, ok: true }
+    }
+
+    fn byte(&mut self) -> u8 {
+        match self.data.get(self.at) {
+            Some(&b) => {
+                self.at = self.at.saturating_add(1);
+                b
+            }
+            None => {
+                self.ok = false;
+                0
+            }
+        }
+    }
+
+    fn raw_u32(&mut self) -> u32 {
+        let a = self.byte();
+        let b = self.byte();
+        let c = self.byte();
+        let d = self.byte();
+        u32::from_be_bytes([a, b, c, d])
+    }
+
+    fn expect(&mut self, tag: u8) {
+        if self.byte() != tag {
+            self.ok = false;
+        }
+    }
+
+    pub fn u32(&mut self) -> u32 {
+        self.expect(b'L');
+        self.raw_u32()
+    }
+
+    /// A `U` (unsigned microseconds), `R` (u64) or `r` (s64) value.
+    pub fn u64(&mut self) -> u64 {
+        let tag = self.byte();
+        if tag != b'U' && tag != b'R' && tag != b'r' {
+            self.ok = false;
+        }
+        let high = self.raw_u32() as u64;
+        let low = self.raw_u32() as u64;
+        (high << 32) | low
+    }
+
+    pub fn boolean(&mut self) -> bool {
+        let tag = self.byte();
+        if tag != b'1' && tag != b'0' {
+            self.ok = false;
+        }
+        tag == b'1'
+    }
+
+    pub fn timeval(&mut self) -> (u32, u32) {
+        self.expect(b'T');
+        let s = self.raw_u32();
+        let u = self.raw_u32();
+        (s, u)
+    }
+
+    /// Format, channels, rate.
+    pub fn sample_spec(&mut self) -> (u8, u8, u32) {
+        self.expect(b'a');
+        let format = self.byte();
+        let channels = self.byte();
+        let rate = self.raw_u32();
+        (format, channels, rate)
+    }
+
+    pub fn skip_channel_map(&mut self) {
+        self.expect(b'm');
+        let n = self.byte() as usize;
+        self.at = self.at.saturating_add(n);
+    }
+
+    pub fn skip_string(&mut self) {
+        let tag = self.byte();
+        if tag == b'N' {
+            return;
+        }
+        if tag != b't' {
+            self.ok = false;
+            return;
+        }
+        loop {
+            let b = self.byte();
+            if b == 0 || !self.ok {
+                break;
+            }
+        }
+    }
+}

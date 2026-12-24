@@ -1,0 +1,31 @@
+//! The last step of the output, in integer arithmetic so that it can be proved.
+//! A `f32`'s bits are in [-1, 1] exactly when they are at most 0x3f800000 (1.0), or lie from
+//! 0x80000000 (-0.0) to 0xbf800000 (-1.0). That leaves out every NaN and infinity.
+
+use std::vec::Vec;
+
+/// The sample, or the nearer end of [-1, 1], or 0 for a NaN.
+pub fn safe_bits(bits: u32) -> u32
+    ensures { specs.InRange result }
+{
+    if bits <= 0x3f80_0000 {
+        bits
+    } else if bits >= 0x8000_0000 && bits <= 0xbf80_0000 {
+        bits
+    } else if bits <= 0x7f80_0000 {
+        0x3f80_0000
+    } else if bits >= 0x8000_0000 && bits <= 0xff80_0000 {
+        0xbf80_0000
+    } else {
+        0
+    }
+}
+
+/// Appends the limited bits of every sample.
+pub fn push_limited(out: &mut Vec<u32>, samples: &[f32])
+    ensures { specs.AllInRange out.old → specs.AllInRange out.new }
+{
+    for &s in samples {
+        out.push(safe_bits(s.to_bits()));
+    }
+}

@@ -1,0 +1,442 @@
+//! Many small boxes: gravity, friction, piling up, sleeping. A piece meets the floor and the static boxes
+//! with its corners. Pieces meet each other as the world-aligned boxes around them, which piles up well
+//! and costs little.
+
+use crate::geom::{Capsule, Obb, closest_on_segment};
+use rb_math::scalar::{abs, add, div, mul, neg, sub, to_u32};
+use crate::world::World;
+use rb_math::{Quat, Vec3};
+
+const GRAVITY: f32 = 9.81;
+/// Speed below which a piece counts as still.
+const SLEEP_SPEED: f32 = 0.12;
+/// Still steps before a piece sleeps.
+const SLEEP_AFTER: u32 = 30;
+/// A piece that moves this fast wakes the sleepers it meets.
+const WAKE_SPEED: f32 = 0.6;
+const BUCKETS: u32 = 4096;
+const CELL: f32 = 0.4;
+
+#[derive(Clone, Copy)]
+pub struct Body {
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub velocity: Vec3,
+    /// Radians per second about each world axis.
+    pub spin: Vec3,
+    pub half: Vec3,
+    pub mass: f32,
+    pub still: u32,
+    pub asleep: bool,
+    /// Carried from below in the last step.
+    pub resting: bool,
+    /// The caller's mark: which material or model draws it.
+    pub kind: u32,
+}
+
+impl Body {
+    pub fn new(position: Vec3, rotation: Quat, half: Vec3, kind: u32) -> Body {
+        let mass = mul(mul(mul(half.x(), half.y()), half.z()), 4800.0).max(0.01);
+        Body { position, rotation, velocity: Vec3::zero(), spin: Vec3::zero(), half, mass, still: 0, asleep: false, resting: false, kind }
+    }
+
+    pub fn shape(self) -> Obb {
+        Obb { center: self.position, rotation: self.rotation, half: self.half }
+    }
+
+    pub fn wake(&mut self) {
+        self.asleep = false;
+        self.still = 0;
+    }
+
+    /// An impulse at a world point, in newton seconds.
+    pub fn push(&mut self, impulse: Vec3, at: Vec3) {
+        self.wake();
+        self.velocity = self.velocity + impulse.scale(div(1.0, self.mass));
+        let arm = at - self.position;
+        let size2 = self.half.length_squared().max(0.0004);
+        self.spin = self.spin + arm.cross(impulse).scale(div(1.5, mul(self.mass, size2)));
+    }
+}
+
+fn corner(half: Vec3, index: u32) -> Vec3 {
+    Vec3::new(
+        if index & 1 == 0 { neg(half.x()) } else { half.x() },
+        if index & 2 == 0 { neg(half.y()) } else { half.y() },
+        if index & 4 == 0 { neg(half.z()) } else { half.z() },
+    )
+}
+
+fn bucket(x: u32, y: u32, z: u32) -> usize {
+    let h = x
+        .wrapping_mul(73856093)
+        .wrapping_add(y.wrapping_mul(19349663))
+        .wrapping_add(z.wrapping_mul(83492791));
+    (h & (BUCKETS - 1)) as usize
+}
+
+fn cell_of(x: f32) -> u32 {
+    to_u32(add(div(x, CELL), 4096.0))
+}
+
+/// The pieces, up to `capacity`; the oldest gives way to a new one.
+#[derive(Drop)]
+pub struct Debris {
+    pub bodies: Vec<Body>,
+    capacity: u32,
+    count: u32,
+    next: u32,
+    heads: Vec<u32>,
+    links: Vec<u32>,
+    extents: Vec<Vec3>,
+}
+
+const NONE: u32 = 0xffff_ffff;
+
+impl Debris {
+    pub fn new(capacity: u32) -> Debris {
+        let mut heads: Vec<u32> = Vec::new();
+        for _ in 0..BUCKETS {
+            heads.push(NONE);
+        }
+        Debris { bodies: Vec::new(), capacity, count: 0, next: 0, heads, links: Vec::new(), extents: Vec::new() }
+    }
+
+    pub fn spawn(&mut self, body: Body)
+        ensures capped { self.old.count ≤ self.old.capacity → self.new.count ≤ self.old.capacity }
+        ensures { self.new.capacity ≡ self.old.capacity }
+    {
+        if self.count < self.capacity {
+            self.bodies.push(body);
+            self.links.push(NONE);
+            self.extents.push(Vec3::zero());
+            self.count = self.count.saturating_add(1);
+            return;
+        }
+        match self.bodies.get_mut(self.next as usize) {
+            Some(slot) => *slot = body,
+            None => {}
+        }
+        self.next = self.next.saturating_add(1);
+        if self.next >= self.capacity {
+            self.next = 0;
+        }
+    }
+
+    pub fn len(&self) -> u32 {
+        self.count
+    }
+
+    pub fn sleeping(&self) -> u32 {
+        let mut n: u32 = 0;
+        for body in self.bodies.as_slice() {
+            if body.asleep {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// Throws the pieces near `center` outward and along `impulse`.
+    pub fn blast(&mut self, center: Vec3, radius: f32, impulse: Vec3) {
+        for body in self.bodies.iter_mut() {
+            let d = body.position - center;
+            let distance = d.length();
+            if distance < radius {
+                let share = sub(1.0, div(distance, radius));
+                body.push(impulse.scale(share), body.position + Vec3::new(0.0, mul(body.half.y(), 0.5), 0.0));
+            }
+        }
+    }
+
+    /// A walking or falling body meets the pieces: they are pushed out of its way and take its speed.
+    /// Returns how many it moved.
+    pub fn shove(&mut self, body: Capsule, velocity: Vec3) -> u32 {
+        let mut moved: u32 = 0;
+        for piece in self.bodies.iter_mut() {
+            let (on_axis, _) = closest_on_segment(piece.position, body.a, body.b);
+            let d = piece.position - on_axis;
+            let flat = Vec3::new(d.x(), 0.0, d.z());
+            let distance = flat.length();
+            let reach = add(body.radius, piece.half.x().max(piece.half.z()));
+            if distance >= reach || abs(d.y()) > add(body.radius, piece.half.y()) {
+                continue;
+            }
+            let away = if distance > 1.0e-4 { flat.scale(div(1.0, distance)) } else { Vec3::new(1.0, 0.0, 0.0) };
+            piece.position = piece.position + away.scale(mul(sub(reach, distance), 0.5));
+            let speed = velocity.length();
+            // Only a piece that is slower than the body is hurried on.
+            if piece.velocity.dot(away) < add(0.4, speed) {
+                piece.wake();
+                piece.velocity = piece.velocity + away.scale(add(0.15, mul(speed, 0.25))) + velocity.scale(0.2)
+                    + Vec3::new(0.0, mul(speed, 0.1), 0.0);
+                piece.spin = piece.spin + Vec3::new(0.0, 1.0, 0.0).cross(away).scale(mul(speed, 2.0));
+            }
+            moved = moved.saturating_add(1);
+        }
+        moved
+    }
+
+    pub fn step(&mut self, world: &World, dt: f32) {
+        let mut near: Vec<u32> = Vec::new();
+        for body in self.bodies.iter_mut() {
+            if body.asleep {
+                continue;
+            }
+            integrate(body, dt);
+            touch_floor(body, world.ground());
+            touch_world(body, world, &mut near);
+        }
+        self.pairs();
+        for body in self.bodies.iter_mut() {
+            if body.asleep {
+                continue;
+            }
+            let fast = add(body.velocity.length_squared(), mul(body.spin.length_squared(), 0.01));
+            if fast < mul(SLEEP_SPEED, SLEEP_SPEED) {
+                body.still = body.still.saturating_add(1);
+                if body.still >= SLEEP_AFTER {
+                    body.asleep = true;
+                    body.velocity = Vec3::zero();
+                    body.spin = Vec3::zero();
+                }
+            } else {
+                body.still = 0;
+            }
+        }
+    }
+
+    fn pairs(&mut self) {
+        for head in self.heads.iter_mut() {
+            *head = NONE;
+        }
+        for i in 0..self.count {
+            let at = i as usize;
+            let body = match self.bodies.get(at) {
+                Some(body) => *body,
+                None => continue,
+            };
+            match self.extents.get_mut(at) {
+                Some(slot) => *slot = body.shape().extent(),
+                None => {}
+            }
+            let p = body.position;
+            let b = bucket(cell_of(p.x()), cell_of(p.y()), cell_of(p.z()));
+            match (self.heads.get_mut(b), self.links.get_mut(at)) {
+                (Some(head), Some(link)) => {
+                    *link = *head;
+                    *head = i;
+                }
+                _ => {}
+            }
+        }
+        for i in 0..self.count {
+            let body = match self.bodies.get(i as usize) {
+                Some(body) => *body,
+                None => continue,
+            };
+            if body.asleep {
+                continue;
+            }
+            let p = body.position;
+            let (cx, cy, cz) = (cell_of(p.x()), cell_of(p.y()), cell_of(p.z()));
+            for dz in 0..3u32 {
+                for dy in 0..3u32 {
+                    for dx in 0..3u32 {
+                        let b = bucket(
+                            cx.wrapping_add(dx).wrapping_sub(1),
+                            cy.wrapping_add(dy).wrapping_sub(1),
+                            cz.wrapping_add(dz).wrapping_sub(1),
+                        );
+                        let mut j = match self.heads.get(b) {
+                            Some(head) => *head,
+                            None => NONE,
+                        };
+                        let mut guard: u32 = 0;
+                        while j != NONE && guard < 64 {
+                            guard = guard.saturating_add(1);
+                            let asleep = match self.bodies.get(j as usize) {
+                                Some(other) => other.asleep,
+                                None => false,
+                            };
+                            // Each awake pair once; a sleeper is met only from the awake side.
+                            if j != i && (asleep || j > i) {
+                                self.meet(i, j);
+                            }
+                            j = match self.links.get(j as usize) {
+                                Some(link) => *link,
+                                None => NONE,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn meet(&mut self, i: u32, j: u32) {
+        let (a, b) = (i as usize, j as usize);
+        let (mut one, mut two) = match (self.bodies.get(a), self.bodies.get(b)) {
+            (Some(one), Some(two)) => (*one, *two),
+            _ => return,
+        };
+        let (ea, eb) = match (self.extents.get(a), self.extents.get(b)) {
+            (Some(ea), Some(eb)) => (*ea, *eb),
+            _ => return,
+        };
+        let d = two.position - one.position;
+        let ox = sub(add(ea.x(), eb.x()), abs(d.x()));
+        let oy = sub(add(ea.y(), eb.y()), abs(d.y()));
+        let oz = sub(add(ea.z(), eb.z()), abs(d.z()));
+        if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
+            return;
+        }
+        let (normal, depth) = if oy <= ox && oy <= oz {
+            (Vec3::new(0.0, if d.y() < 0.0 { -1.0 } else { 1.0 }, 0.0), oy)
+        } else if ox <= oz {
+            (Vec3::new(if d.x() < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0), ox)
+        } else {
+            (Vec3::new(0.0, 0.0, if d.z() < 0.0 { -1.0 } else { 1.0 }), oz)
+        };
+        let relative = two.velocity - one.velocity;
+        let closing = relative.dot(normal);
+        if two.asleep && one.velocity.length_squared() > mul(WAKE_SPEED, WAKE_SPEED) {
+            two.wake();
+        }
+        // A piece that carries another from below does not give way, so that piles come to rest.
+        let mut wa = div(1.0, one.mass);
+        let mut wb = if two.asleep { 0.0 } else { div(1.0, two.mass) };
+        if normal.y() > 0.5 && (one.resting || one.asleep) {
+            wa = 0.0;
+            two.resting = true;
+        } else if normal.y() < -0.5 && (two.resting || two.asleep) {
+            wb = 0.0;
+            one.resting = true;
+        }
+        if add(wa, wb) <= 0.0 {
+            return;
+        }
+        let total = add(wa, wb);
+        let fix = mul(div(depth, total), 0.6);
+        one.position = one.position - normal.scale(mul(fix, wa));
+        two.position = two.position + normal.scale(mul(fix, wb));
+        if closing < 0.0 {
+            let jn = div(neg(closing), total);
+            one.velocity = one.velocity - normal.scale(mul(jn, wa));
+            two.velocity = two.velocity + normal.scale(mul(jn, wb));
+            // Friction against the sliding speed.
+            let slide = relative - normal.scale(closing);
+            let jt = slide.scale(div(0.4, total));
+            one.velocity = one.velocity + jt.scale(wa);
+            two.velocity = two.velocity - jt.scale(wb);
+            one.spin = one.spin.scale(0.9);
+        }
+        match self.bodies.get_mut(a) {
+            Some(slot) => *slot = one,
+            None => {}
+        }
+        match self.bodies.get_mut(b) {
+            Some(slot) => *slot = two,
+            None => {}
+        }
+    }
+}
+
+fn integrate(body: &mut Body, dt: f32) {
+    body.resting = false;
+    body.velocity = body.velocity + Vec3::new(0.0, neg(mul(GRAVITY, dt)), 0.0);
+    // A thin fast piece must not pass through the floor or a wall.
+    let speed = body.velocity.length();
+    if speed > 12.0 {
+        body.velocity = body.velocity.scale(div(12.0, speed));
+    }
+    body.position = body.position + body.velocity.scale(dt);
+    let rate = body.spin.length();
+    if rate > 1.0e-4 {
+        let turn = Quat::from_axis_angle(body.spin.scale(div(1.0, rate)), mul(rate, dt));
+        body.rotation = (turn * body.rotation).normalize();
+    }
+    body.spin = body.spin.scale(0.995);
+}
+
+/// One contact at a corner: stop the approach, rub, and turn the piece.
+fn contact(body: &mut Body, at: Vec3, normal: Vec3) {
+    let arm = at - body.position;
+    let point = body.velocity + body.spin.cross(arm);
+    let closing = point.dot(normal);
+    if normal.y() > 0.5 {
+        body.resting = true;
+    }
+    if closing >= 0.0 {
+        return;
+    }
+    let size2 = body.half.length_squared().max(0.0004);
+    let turn = div(1.5, size2);
+    let lever = arm.cross(normal);
+    // How much a unit impulse (per mass) changes the speed of this corner along the normal.
+    let give = add(1.0, mul(lever.length_squared(), turn));
+    let bounce = if closing < -1.0 { 1.2 } else { 1.0 };
+    let jn = div(mul(neg(closing), bounce), give);
+    body.velocity = body.velocity + normal.scale(jn);
+    body.spin = body.spin + lever.scale(mul(jn, turn));
+    let slide = point - normal.scale(closing);
+    let sliding = slide.length();
+    if sliding > 1.0e-4 {
+        let wanted = div(sliding, give);
+        let jt = wanted.min(mul(jn, 0.8));
+        let impulse = slide.scale(div(neg(jt), sliding));
+        body.velocity = body.velocity + impulse;
+        body.spin = body.spin + arm.cross(impulse).scale(turn);
+    }
+}
+
+fn touch_floor(body: &mut Body, ground: f32) {
+    let reach = add(add(body.half.x(), body.half.y()), body.half.z());
+    if sub(body.position.y(), reach) > ground {
+        return;
+    }
+    let mut deepest: f32 = 0.0;
+    let mut touching: u32 = 0;
+    for c in 0..8u32 {
+        let at = body.shape().to_world(corner(body.half, c));
+        if at.y() < add(ground, 0.001) {
+            contact(body, at, Vec3::new(0.0, 1.0, 0.0));
+            deepest = deepest.max(sub(ground, at.y()));
+            touching = touching.saturating_add(1);
+        }
+    }
+    body.position = body.position + Vec3::new(0.0, deepest, 0.0);
+    if touching >= 3 {
+        body.spin = body.spin.scale(0.8);
+        body.velocity = body.velocity * Vec3::new(0.85, 1.0, 0.85);
+        if abs(body.velocity.y()) < 0.5 {
+            body.velocity = body.velocity * Vec3::new(1.0, 0.0, 1.0);
+        }
+    }
+}
+
+fn touch_world(body: &mut Body, world: &World, near: &mut Vec<u32>) {
+    let reach = add(add(body.half.x(), body.half.y()), body.half.z());
+    let p = body.position;
+    world.query(sub(p.x(), reach), sub(p.z(), reach), add(p.x(), reach), add(p.z(), reach), near);
+    for &index in near.as_slice() {
+        let shape = match world.get(index) {
+            Some(shape) => shape,
+            None => continue,
+        };
+        let close = shape.closest(body.position);
+        if (close - body.position).length_squared() > mul(reach, reach) {
+            continue;
+        }
+        for c in 0..8u32 {
+            let at = body.shape().to_world(corner(body.half, c));
+            match shape.sphere_overlap(at, 0.002) {
+                Some((normal, depth)) => {
+                    contact(body, at, normal);
+                    body.position = body.position + normal.scale(mul(depth, 0.8));
+                }
+                None => {}
+            }
+        }
+    }
+}

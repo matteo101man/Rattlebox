@@ -1,0 +1,49 @@
+//! Vorbis packs its values from the low bit of each byte up. A read past the end of a packet fails.
+
+use crate::Error;
+
+#[derive(Clone, Copy)]
+pub struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    cache: u64,
+    held: u32,
+}
+
+impl<'a> Bits<'a> {
+    pub fn new(data: &'a [u8]) -> Bits<'a> {
+        Bits { data, at: 0, cache: 0, held: 0 }
+    }
+
+    /// The next `n` bits, `n` at most 32.
+    pub fn read(&mut self, n: u32) -> Result<u32, Error> {
+        if n > 32 {
+            return Err(Error::Invalid);
+        }
+        while self.held < n {
+            let Some(&b) = self.data.get(self.at) else { return Err(Error::Truncated) };
+            self.at = self.at.saturating_add(1);
+            self.cache |= (b as u64) << (self.held & 63);
+            self.held = self.held.saturating_add(8);
+        }
+        let mask = (1u64 << (n & 63)).wrapping_sub(1);
+        let v = (self.cache & mask & 0xffff_ffff) as u32;
+        self.cache >>= n & 63;
+        self.held = self.held.saturating_sub(n);
+        Ok(v)
+    }
+
+    pub fn bit(&mut self) -> Result<bool, Error> {
+        Ok(self.read(1)? == 1)
+    }
+
+    /// A count of `n` bits.
+    pub fn count(&mut self, n: u32) -> Result<usize, Error> {
+        Ok(self.read(n)? as usize)
+    }
+}
+
+/// The number of bits that it takes to write `v`.
+pub fn ilog(v: u32) -> u32 {
+    32u32.wrapping_sub(v.leading_zeros())
+}

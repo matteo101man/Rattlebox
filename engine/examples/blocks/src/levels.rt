@@ -1,0 +1,46 @@
+//! The three walls. '1' to '3' is a brick that takes so many hits, '#' one that never breaks.
+
+pub const COLUMNS: u32 = 12;
+pub const LEVELS: u32 = 3;
+
+const FIRST: [[u8; 12]; 5] = [
+    *b"111111111111",
+    *b"111111111111",
+    *b"..11111111..",
+    *b"....1111....",
+    *b"............",
+];
+
+const SECOND: [[u8; 12]; 6] = [
+    *b"2.2.2.2.2.2.",
+    *b".1.1.1.1.1.1",
+    *b"2.2.2.2.2.2.",
+    *b".1.1.1.1.1.1",
+    *b"............",
+    *b"##........##",
+];
+
+const THIRD: [[u8; 12]; 7] = [
+    *b"333333333333",
+    *b"2..........2",
+    *b"2.11111111.2",
+    *b"2.1......1.2",
+    *b"2.11111111.2",
+    *b"............",
+    *b"..###..###..",
+];
+
+/// Level `n`, or the first one for a number past the last.
+pub fn level_of(n: u32) -> u32
+    ensures inside { result < 3 }
+{
+    if n < 3 { n } else { 0 }
+}
+
+pub fn rows(level: u32) -> &'static [[u8; 12]] {
+    match level_of(level) {
+        0 => &FIRST,
+        1 => &SECOND,
+        _ => &THIRD,
+    }
+}

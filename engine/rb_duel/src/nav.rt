@@ -1,0 +1,249 @@
+//! The way through the rooms: a grid on the floor. A door or a piece of furniture that can break is a
+//! way too, at a price, so the shortest way may go through it.
+
+use crate::house::HouseData;
+use rb_destruct::Breakable;
+use rb_math::Vec3;
+use rb_math::scalar::{add, mul, of_u32, sub, to_u32};
+use rb_physics::geom::Obb;
+
+const CELL: f32 = 0.3;
+const WIDE: u32 = 72;
+const DEEP: u32 = 56;
+const X0: f32 = -11.7;
+const Z0: f32 = -9.3;
+/// How far a body's middle keeps from walls.
+const CLEAR: f32 = 0.27;
+const FAR: u32 = 0xffff_ffff;
+/// Extra cost of a cell that something breakable fills; a step costs 10.
+const BREAK: u32 = 45;
+
+#[derive(Drop)]
+pub struct Nav {
+    wall: Vec<bool>,
+    /// The breakable in the cell, plus 1; 0 for none.
+    item: Vec<u32>,
+    /// `item` with everything whole.
+    whole: Vec<u32>,
+    cost: Vec<u32>,
+    queue: Vec<u32>,
+    target: u32,
+}
+
+/// Where to go next.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub toward: Vec3,
+    /// A breakable that stands on the way, close ahead.
+    pub through: Option<u32>,
+}
+
+fn center(cell: u32) -> Vec3 {
+    let x = cell % WIDE;
+    let z = cell / WIDE;
+    Vec3::new(add(X0, mul(add(of_u32(x), 0.5), CELL)), 0.0, add(Z0, mul(add(of_u32(z), 0.5), CELL)))
+}
+
+pub fn cell_of(p: Vec3) -> u32 {
+    let x = to_u32(mul(sub(p.x(), X0), 1.0 / CELL)).min(WIDE - 1);
+    let z = to_u32(mul(sub(p.z(), Z0), 1.0 / CELL)).min(DEEP - 1);
+    z.wrapping_mul(WIDE).wrapping_add(x)
+}
+
+/// Whether a body standing at `p` would touch the box.
+fn covers(shape: Obb, p: Vec3) -> bool {
+    let e = shape.extent();
+    if add(shape.center.y(), e.y()) < 0.3 || sub(shape.center.y(), e.y()) > 1.4 {
+        return false;
+    }
+    if sub(p.x(), shape.center.x()).abs() > add(e.x(), CLEAR) || sub(p.z(), shape.center.z()).abs() > add(e.z(), CLEAR) {
+        return false;
+    }
+    let probe = Vec3::new(p.x(), shape.center.y(), p.z());
+    (shape.closest(probe) - probe).length() < CLEAR
+}
+
+fn over_floor(floors: &[Obb], p: Vec3) -> bool {
+    for &f in floors {
+        if sub(p.x(), f.center.x()).abs() <= f.half.x() && sub(p.z(), f.center.z()).abs() <= f.half.z() {
+            return true;
+        }
+    }
+    false
+}
+
+impl Nav {
+    pub fn new(data: &HouseData, items: &[Breakable]) -> Nav {
+        let mut nav = Nav { wall: Vec::new(), item: Vec::new(), whole: Vec::new(), cost: Vec::new(), queue: Vec::new(), target: FAR };
+        for cell in 0..WIDE * DEEP {
+            let p = center(cell);
+            let mut blocked = !over_floor(data.floors.as_slice(), p);
+            for &wall in data.walls.as_slice() {
+                if covers(wall, p) {
+                    blocked = true;
+                }
+            }
+            let mut inside: u32 = 0;
+            let mut i: u32 = 0;
+            for thing in items.iter() {
+                let solid = match data.items.get(i as usize) {
+                    Some(info) => info.solid,
+                    None => false,
+                };
+                i = i.saturating_add(1);
+                if solid && covers(thing.shape(), p) {
+                    inside = i;
+                }
+            }
+            nav.wall.push(blocked);
+            nav.item.push(inside);
+            nav.whole.push(inside);
+            nav.cost.push(FAR);
+        }
+        nav
+    }
+
+    /// Everything is whole again.
+    pub fn reset(&mut self) {
+        self.item.clear();
+        for &i in self.whole.iter() {
+            self.item.push(i);
+        }
+        self.target = FAR;
+    }
+
+    /// A breakable is gone: its cells are open.
+    pub fn open(&mut self, item: u32) {
+        let mark = item.saturating_add(1);
+        for slot in self.item.iter_mut() {
+            if *slot == mark {
+                *slot = 0;
+            }
+        }
+        self.target = FAR;
+    }
+
+    fn walled(&self, cell: u32) -> bool {
+        match self.wall.get(cell as usize) {
+            Some(&w) => w,
+            None => true,
+        }
+    }
+
+    fn cost_of(&self, cell: u32) -> u32 {
+        match self.cost.get(cell as usize) {
+            Some(&c) => c,
+            None => FAR,
+        }
+    }
+
+    /// The `k`th neighbour of 8, with its step's length, if it is on the grid and can be entered.
+    fn neighbour(&self, cell: u32, k: u32) -> Option<(u32, u32)> {
+        let x = cell % WIDE;
+        let z = cell / WIDE;
+        let (dx, dz): (u32, u32) = match k {
+            0 => (0, 1),
+            1 => (2, 1),
+            2 => (1, 0),
+            3 => (1, 2),
+            4 => (0, 0),
+            5 => (2, 0),
+            6 => (0, 2),
+            _ => (2, 2),
+        };
+        let nx = x.wrapping_add(dx).wrapping_sub(1);
+        let nz = z.wrapping_add(dz).wrapping_sub(1);
+        if nx >= WIDE || nz >= DEEP {
+            return None;
+        }
+        let next = nz.wrapping_mul(WIDE).wrapping_add(nx);
+        if self.walled(next) {
+            return None;
+        }
+        if k >= 4 && (self.walled(z.wrapping_mul(WIDE).wrapping_add(nx)) || self.walled(nz.wrapping_mul(WIDE).wrapping_add(x))) {
+            return None;
+        }
+        Some((next, if k >= 4 { 14 } else { 10 }))
+    }
+
+    fn set(&mut self, cell: u32, cost: u32) {
+        match self.cost.get_mut(cell as usize) {
+            Some(c) => *c = cost,
+            None => {}
+        }
+    }
+
+    /// Costs to `goal` from everywhere.
+    fn flood(&mut self, goal: u32) {
+        for c in self.cost.iter_mut() {
+            *c = FAR;
+        }
+        self.queue.clear();
+        self.set(goal, 0);
+        self.queue.push(goal);
+        let mut head: usize = 0;
+        while head < self.queue.len() && head < 60_000 {
+            let cell = match self.queue.get(head) {
+                Some(&c) => c,
+                None => break,
+            };
+            head = head.saturating_add(1);
+            let here = self.cost_of(cell);
+            // Stepping from a neighbour into this cell pays for what fills it.
+            let fill = match self.item.get(cell as usize) {
+                Some(&i) => if i != 0 { BREAK } else { 0 },
+                None => 0,
+            };
+            for k in 0..8u32 {
+                if let Some((next, step)) = self.neighbour(cell, k) {
+                    let cost = here.saturating_add(step).saturating_add(fill);
+                    if cost < self.cost_of(next) {
+                        self.set(next, cost);
+                        self.queue.push(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The way from `from` to `to`, a few cells ahead. `None` when there is none.
+    pub fn way(&mut self, from: Vec3, to: Vec3) -> Option<Way> {
+        let goal = cell_of(to);
+        if goal != self.target {
+            self.flood(goal);
+            self.target = goal;
+        }
+        let mut at = cell_of(from);
+        let mut through: Option<u32> = None;
+        let mut moved = false;
+        for step in 0..5u32 {
+            let mut best = at;
+            let mut best_cost = self.cost_of(at);
+            for k in 0..8u32 {
+                if let Some((next, _)) = self.neighbour(at, k) {
+                    if self.cost_of(next) < best_cost {
+                        best = next;
+                        best_cost = self.cost_of(next);
+                    }
+                }
+            }
+            if best == at {
+                break;
+            }
+            at = best;
+            moved = true;
+            if through == None {
+                if let Some(&i) = self.item.get(at as usize) {
+                    if i != 0 {
+                        through = Some(i.saturating_sub(1));
+                    }
+                }
+            }
+            // Short of the thing in the way.
+            if through != None && step >= 1 {
+                break;
+            }
+        }
+        if moved { Some(Way { toward: center(at), through }) } else { None }
+    }
+}

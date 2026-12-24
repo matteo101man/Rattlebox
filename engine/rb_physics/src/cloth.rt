@@ -1,0 +1,271 @@
+//! Verlet cloth: points, distance links, relaxation, tearing, wind and sphere or capsule colliders.
+//! Used for shoji paper, which a blade cuts and a body bursts.
+//!
+//! Ported from the user's Rust version of Cloth-Sim (https://github.com/Ashutos1997/Cloth-Sim), `Point`,
+//! `Constraint` and `Cloth` in its index.html, plus its wind and collider step.
+//!
+//! MIT License. Copyright (c) Ashutos1997 (Cloth-Sim authors).
+//! Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+//! associated documentation files (the "Software"), to deal in the Software without restriction, including
+//! without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//! copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+//! following conditions: The above copyright notice and this permission notice shall be included in all
+//! copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+//! KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+//! PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR
+//! ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+use crate::geom::{closest_between_segments, closest_on_segment, mix};
+use rb_math::scalar::{add, div, mul, of_u32, sub};
+use rb_math::{Vec3, sin_cos};
+
+const STEP: f32 = 1.0 / 120.0;
+const CONTACT_FRICTION: f32 = 0.82;
+
+#[derive(Clone, Copy)]
+pub struct ClothParams {
+    /// Velocity kept each step.
+    pub damping: f32,
+    pub iterations: u32,
+    /// A link breaks when stretched past this times its rest length.
+    pub tear: f32,
+    pub wind: f32,
+}
+
+impl ClothParams {
+    /// Taut paper in a frame: it barely stretches before it rips.
+    pub fn paper() -> ClothParams {
+        ClothParams { damping: 0.97, iterations: 6, tear: 1.6, wind: 0.2 }
+    }
+
+    pub fn linen() -> ClothParams {
+        ClothParams { damping: 0.996, iterations: 10, tear: 15.0, wind: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub position: Vec3,
+    pub previous: Vec3,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub a: u32,
+    pub b: u32,
+    pub rest: f32,
+    pub active: bool,
+}
+
+/// A capsule; a sphere is one whose ends are the same point.
+#[derive(Clone, Copy)]
+pub struct ClothCollider {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+
+#[derive(Drop)]
+pub struct Cloth {
+    pub points: Vec<Point>,
+    pub links: Vec<Link>,
+    pub params: ClothParams,
+    pub wind_strength: f32,
+    pub rows: u32,
+    pub columns: u32,
+    phase: f32,
+    pending: f32,
+}
+
+impl Cloth {
+    /// A sheet from `corner`, spanning `right` and `down`. With `framed` all four edges are held, as
+    /// paper in a shoji panel; without, only the top row.
+    pub fn sheet(corner: Vec3, right: Vec3, down: Vec3, rows: u32, columns: u32, framed: bool, params: ClothParams) -> Cloth {
+        let rows = rows.max(2).min(64);
+        let columns = columns.max(2).min(64);
+        let mut cloth = Cloth {
+            points: Vec::new(),
+            links: Vec::new(),
+            params,
+            wind_strength: 0.0,
+            rows,
+            columns,
+            phase: 0.0,
+            pending: 0.0,
+        };
+        for r in 0..rows {
+            for c in 0..columns {
+                let u = div(of_u32(c), of_u32(columns.saturating_sub(1)));
+                let v = div(of_u32(r), of_u32(rows.saturating_sub(1)));
+                let p = corner + right.scale(u) + down.scale(v);
+                let edge = r == 0
+                    || (framed && (c == 0 || r == rows.saturating_sub(1) || c == columns.saturating_sub(1)));
+                cloth.points.push(Point { position: p, previous: p, pinned: edge });
+            }
+        }
+        for r in 0..rows {
+            for c in 0..columns {
+                let at = r.wrapping_mul(columns).wrapping_add(c);
+                if c < columns.saturating_sub(1) {
+                    cloth.link(at, at.wrapping_add(1));
+                }
+                if r < rows.saturating_sub(1) {
+                    cloth.link(at, at.wrapping_add(columns));
+                    if c < columns.saturating_sub(1) {
+                        cloth.link(at, at.wrapping_add(columns).wrapping_add(1));
+                    }
+                }
+            }
+        }
+        cloth
+    }
+
+    fn position_of(&self, index: u32) -> Vec3 {
+        match self.points.get(index as usize) {
+            Some(p) => p.position,
+            None => Vec3::zero(),
+        }
+    }
+
+    fn link(&mut self, a: u32, b: u32) {
+        let rest = (self.position_of(a) - self.position_of(b)).length();
+        self.links.push(Link { a, b, rest, active: true });
+    }
+
+    pub fn torn(&self) -> u32 {
+        let mut n: u32 = 0;
+        for link in self.links.as_slice() {
+            if !link.active {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// Runs `dt` seconds in steps of 1/120 s, at most 8 of them.
+    pub fn advance(&mut self, dt: f32, colliders: &[ClothCollider]) {
+        self.pending = add(self.pending, dt.max(0.0)).min(mul(STEP, 8.0));
+        for _ in 0..8u32 {
+            if self.pending < mul(STEP, 0.9) {
+                break;
+            }
+            self.pending = sub(self.pending, STEP);
+            self.step(colliders);
+        }
+    }
+
+    pub fn step(&mut self, colliders: &[ClothCollider]) {
+        self.phase = add(self.phase, mul(1.8, STEP));
+        let (s, c) = sin_cos(self.phase);
+        let wind = Vec3::new(s, 0.0, mul(c, 0.6)).scale(mul(self.wind_strength, self.params.wind));
+        let accel = Vec3::new(0.0, -9.81, 0.0) + wind;
+        let damping = self.params.damping;
+        for p in self.points.iter_mut() {
+            if p.pinned {
+                continue;
+            }
+            let velocity = (p.position - p.previous).scale(damping);
+            p.previous = p.position;
+            p.position = p.position + velocity + accel.scale(mul(STEP, STEP));
+        }
+        for _ in 0..self.params.iterations {
+            self.relax();
+            self.collide(colliders);
+        }
+    }
+
+    fn relax(&mut self) {
+        let tear = self.params.tear;
+        for link in self.links.iter_mut() {
+            if !link.active {
+                continue;
+            }
+            let (a, b) = (link.a as usize, link.b as usize);
+            let (one, two) = match (self.points.get(a), self.points.get(b)) {
+                (Some(one), Some(two)) => (*one, *two),
+                _ => continue,
+            };
+            let d = two.position - one.position;
+            let distance = d.length().max(1.0e-6);
+            if distance > mul(link.rest, tear) {
+                link.active = false;
+                continue;
+            }
+            let fix = d.scale(div(sub(distance, link.rest), distance));
+            let (wa, wb) = match (one.pinned, two.pinned) {
+                (false, false) => (0.5, 0.5),
+                (false, true) => (1.0, 0.0),
+                (true, false) => (0.0, 1.0),
+                (true, true) => (0.0, 0.0),
+            };
+            match self.points.get_mut(a) {
+                Some(p) => p.position = p.position + fix.scale(wa),
+                None => {}
+            }
+            match self.points.get_mut(b) {
+                Some(p) => p.position = p.position - fix.scale(wb),
+                None => {}
+            }
+        }
+    }
+
+    fn collide(&mut self, colliders: &[ClothCollider]) {
+        for shape in colliders {
+            for p in self.points.iter_mut() {
+                if p.pinned {
+                    continue;
+                }
+                let (core, _) = closest_on_segment(p.position, shape.a, shape.b);
+                let e = p.position - core;
+                let d2 = e.length_squared();
+                if d2 >= mul(shape.radius, shape.radius) || d2 <= 1.0e-12 {
+                    continue;
+                }
+                let n = e.scale(div(1.0, d2.sqrt()));
+                p.position = core + n.scale(shape.radius);
+                let moved = p.position - p.previous;
+                let slide = moved - n.scale(moved.dot(n));
+                p.previous = p.position - slide.scale(CONTACT_FRICTION);
+            }
+        }
+    }
+
+    /// Cuts the links that a blade passes through, moving from `base0 tip0` to `base1 tip1`, and pushes
+    /// the freed points along the cut. Returns the number of links cut.
+    pub fn slash(&mut self, base0: Vec3, tip0: Vec3, base1: Vec3, tip1: Vec3) -> u32 {
+        let mut cut: u32 = 0;
+        let push = (tip1 - tip0).scale(0.02);
+        for step in 0..=8u32 {
+            let t = div(of_u32(step), 8.0);
+            let base = mix(base0, base1, t);
+            let tip = mix(tip0, tip1, t);
+            for link in self.links.iter_mut() {
+                if !link.active {
+                    continue;
+                }
+                let (a, b) = (link.a as usize, link.b as usize);
+                let (one, two) = match (self.points.get(a), self.points.get(b)) {
+                    (Some(one), Some(two)) => (*one, *two),
+                    _ => continue,
+                };
+                let (on_blade, on_link) = closest_between_segments(base, tip, one.position, two.position);
+                if (on_blade - on_link).length_squared() > mul(0.03, 0.03) {
+                    continue;
+                }
+                link.active = false;
+                cut = cut.saturating_add(1);
+                match self.points.get_mut(a) {
+                    Some(p) => {
+                        if !p.pinned {
+                            p.position = p.position + push;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        cut
+    }
+}

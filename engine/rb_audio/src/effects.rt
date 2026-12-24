@@ -1,0 +1,95 @@
+//! The game's effects, made once into a bank. A game keeps the handles.
+
+use crate::clip::{Bank, Clip};
+use crate::synth;
+use std::vec::Vec;
+
+/// Handles of the effects. Where there are several, a game picks among them so that repeats differ.
+#[derive(Clone, Copy)]
+pub struct Effects {
+    pub swing: [u32; 3],
+    pub clash: [u32; 3],
+    pub parry: u32,
+    pub flesh: [u32; 2],
+    pub cloth: [u32; 2],
+    pub step_tatami: [u32; 3],
+    pub step_wood: [u32; 3],
+    pub break_wood: u32,
+    pub break_paper: u32,
+    pub door_slide: u32,
+    /// Loops.
+    pub wind: u32,
+    pub insects: u32,
+    pub temple_bell: u32,
+    pub taiko: u32,
+    pub click: u32,
+    pub confirm: u32,
+}
+
+fn add(bank: &mut Bank, samples: Vec<f32>) -> u32 {
+    bank.add(Clip::mono(samples))
+}
+
+impl Effects {
+    /// The handles in a fixed order, with names, for tools and menus.
+    pub fn named(&self) -> [(&'static str, u32); 26] {
+        [
+            ("swing_1", self.swing[0]),
+            ("swing_2", self.swing[1]),
+            ("swing_3", self.swing[2]),
+            ("clash_1", self.clash[0]),
+            ("clash_2", self.clash[1]),
+            ("clash_3", self.clash[2]),
+            ("parry", self.parry),
+            ("flesh_1", self.flesh[0]),
+            ("flesh_2", self.flesh[1]),
+            ("cloth_1", self.cloth[0]),
+            ("cloth_2", self.cloth[1]),
+            ("step_tatami_1", self.step_tatami[0]),
+            ("step_tatami_2", self.step_tatami[1]),
+            ("step_tatami_3", self.step_tatami[2]),
+            ("step_wood_1", self.step_wood[0]),
+            ("step_wood_2", self.step_wood[1]),
+            ("step_wood_3", self.step_wood[2]),
+            ("break_wood", self.break_wood),
+            ("break_paper", self.break_paper),
+            ("door_slide", self.door_slide),
+            ("wind", self.wind),
+            ("insects", self.insects),
+            ("temple_bell", self.temple_bell),
+            ("taiko", self.taiko),
+            ("click", self.click),
+            ("confirm", self.confirm),
+        ]
+    }
+}
+
+/// Makes every effect. It takes a second or two in an optimised build.
+pub fn make(bank: &mut Bank) -> Effects {
+    Effects {
+        swing: [
+            add(bank, synth::swing(101, 1.0)),
+            add(bank, synth::swing(102, 1.25)),
+            add(bank, synth::swing(103, 0.75)),
+        ],
+        clash: [add(bank, synth::clash(201)), add(bank, synth::clash(202)), add(bank, synth::clash(203))],
+        parry: add(bank, synth::parry(301)),
+        flesh: [add(bank, synth::flesh(401)), add(bank, synth::flesh(402))],
+        cloth: [add(bank, synth::cloth(501)), add(bank, synth::cloth(502))],
+        step_tatami: [
+            add(bank, synth::step_tatami(601)),
+            add(bank, synth::step_tatami(602)),
+            add(bank, synth::step_tatami(603)),
+        ],
+        step_wood: [add(bank, synth::step_wood(701)), add(bank, synth::step_wood(702)), add(bank, synth::step_wood(703))],
+        break_wood: add(bank, synth::break_wood(801)),
+        break_paper: add(bank, synth::break_paper(802)),
+        door_slide: add(bank, synth::door_slide(803)),
+        wind: add(bank, synth::wind(901)),
+        insects: add(bank, synth::insects(902)),
+        temple_bell: add(bank, synth::temple_bell(903)),
+        taiko: add(bank, synth::taiko(904)),
+        click: add(bank, synth::wood_block(905, 1.6)),
+        confirm: add(bank, synth::small_bell()),
+    }
+}

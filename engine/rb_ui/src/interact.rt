@@ -1,0 +1,403 @@
+//! The mouse and the keyboard on the widgets, and their animation. Everything is in whole numbers, so
+//! the same input gives the same screen.
+
+
+use crate::{BarKind, Kind, Ui};
+use rb_input::{InputState, TextField};
+use rb_input::event;
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub enum UiEvent {
+    /// A button or menu item was chosen.
+    Clicked(u32),
+    /// A slider or toggle got a new value.
+    Changed(u32, u32),
+    /// The focus moved to this node.
+    Focused(u32),
+    /// Escape.
+    Back,
+}
+
+/// The pointer's shape that suits what is under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cursor {
+    Arrow,
+    Hand,
+    Text,
+    /// Along a slider.
+    Sideways,
+}
+
+fn focusable(kind: Kind) -> bool {
+    match kind {
+        Kind::Button | Kind::MenuItem | Kind::Slider | Kind::Toggle | Kind::Choice(_) | Kind::Key | Kind::Field => true,
+        Kind::Box | Kind::Label | Kind::Bar(_) | Kind::Image(_, _) | Kind::Stroke | Kind::Circle | Kind::Seal | Kind::Shade
+        | Kind::Paragraph | Kind::Scroll => false,
+    }
+}
+
+impl Ui {
+    fn can_focus(&self, id: u32) -> bool {
+        match self.nodes.get(id as usize) {
+            Some(n) => n.shown && focusable(n.kind),
+            None => false,
+        }
+    }
+
+    /// The next focusable node after the focused one, forward or back, going round.
+    fn step_focus(&self, forward: bool) -> Option<u32> {
+        let n = (self.nodes.len() & 0xffff) as u32;
+        if n == 0 {
+            return None;
+        }
+        let mut at = match self.focus {
+            Some(f) => f,
+            None => if forward { n - 1 } else { 0 },
+        };
+        let mut tried: u32 = 0;
+        while tried < n {
+            at = if forward {
+                if at >= n - 1 { 0 } else { at.saturating_add(1) }
+            } else {
+                if at == 0 { n - 1 } else { at.saturating_sub(1) }
+            };
+            if self.can_focus(at) {
+                return Some(at);
+            }
+            tried = tried.saturating_add(1);
+        }
+        None
+    }
+
+    /// The topmost focusable node under a point.
+    fn hit(&self, x: i32, y: i32) -> Option<u32> {
+        let mut i = self.nodes.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            if let Some(n) = self.nodes.get(i) {
+                let y_there = y.saturating_add(i32::from_le_bytes(n.lift.to_le_bytes()));
+                let inside = match n.cut {
+                    Some(cut) => cut.contains(x, y),
+                    None => true,
+                };
+                if n.shown && focusable(n.kind) && inside && n.rect.contains(x, y_there) {
+                    return Some((i & 0xffff) as u32);
+                }
+            }
+        }
+        None
+    }
+
+    /// The slider's value for a pointer at `x`.
+    fn slide(&mut self, id: u32, x: i32, events: &mut Vec<UiEvent>) {
+        let rect = self.rect(id);
+        let at = if x < 0 { 0 } else { x.unsigned_abs() };
+        let from = rect.x.saturating_add(12);
+        let span = rect.w.saturating_sub(24).max(1);
+        let along = at.saturating_sub(from).min(span);
+        let value = ((along as u64).saturating_mul(1000) / (span as u64)).min(1000) as u32;
+        if value != self.value(id) {
+            self.set_value(id, value);
+            events.push(UiEvent::Changed(id, value));
+        }
+    }
+
+    fn activate(&mut self, id: u32, events: &mut Vec<UiEvent>) {
+        let kind = match self.nodes.get(id as usize) {
+            Some(n) => n.kind,
+            None => return,
+        };
+        match kind {
+            Kind::Button | Kind::MenuItem | Kind::Key => events.push(UiEvent::Clicked(id)),
+            Kind::Choice(_) => self.turn(id, true, events),
+            Kind::Toggle => {
+                let value = if self.value(id) == 0 { 1000 } else { 0 };
+                self.set_value(id, value);
+                events.push(UiEvent::Changed(id, value));
+            }
+            Kind::Box | Kind::Label | Kind::Slider | Kind::Bar(_) | Kind::Image(_, _) | Kind::Stroke | Kind::Circle
+            | Kind::Seal | Kind::Shade | Kind::Paragraph | Kind::Scroll | Kind::Field => {}
+        }
+    }
+
+    /// What the pointer should look like at a point.
+    pub fn cursor_at(&self, x: i32, y: i32) -> Cursor {
+        match self.hit(x, y) {
+            Some(id) => match self.nodes.get(id as usize) {
+                Some(n) => match n.kind {
+                    Kind::Field => Cursor::Text,
+                    Kind::Slider => Cursor::Sideways,
+                    _ => Cursor::Hand,
+                },
+                None => Cursor::Arrow,
+            },
+            None => Cursor::Arrow,
+        }
+    }
+
+    /// Typing into the focused field.
+    fn edit(&mut self, id: u32, input: &InputState, events: &mut Vec<UiEvent>) {
+        let (old, cursor) = match self.nodes.get(id as usize) {
+            Some(n) => match n.kind {
+                Kind::Field => (n.text.clone(), n.value),
+                _ => return,
+            },
+            None => return,
+        };
+        let mut field = TextField::new(256);
+        for c in old.as_str().chars() {
+            field.chars.push(c as u32);
+        }
+        field.cursor = (cursor as usize).min(field.chars.len());
+        let done = field.update(input);
+        let mut new = std::string::String::new();
+        for &code in field.chars.as_slice() {
+            if let Some(c) = char::from_u32(code) {
+                new.push(c);
+            }
+        }
+        let changed = new.as_str() != old.as_str();
+        let at = (field.cursor & 0xffff) as u32;
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.text = new;
+            n.value = at;
+        }
+        if changed {
+            events.push(UiEvent::Changed(id, at));
+        }
+        if done {
+            events.push(UiEvent::Clicked(id));
+        }
+    }
+
+    /// The scroll box about a node, if any.
+    fn scroller(&self, id: u32) -> Option<u32> {
+        let mut at = id;
+        let mut steps: u32 = 0;
+        while steps < 64 {
+            let n = self.nodes.get(at as usize)?;
+            if let Kind::Scroll = n.kind {
+                return Some(at);
+            }
+            at = n.parent;
+            steps = steps.saturating_add(1);
+        }
+        None
+    }
+
+    /// Scrolls the focused node's box so that it shows. Takes effect at the next layout.
+    fn follow_focus(&mut self, id: u32) {
+        let around = match self.scroller(id) {
+            Some(s) => s,
+            None => return,
+        };
+        let node = self.rect(id);
+        let (window, scroll) = match self.nodes.get(around as usize) {
+            Some(n) => (n.rect, n.scroll),
+            None => return,
+        };
+        let top = node.y.saturating_sub(window.y);
+        let bottom = top.saturating_add(node.h);
+        let scroll = if top < scroll {
+            top
+        } else if bottom > scroll.saturating_add(window.h) {
+            bottom.saturating_sub(window.h)
+        } else {
+            scroll
+        };
+        if let Some(n) = self.nodes.get_mut(around as usize) {
+            n.scroll = scroll;
+        }
+    }
+
+    /// The wheel over a scroll box moves it, 40 pixels a step.
+    fn wheel(&mut self, x: i32, y: i32, steps: i32) -> bool {
+        let mut i = self.nodes.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            if let Some(n) = self.nodes.get_mut(i) {
+                if n.shown && matches!(n.kind, Kind::Scroll) && n.rect.contains(x, y) {
+                    let by = steps.unsigned_abs().min(1000).saturating_mul(40);
+                    let most = n.content.saturating_sub(n.rect.h);
+                    n.scroll = if steps > 0 { n.scroll.saturating_sub(by) } else { n.scroll.saturating_add(by).min(most) };
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The next or the previous of a choice, going round.
+    fn turn(&mut self, id: u32, forward: bool, events: &mut Vec<UiEvent>) {
+        let (count, old) = match self.nodes.get(id as usize) {
+            Some(n) => match n.kind {
+                Kind::Choice(count) => (count, n.value),
+                _ => return,
+            },
+            None => return,
+        };
+        if count < 2 {
+            return;
+        }
+        let value = if forward {
+            if old >= count - 1 { 0 } else { old.saturating_add(1) }
+        } else {
+            if old == 0 { count - 1 } else { old.saturating_sub(1) }
+        };
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.value = value.min(1000);
+        }
+        events.push(UiEvent::Changed(id, value));
+    }
+
+    fn nudge(&mut self, id: u32, up: bool, events: &mut Vec<UiEvent>) {
+        let kind = match self.nodes.get(id as usize) {
+            Some(n) => n.kind,
+            None => return,
+        };
+        match kind {
+            Kind::Slider => {
+                let old = self.value(id);
+                let value = if up { old.saturating_add(50).min(1000) } else { old.saturating_sub(50) };
+                if value != old {
+                    self.set_value(id, value);
+                    events.push(UiEvent::Changed(id, value));
+                }
+            }
+            Kind::Choice(_) => self.turn(id, up, events),
+            _ => {}
+        }
+    }
+
+    /// One frame: applies the input to the widgets, as laid out, and moves the animations on by `millis`.
+    pub fn update(&mut self, input: &InputState, millis: u32) -> Vec<UiEvent> {
+        let mut events = Vec::new();
+        let before = self.focus;
+        if let Some(f) = self.focus {
+            if !self.can_focus(f) {
+                self.focus = None;
+            }
+        }
+        let (mx, my) = input.mouse;
+        // The first position that is seen is where the pointer already was, not a movement.
+        let moved = self.last_mouse.0 >= 0 && (mx != self.last_mouse.0 || my != self.last_mouse.1);
+        self.last_mouse = (mx, my);
+        let under = self.hit(mx, my);
+        if moved {
+            if let Some(id) = under {
+                self.focus = Some(id);
+            }
+        }
+        if input.pressed(event::DOWN) || input.pressed(event::TAB) {
+            self.focus = self.step_focus(true);
+        }
+        if input.pressed(event::UP) {
+            self.focus = self.step_focus(false);
+        }
+        let mut wheeled = false;
+        if input.wheel.1 != 0 {
+            wheeled = self.wheel(mx, my, input.wheel.1);
+        }
+        let typing = match self.focus {
+            Some(f) => match self.nodes.get(f as usize) {
+                Some(n) => matches!(n.kind, Kind::Field),
+                None => false,
+            },
+            None => false,
+        };
+        if typing {
+            if let Some(f) = self.focus {
+                self.edit(f, input, &mut events);
+            }
+        }
+        if let Some(f) = self.focus {
+            if input.pressed(event::LEFT) {
+                self.nudge(f, false, &mut events);
+            }
+            if input.pressed(event::RIGHT) {
+                self.nudge(f, true, &mut events);
+            }
+            if input.wheel.1 != 0 && !wheeled {
+                self.nudge(f, input.wheel.1 > 0, &mut events);
+            }
+            if input.pressed(event::ENTER) || input.pressed(event::SPACE) {
+                self.activate(f, &mut events);
+            }
+        }
+        if input.pressed(event::ESCAPE) {
+            events.push(UiEvent::Back);
+        }
+        if input.pressed(event::MOUSE_LEFT) {
+            if let Some(id) = under {
+                self.focus = Some(id);
+                let kind = match self.nodes.get(id as usize) {
+                    Some(n) => n.kind,
+                    None => Kind::Box,
+                };
+                match kind {
+                    Kind::Slider => self.dragging = Some(id),
+                    // The left third goes back.
+                    Kind::Choice(_) => {
+                        let r = self.rect(id);
+                        let at = if mx < 0 { 0 } else { mx.unsigned_abs() };
+                        let forward = at >= r.x.saturating_add(r.w / 3 * 2);
+                        self.turn(id, forward, &mut events);
+                    }
+                    _ => self.activate(id, &mut events),
+                }
+            }
+        }
+        if let Some(id) = self.dragging {
+            if input.down(event::MOUSE_LEFT) || input.pressed(event::MOUSE_LEFT) {
+                self.slide(id, mx, &mut events);
+            } else {
+                self.dragging = None;
+            }
+        }
+        if let Some(f) = self.focus {
+            let changed = match before {
+                Some(b) => b != f,
+                None => true,
+            };
+            if changed {
+                events.push(UiEvent::Focused(f));
+                // The pointer scrolls with the wheel; the keys bring the focus into view.
+                if !moved {
+                    self.follow_focus(f);
+                }
+            }
+        }
+        self.animate(millis);
+        events
+    }
+
+    /// Moves highlights and bar trails on by `millis`.
+    pub fn animate(&mut self, millis: u32) {
+        let millis = millis.min(1000);
+        self.age = self.age.saturating_add(millis);
+        let focus = match self.focus {
+            Some(f) => f,
+            None => crate::NONE,
+        };
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if let Some(n) = self.nodes.get_mut(i) {
+                let step = millis.saturating_mul(8);
+                n.glow = if focus == ((i & 0xffff_ffff) as u32) {
+                    n.glow.saturating_add(step).min(1000)
+                } else {
+                    n.glow.saturating_sub(millis.saturating_mul(5))
+                };
+                if n.trail < n.value {
+                    n.trail = n.value;
+                } else if n.hold > 0 {
+                    n.hold = n.hold.saturating_sub(millis);
+                } else {
+                    n.trail = n.trail.saturating_sub(millis.saturating_mul(2) / 3).max(n.value);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}

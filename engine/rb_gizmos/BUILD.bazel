@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_gizmos",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_math",
+        "//rb_render",
+        "//rb_text",
+        "//rb_ui",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_gizmos_test",
+    size = "small",
+    crate = ":rb_gizmos",
+)

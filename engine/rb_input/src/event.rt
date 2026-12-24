@@ -1,0 +1,127 @@
+//! One thing that the player did, and its wire form.
+
+use rb_platform::Event;
+
+/// Codes of keys are X keysyms (letters in lower case). Mouse buttons are `MOUSE + number`.
+pub const MOUSE: u32 = 0x2000_0000;
+pub const MOUSE_LEFT: u32 = MOUSE + 1;
+pub const MOUSE_MIDDLE: u32 = MOUSE + 2;
+pub const MOUSE_RIGHT: u32 = MOUSE + 3;
+
+pub const BACKSPACE: u32 = 0xff08;
+pub const TAB: u32 = 0xff09;
+pub const ENTER: u32 = 0xff0d;
+pub const ESCAPE: u32 = 0xff1b;
+pub const DELETE: u32 = 0xffff;
+pub const HOME: u32 = 0xff50;
+pub const LEFT: u32 = 0xff51;
+pub const UP: u32 = 0xff52;
+pub const RIGHT: u32 = 0xff53;
+pub const DOWN: u32 = 0xff54;
+pub const END: u32 = 0xff57;
+pub const SHIFT: u32 = 0xffe1;
+pub const CONTROL: u32 = 0xffe3;
+pub const ALT: u32 = 0xffe9;
+pub const SPACE: u32 = 0x20;
+
+#[derive(Clone, Copy)]
+pub enum Input {
+    /// A key or a mouse button went down or up.
+    Down(u32),
+    Up(u32),
+    /// The pointer's place in the window.
+    Move(i32, i32),
+    /// Movement while the pointer is captured.
+    Look(i32, i32),
+    Wheel(i32, i32),
+    /// A typed character.
+    Char(u32),
+    Focus(bool),
+}
+
+/// The input that a window event carries, if it carries one.
+pub fn from_event(event: Event) -> Option<Input> {
+    match event {
+        Event::KeyDown(k) => Some(Input::Down(k)),
+        Event::KeyUp(k) => Some(Input::Up(k)),
+        Event::ButtonDown(b, x, y) => {
+            let _place = (x, y);
+            Some(Input::Down(MOUSE + b as u32))
+        }
+        Event::ButtonUp(b, _, _) => Some(Input::Up(MOUSE + b as u32)),
+        Event::Motion(x, y) => Some(Input::Move(x, y)),
+        Event::MouseDelta(x, y) => Some(Input::Look(x, y)),
+        Event::Wheel(x, y) => Some(Input::Wheel(x, y)),
+        Event::Text(c) => Some(Input::Char(c)),
+        Event::Focus(f) => Some(Input::Focus(f)),
+        Event::Resize(_, _) | Event::Close | Event::Error(_, _) => None,
+    }
+}
+
+/// The fixed-size form of an input.
+#[derive(Clone, Copy)]
+pub struct Wire {
+    pub kind: u8,
+    pub code: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// The wire form. `decode` gives the input back: this is what makes a replay equal to its recording.
+pub fn encode(input: Input) -> Wire
+    ensures down { (c : _) → input ≡ types.event-Input.Down c → (result.kind ≡ 1) × (result.code ≡ c) }
+    ensures up { (c : _) → input ≡ types.event-Input.Up c → (result.kind ≡ 2) × (result.code ≡ c) }
+    ensures moved { (a b : _) → input ≡ types.event-Input.Move a b → (result.kind ≡ 3) × (result.x ≡ a) × (result.y ≡ b) }
+    ensures look { (a b : _) → input ≡ types.event-Input.Look a b → (result.kind ≡ 4) × (result.x ≡ a) × (result.y ≡ b) }
+    ensures wheel { (a b : _) → input ≡ types.event-Input.Wheel a b → (result.kind ≡ 5) × (result.x ≡ a) × (result.y ≡ b) }
+    ensures typed { (c : _) → input ≡ types.event-Input.Char c → (result.kind ≡ 6) × (result.code ≡ c) }
+    ensures focus { (f : _) → input ≡ types.event-Input.Focus f → (result.kind ≡ 7) × ((f ≡ true → result.code ≡ 1) × (f ≡ false → result.code ≡ 0)) }
+{
+    match input {
+        Input::Down(c) => Wire { kind: 1, code: c, x: 0, y: 0 },
+        Input::Up(c) => Wire { kind: 2, code: c, x: 0, y: 0 },
+        Input::Move(x, y) => Wire { kind: 3, code: 0, x, y },
+        Input::Look(x, y) => Wire { kind: 4, code: 0, x, y },
+        Input::Wheel(x, y) => Wire { kind: 5, code: 0, x, y },
+        Input::Char(c) => Wire { kind: 6, code: c, x: 0, y: 0 },
+        Input::Focus(f) => Wire { kind: 7, code: if f { 1 } else { 0 }, x: 0, y: 0 },
+    }
+}
+
+pub fn decode(w: Wire) -> Option<Input>
+    ensures down { w.kind ≡ 1 → result ≡ Some (types.event-Input.Down w.code) }
+    ensures up { w.kind ≡ 2 → result ≡ Some (types.event-Input.Up w.code) }
+    ensures moved { w.kind ≡ 3 → result ≡ Some (types.event-Input.Move w.x w.y) }
+    ensures look { w.kind ≡ 4 → result ≡ Some (types.event-Input.Look w.x w.y) }
+    ensures wheel { w.kind ≡ 5 → result ≡ Some (types.event-Input.Wheel w.x w.y) }
+    ensures typed { w.kind ≡ 6 → result ≡ Some (types.event-Input.Char w.code) }
+    ensures focused { w.kind ≡ 7 → w.code ≡ 1 → result ≡ Some (types.event-Input.Focus true) }
+    ensures unfocused { w.kind ≡ 7 → w.code ≡ 0 → result ≡ Some (types.event-Input.Focus false) }
+{
+    match w.kind {
+        1 => Some(Input::Down(w.code)),
+        2 => Some(Input::Up(w.code)),
+        3 => Some(Input::Move(w.x, w.y)),
+        4 => Some(Input::Look(w.x, w.y)),
+        5 => Some(Input::Wheel(w.x, w.y)),
+        6 => Some(Input::Char(w.code)),
+        7 => Some(Input::Focus(w.code != 0)),
+        _ => None,
+    }
+}
+
+/// Writes and reads back one input; proved to give the same one.
+pub fn through_the_wire(input: Input) -> Option<Input>
+    ensures { result ≡ Some input }
+{
+    match input {
+        Input::Down(c) => decode(encode(Input::Down(c))),
+        Input::Up(c) => decode(encode(Input::Up(c))),
+        Input::Move(x, y) => decode(encode(Input::Move(x, y))),
+        Input::Look(x, y) => decode(encode(Input::Look(x, y))),
+        Input::Wheel(x, y) => decode(encode(Input::Wheel(x, y))),
+        Input::Char(c) => decode(encode(Input::Char(c))),
+        Input::Focus(true) => decode(encode(Input::Focus(true))),
+        Input::Focus(false) => decode(encode(Input::Focus(false))),
+    }
+}

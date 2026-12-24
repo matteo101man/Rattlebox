@@ -1,0 +1,142 @@
+//! Plays a 440 Hz tone for two seconds, records the sink's monitor, and prints what the server reports.
+
+#![targets("x86_64-linux")]
+
+use rb_platform::pulse::{self, Message, Pulse, StreamConfig};
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() {
+    match run() {
+        Ok(()) => {}
+        Err(e) => println!("error: {}", e),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run() -> std::io::Result<()> {
+    let capture = std::env::var_bytes(b"SPIKE_NO_RECORD").is_none();
+    let mut recorder = Pulse::connect(b"rattlebox spike recorder")?;
+    let record = if capture { recorder.open_record(b"@DEFAULT_MONITOR@", 48000, 1, 480)? } else { 0 };
+    let mut player = Pulse::connect(b"rattlebox spike")?;
+    let config = StreamConfig { rate: 48000, channels: 2, target_frames: 1440, request_frames: 480 };
+    let info = player.open_playback(config)?;
+    println!(
+        "stream channel {} first_request {} target {} prebuf {} minreq {} sink_latency_us {}",
+        info.channel, info.first_request, info.target_bytes, info.prebuffer_bytes, info.request_bytes,
+        info.sink_latency_micros
+    );
+    let mut staging = Vec::new();
+    let total: u32 = 96000;
+    let mut sent: u32 = 0;
+    let mut owed: u32 = info.first_request;
+    let mut underflows: u32 = 0;
+    let mut requests: u32 = 0;
+    let mut next_query: u32 = 12000;
+    let mut query_tag: u32 = 0xffff_fff0;
+    let mut phase: f32 = 0.0;
+    while sent < total {
+        let frames = owed / 8;
+        if frames > 0 {
+            let mut block = Vec::new();
+            let mut i: u32 = 0;
+            while i < frames {
+                let s = f32::from_bits(phase.sin().to_bits());
+                let v = scaled(s, 0.2);
+                block.push(v);
+                block.push(v);
+                phase = step(phase);
+                i = i.saturating_add(1);
+            }
+            player.write_samples(info.channel, block.as_slice(), &mut staging)?;
+            sent = sent.saturating_add(frames);
+            owed = 0;
+        }
+        if sent >= next_query {
+            query_tag = player.query_timing(info.channel)?;
+            next_query = next_query.saturating_add(12000);
+        }
+        match player.read()? {
+            Message::Request(_, n) => {
+                owed = owed.saturating_add(n);
+                requests = requests.saturating_add(1);
+            }
+            Message::Underflow(_) => underflows = underflows.saturating_add(1),
+            Message::Started(_) => println!("server: stream started"),
+            Message::Reply(tag, data) => {
+                if tag == query_tag {
+                    match pulse::parse_timing(data.as_slice()) {
+                        Some(t) => println!(
+                            "timing: playing {} sink_us {} write {} read {} underrun_for {} playing_for {}",
+                            t.playing, t.sink_micros, t.write_index, t.read_index, t.underrun_for, t.playing_for
+                        ),
+                        None => println!("timing: reply not understood"),
+                    }
+                }
+            }
+            Message::Refused(_, code) => println!("server error {}", code),
+            _ => {}
+        }
+    }
+    println!("sent {} frames, {} requests, {} underflows", sent, requests, underflows);
+
+    // Count the zero crossings and the peak of what came back from the monitor.
+    let mut frames: u32 = 0;
+    let mut peak = 0.0f32;
+    let mut crossings: u32 = 0;
+    let mut last = 0.0f32;
+    let mut loud: u32 = 0;
+    while capture && frames < 120000 {
+        match recorder.read()? {
+            Message::Data(channel, data) => {
+                if channel == record {
+                    let mut at: usize = 0;
+                    while at.saturating_add(4) <= data.len() {
+                        let v = match data.get(at..at.saturating_add(4)) {
+                            Some(q) => match q.first_chunk::<4>() {
+                                Some(&four) => f32::from_le_bytes(four),
+                                None => 0.0,
+                            },
+                            None => 0.0,
+                        };
+                        if v.abs() > peak {
+                            peak = v.abs();
+                        }
+                        if v.abs() > 0.001 {
+                            loud = loud.saturating_add(1);
+                        }
+                        if last <= 0.0 && v > 0.0 {
+                            crossings = crossings.saturating_add(1);
+                        }
+                        last = v;
+                        frames = frames.saturating_add(1);
+                        at = at.saturating_add(4);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    println!("monitor: {} frames, {} non-silent, peak {}, rising crossings {}", frames, loud, peak, crossings);
+    Ok(())
+}
+
+#[never_panics]
+fn scaled(a: f32, b: f32) -> f32 {
+    use core::num::MaybeNan;
+    let v = MaybeNan::<f32>::new(a) * MaybeNan::<f32>::new(b);
+    f32::from_bits(v.to_bits())
+}
+
+#[never_panics]
+fn step(phase: f32) -> f32 {
+    use core::num::MaybeNan;
+    let mut v = MaybeNan::<f32>::new(phase) + MaybeNan::<f32>::new(440.0 * 6.2831853 / 48000.0);
+    let tau = MaybeNan::<f32>::new(6.2831853);
+    if f32::from_bits(v.to_bits()) > 6.2831853 {
+        v = v - tau;
+    }
+    f32::from_bits(v.to_bits())
+}

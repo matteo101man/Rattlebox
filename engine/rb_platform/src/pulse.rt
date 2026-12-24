@@ -1,0 +1,345 @@
+//! A client of the PulseAudio server over its unix socket (`/mnt/wslg/PulseServer` under WSLg).
+//! One connection serves one stream. The socket blocks, with a read timeout of 2 seconds.
+
+use crate::pulse_wire as wire;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use std::vec::Vec;
+
+/// Frame counts are per channel.
+#[derive(Clone, Copy)]
+pub struct StreamConfig {
+    pub rate: u32,
+    pub channels: u8,
+    /// The server's buffer. It sets the latency.
+    pub target_frames: u32,
+    /// The smallest request of the server.
+    pub request_frames: u32,
+}
+
+/// What the server answered for a new stream. Sizes are in bytes.
+#[derive(Clone, Copy)]
+pub struct StreamInfo {
+    pub channel: u32,
+    pub first_request: u32,
+    pub target_bytes: u32,
+    pub prebuffer_bytes: u32,
+    pub request_bytes: u32,
+    /// The latency that the server has set on the sink, in microseconds.
+    pub sink_latency_micros: u64,
+}
+
+/// The server's answer to a timing query.
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub sink_micros: u64,
+    pub playing: bool,
+    /// Bytes that the server has received, and has played.
+    pub write_index: u64,
+    pub read_index: u64,
+    pub underrun_for: u64,
+    pub playing_for: u64,
+}
+
+#[derive(Drop)]
+pub enum Message {
+    /// The server wants this many more bytes on this channel.
+    Request(u32, u32),
+    /// The tag of the command, and the rest of the reply.
+    Reply(u32, Vec<u8>),
+    Refused(u32, u32),
+    Underflow(u32),
+    Overflow(u32),
+    Started(u32),
+    Killed(u32),
+    /// Recorded bytes on a channel.
+    Data(u32, Vec<u8>),
+    Other(u32),
+}
+
+#[derive(Drop)]
+pub struct Pulse {
+    stream: UnixStream,
+    tag: u32,
+}
+
+fn failure() -> io::Error {
+    io::Error::from(ErrorKind::InvalidData)
+}
+
+fn refused() -> io::Error {
+    io::Error::from(ErrorKind::PermissionDenied)
+}
+
+fn be(head: &[u8; 20], at: usize) -> u32 {
+    let mut four = [0u8; 4];
+    let mut k: usize = 0;
+    while k < 4 {
+        four[k & 3] = match head.get(at.saturating_add(k)) {
+            Some(&b) => b,
+            None => 0,
+        };
+        k = k.saturating_add(1);
+    }
+    u32::from_be_bytes(four)
+}
+
+impl Pulse {
+    /// Connects, authenticates and names the client.
+    #[partial]
+    #[unconfined]
+    pub fn connect(name: &[u8]) -> io::Result<Pulse> {
+        let stream = UnixStream::connect("/mnt/wslg/PulseServer")?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut pulse = Pulse { stream, tag: 0 };
+
+        let mut body = Vec::new();
+        wire::tag_u32(&mut body, wire::VERSION);
+        let cookie = [0u8; 256];
+        wire::tag_bytes(&mut body, cookie.as_slice());
+        let _auth = pulse.ask(wire::AUTH, body.as_slice())?;
+
+        let mut body = Vec::new();
+        wire::proplist_start(&mut body);
+        wire::property(&mut body, b"application.name", name);
+        wire::tag_null_string(&mut body);
+        let _name = pulse.ask(wire::SET_CLIENT_NAME, body.as_slice())?;
+        Ok(pulse)
+    }
+
+    /// Sends one command, and gives its tag.
+    #[partial]
+    #[unconfined]
+    pub fn command(&mut self, command: u32, body: &[u8]) -> io::Result<u32> {
+        let tag = self.tag;
+        self.tag = tag.wrapping_add(1);
+        let mut payload = Vec::new();
+        wire::tag_u32(&mut payload, command);
+        wire::tag_u32(&mut payload, tag);
+        for &b in body {
+            payload.push(b);
+        }
+        let mut out = Vec::new();
+        wire::put_descriptor(&mut out, (payload.len() & 0xffff_ffff) as u32, wire::CONTROL);
+        for &b in payload.as_slice() {
+            out.push(b);
+        }
+        self.stream.write_all(out.as_slice())?;
+        Ok(tag)
+    }
+
+    /// Sends a command and waits for its reply. Other messages that come first are dropped, so use it only
+    /// while no stream is running.
+    #[partial]
+    #[unconfined]
+    pub fn ask(&mut self, command: u32, body: &[u8]) -> io::Result<Vec<u8>> {
+        let tag = self.command(command, body)?;
+        loop {
+            match self.read()? {
+                Message::Reply(t, data) => {
+                    if t == tag {
+                        return Ok(data);
+                    }
+                }
+                Message::Refused(t, _code) => {
+                    if t == tag {
+                        return Err(refused());
+                    }
+                }
+                Message::Data(_, _)
+                | Message::Request(_, _)
+                | Message::Underflow(_)
+                | Message::Overflow(_)
+                | Message::Started(_)
+                | Message::Killed(_)
+                | Message::Other(_) => {}
+            }
+        }
+    }
+
+    /// Waits for the next message.
+    #[partial]
+    #[unconfined]
+    pub fn read(&mut self) -> io::Result<Message> {
+        let mut head = [0u8; 20];
+        self.stream.read_exact(&mut head)?;
+        let size = be(&head, 0) as usize;
+        let channel = be(&head, 4);
+        if size > 4 * 1024 * 1024 {
+            return Err(failure());
+        }
+        let mut data = vec![0u8; size];
+        self.stream.read_exact(data.as_mut_slice())?;
+        if channel != wire::CONTROL {
+            return Ok(Message::Data(channel, data));
+        }
+        let mut r = wire::Reader::new(data.as_slice());
+        let command = r.u32();
+        let tag = r.u32();
+        if !r.ok {
+            return Err(failure());
+        }
+        Ok(match command {
+            wire::REPLY => {
+                let mut rest = Vec::new();
+                let mut i: usize = 10;
+                while i < data.len() {
+                    rest.push(match data.get(i) {
+                        Some(&b) => b,
+                        None => 0,
+                    });
+                    i = i.saturating_add(1);
+                }
+                Message::Reply(tag, rest)
+            }
+            wire::ERROR => Message::Refused(tag, r.u32()),
+            wire::REQUEST => {
+                let channel = r.u32();
+                let bytes = r.u32();
+                Message::Request(channel, bytes)
+            }
+            wire::UNDERFLOW => Message::Underflow(r.u32()),
+            wire::OVERFLOW => Message::Overflow(r.u32()),
+            wire::STARTED => Message::Started(r.u32()),
+            wire::STREAM_KILLED => Message::Killed(r.u32()),
+            other => Message::Other(other),
+        })
+    }
+
+    /// A playback stream of 32-bit floats on the default sink.
+    #[partial]
+    #[unconfined]
+    pub fn open_playback(&mut self, config: StreamConfig) -> io::Result<StreamInfo> {
+        let frame = (config.channels as u32).saturating_mul(4);
+        let mut body = Vec::new();
+        wire::tag_sample_spec(&mut body, wire::FLOAT32LE, config.channels, config.rate);
+        wire::tag_channel_map(&mut body, config.channels);
+        wire::tag_u32(&mut body, wire::NONE);
+        wire::tag_null_string(&mut body);
+        wire::tag_u32(&mut body, wire::NONE); // maxlength
+        wire::tag_bool(&mut body, false); // corked
+        wire::tag_u32(&mut body, config.target_frames.saturating_mul(frame));
+        wire::tag_u32(&mut body, wire::NONE); // prebuf: as much as the target
+        wire::tag_u32(&mut body, config.request_frames.saturating_mul(frame));
+        wire::tag_u32(&mut body, 0); // sync id
+        wire::tag_volume(&mut body, config.channels);
+        // no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
+        let mut i = 0;
+        while i < 7 {
+            wire::tag_bool(&mut body, false);
+            i = i + 1;
+        }
+        wire::tag_bool(&mut body, false); // muted
+        wire::tag_bool(&mut body, true); // adjust_latency
+        wire::proplist_start(&mut body);
+        wire::property(&mut body, b"media.name", b"game audio");
+        wire::property(&mut body, b"media.role", b"game");
+        wire::tag_null_string(&mut body);
+        let reply = self.ask(wire::CREATE_PLAYBACK_STREAM, body.as_slice())?;
+
+        let mut r = wire::Reader::new(reply.as_slice());
+        let channel = r.u32();
+        let _sink_input = r.u32();
+        let first_request = r.u32();
+        let _maxlength = r.u32();
+        let target_bytes = r.u32();
+        let prebuffer_bytes = r.u32();
+        let request_bytes = r.u32();
+        let _spec = r.sample_spec();
+        r.skip_channel_map();
+        let _sink = r.u32();
+        r.skip_string();
+        let _suspended = r.boolean();
+        let sink_latency_micros = r.u64();
+        if !r.ok {
+            return Err(failure());
+        }
+        Ok(StreamInfo {
+            channel,
+            first_request,
+            target_bytes,
+            prebuffer_bytes,
+            request_bytes,
+            sink_latency_micros,
+        })
+    }
+
+    /// A record stream of 32-bit floats from a named source, for example a sink's monitor. Gives the channel.
+    #[partial]
+    #[unconfined]
+    pub fn open_record(&mut self, source: &[u8], rate: u32, channels: u8, fragment_frames: u32) -> io::Result<u32> {
+        let frame = (channels as u32).saturating_mul(4);
+        let mut body = Vec::new();
+        wire::tag_sample_spec(&mut body, wire::FLOAT32LE, channels, rate);
+        wire::tag_channel_map(&mut body, channels);
+        wire::tag_u32(&mut body, wire::NONE);
+        wire::tag_string(&mut body, source);
+        wire::tag_u32(&mut body, wire::NONE); // maxlength
+        wire::tag_bool(&mut body, false); // corked
+        wire::tag_u32(&mut body, fragment_frames.saturating_mul(frame));
+        let mut i = 0;
+        while i < 7 {
+            wire::tag_bool(&mut body, false);
+            i = i + 1;
+        }
+        wire::tag_bool(&mut body, false); // peak_detect
+        wire::tag_bool(&mut body, true); // adjust_latency
+        wire::proplist_start(&mut body);
+        wire::property(&mut body, b"media.name", b"monitor capture");
+        wire::tag_null_string(&mut body);
+        wire::tag_u32(&mut body, wire::NONE); // direct_on_input
+        let reply = self.ask(wire::CREATE_RECORD_STREAM, body.as_slice())?;
+        let mut r = wire::Reader::new(reply.as_slice());
+        let channel = r.u32();
+        if !r.ok {
+            return Err(failure());
+        }
+        Ok(channel)
+    }
+
+    /// Sends samples for a playback stream.
+    #[partial]
+    #[unconfined]
+    pub fn write_samples(&mut self, channel: u32, samples: &[f32], staging: &mut Vec<u8>) -> io::Result<()> {
+        staging.clear();
+        wire::put_descriptor(staging, (samples.len().saturating_mul(4) & 0xffff_ffff) as u32, channel);
+        for &s in samples {
+            let b = s.to_le_bytes();
+            staging.push(b[0]);
+            staging.push(b[1]);
+            staging.push(b[2]);
+            staging.push(b[3]);
+        }
+        self.stream.write_all(staging.as_slice())
+    }
+
+    /// Asks for the stream's timing. The reply has the returned tag; give it to `parse_timing`.
+    #[partial]
+    #[unconfined]
+    pub fn query_timing(&mut self, channel: u32) -> io::Result<u32> {
+        let mut body = Vec::new();
+        wire::tag_u32(&mut body, channel);
+        wire::tag_timeval(&mut body, 0, 0);
+        self.command(wire::GET_PLAYBACK_LATENCY, body.as_slice())
+    }
+}
+
+pub fn parse_timing(reply: &[u8]) -> Option<Timing> {
+    let mut r = wire::Reader::new(reply);
+    let sink_micros = r.u64();
+    let _source = r.u64();
+    let playing = r.boolean();
+    let _local = r.timeval();
+    let _remote = r.timeval();
+    let write_index = r.u64();
+    let read_index = r.u64();
+    let underrun_for = r.u64();
+    let playing_for = r.u64();
+    if r.ok {
+        Some(Timing { sink_micros, playing, write_index, read_index, underrun_for, playing_for })
+    } else {
+        None
+    }
+}

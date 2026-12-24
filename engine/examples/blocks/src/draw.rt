@@ -1,0 +1,174 @@
+//! The picture of a frame.
+
+use std::vec::Vec;
+
+use rb_ecs::query;
+use rb_math::scalar::{add, mul, neg, of_u32, sub};
+use rb_render::UiList;
+use rb_sprite::{Align, Animation, Camera2d, Canvas, GlyphSheet, Label, Mode, Slicing, Sprite, TileMap, disc, label, line};
+use rb_text::{Face, Text};
+
+use crate::art::{BALL_CELL, CAPSULE_CELL, FLOOR_CELL, PADDLE_CELL, PANEL_CELL, STEEL_CELL, atlas};
+use crate::levels::level_of;
+use crate::play::{BALL_RADIUS, HALF_H, HALF_W, PADDLE_Y, STEEL, Screen, World};
+
+/// UI texture handles: the glyphs and the atlas.
+pub const GLYPH_TEXTURE: u32 = 1;
+pub const ART_TEXTURE: u32 = 2;
+
+/// The field, 480 by 360 units, as large as the window allows.
+pub fn camera(width: u32, height: u32) -> Camera2d {
+    Camera2d::fit(width, height, [480.0, 360.0], [0.0, 0.0])
+}
+
+fn number(mut n: u32, out: &mut Vec<u8>) {
+    let mut digits = [0u8; 10];
+    let mut k = 0usize;
+    loop {
+        if let Some(d) = digits.get_mut(k) {
+            *d = b'0'.saturating_add((n % 10) as u8);
+        }
+        n = n / 10;
+        k = k.saturating_add(1);
+        if n == 0 || k >= 10 {
+            break;
+        }
+    }
+    while k > 0 {
+        k = k.saturating_sub(1);
+        if let Some(&d) = digits.get(k) {
+            out.push(d);
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Pen<'a> {
+    canvas: &'a mut Canvas,
+    text: &'a mut Text,
+    camera: Camera2d,
+}
+
+impl<'a> Pen<'a> {
+    fn say(&mut self, words: &str, at: [f32; 2], size: f32, color: [u8; 4], face: Face, align: Align) {
+        let style = Label { face, size, align, color, z: 20 };
+        let sheet = GlyphSheet { texture: GLYPH_TEXTURE };
+        label(self.canvas, self.text, sheet, &self.camera, style, at, words);
+    }
+
+    /// "SCORE 120" and the like.
+    fn count(&mut self, words: &str, value: u32, at: [f32; 2], align: Align) {
+        let mut line: Vec<u8> = Vec::new();
+        line.extend_from_slice(words.as_bytes());
+        line.push(b' ');
+        number(value, &mut line);
+        if let Ok(s) = core::str::from_utf8(line.as_slice()) {
+            self.say(s, at, 13.0, [222, 214, 196, 255], Face::Regular, align);
+        }
+    }
+
+    fn panel(&mut self, size: [f32; 2]) {
+        let mut s = atlas(ART_TEXTURE).sprite(PANEL_CELL, [0.0, 0.0], size);
+        s.z = 10;
+        self.canvas.sliced(s, Slicing { margins: [12.0, 12.0, 12.0, 12.0], region: [64.0, 64.0], scale: 0.5 });
+    }
+}
+
+const WHITE: [u8; 4] = [240, 236, 224, 255];
+const GOLD: [u8; 4] = [236, 190, 96, 255];
+const DIM: [u8; 4] = [140, 134, 150, 255];
+
+fn floor(canvas: &mut Canvas, camera: &Camera2d) {
+    let mut floor = TileMap::new(15, 12, atlas(ART_TEXTURE), 32.0);
+    floor.origin = [neg(HALF_W), neg(HALF_H)];
+    floor.z = -10;
+    for row in 0..12u32 {
+        for column in 0..15u32 {
+            let tile = (FLOOR_CELL + 1).saturating_add(row.saturating_add(column) % 2);
+            floor.set(column, row, (tile & 0xffff) as u16);
+        }
+    }
+    floor.draw(camera, canvas);
+}
+
+fn field(world: &mut World, canvas: &mut Canvas, camera: &Camera2d) {
+    let art = atlas(ART_TEXTURE);
+    for x in [neg(HALF_W), HALF_W] {
+        line(canvas, [x, neg(HALF_H)], [x, HALF_H], 3.0, [214, 170, 90, 255], -5);
+    }
+    query!(world, (entity, b: ref brick) {
+        let rect = b.rect();
+        let cell = if b.hits == STEEL { STEEL_CELL } else { b.hits.saturating_sub(1).min(2) };
+        canvas.push(art.sprite(cell, rect.center, [mul(rect.half[0], 2.0), mul(rect.half[1], 2.0)]));
+    });
+    let half = world.paddle_half();
+    let paddle = art.sprite(PADDLE_CELL, [world.paddle, PADDLE_Y], [mul(half, 2.0), 10.0]);
+    canvas.sliced(paddle, Slicing { margins: [8.0, 8.0, 8.0, 8.0], region: [64.0, 64.0], scale: 0.4 });
+    let elapsed_ms = world.time.fixed_elapsed_ns / 1_000_000;
+    let spin = Animation { first: CAPSULE_CELL, count: 4, frame_ms: 90, mode: Mode::Loop };
+    query!(world, (entity, c: ref capsule) {
+        let mut s = art.sprite(spin.at(elapsed_ms), c.at, [16.0, 16.0]);
+        s.z = 2;
+        canvas.push(s);
+    });
+    query!(world, (entity, b: ref ball) {
+        let side = mul(BALL_RADIUS, 2.0);
+        let mut s = art.sprite(BALL_CELL, b.at, [side, side]);
+        s.z = 3;
+        canvas.push(s);
+    });
+    query!(world, (entity, s: ref spark) {
+        let alpha = (s.life.min(30).saturating_mul(8) & 0xff) as u8;
+        let color = if s.tone % 2 == 0 { [240, 170, 90, alpha] } else { [250, 226, 150, alpha] };
+        disc(canvas, s.at, 2.0, color, 4);
+    });
+}
+
+/// Fills `list` with the frame for a window of the world's size. `text` keeps the glyphs; upload its atlas to
+/// `GLYPH_TEXTURE` afterwards.
+pub fn draw(world: &mut World, text: &mut Text, canvas: &mut Canvas, list: &mut UiList)
+    panics_only_if { ⊤ }
+{
+    let camera = camera(world.window[0], world.window[1]);
+    canvas.clear();
+    list.clear();
+    let screen = world.screen.get();
+    floor(canvas, &camera);
+    if !matches!(screen, Screen::Menu) {
+        field(world, canvas, &camera);
+    }
+    let (score, best, lives, level) = (world.score, world.best, world.lives, world.level);
+    let row = world.menu_row;
+    let mut pen = Pen { canvas, text, camera };
+    if matches!(screen, Screen::Menu) {
+        pen.panel([300.0, 210.0]);
+        pen.say("LANTERN BLOCKS", [0.0, 62.0], 30.0, GOLD, Face::Brush, Align::Center);
+        pen.say("Play", [0.0, 14.0], 18.0, if row == 0 { WHITE } else { DIM }, Face::Bold, Align::Center);
+        pen.say("Quit", [0.0, -12.0], 18.0, if row == 1 { WHITE } else { DIM }, Face::Bold, Align::Center);
+        pen.say("Arrows or mouse move, Space launches", [0.0, -52.0], 11.0, DIM, Face::Regular, Align::Center);
+        pen.say("Escape pauses", [0.0, -68.0], 11.0, DIM, Face::Regular, Align::Center);
+        if best > 0 {
+            pen.count("BEST", best, [0.0, -90.0], Align::Center);
+        }
+    } else {
+        pen.count("SCORE", score, [-232.0, 162.0], Align::Left);
+        pen.count("LEVEL", level_of(level).saturating_add(1), [0.0, 162.0], Align::Center);
+        pen.count("BALLS", lives, [232.0, 162.0], Align::Right);
+    }
+    let title = match screen {
+        Screen::Paused => Some(("Paused", "Escape to go on, Q for the menu")),
+        Screen::Cleared => Some(("Wall down", "Space for the next")),
+        Screen::Over => Some(("Out of balls", "Space for the menu")),
+        Screen::Won => Some(("All three walls down", "Space for the menu")),
+        Screen::Menu | Screen::Playing => None,
+    };
+    if let Some((big, small)) = title {
+        pen.panel([330.0, 120.0]);
+        pen.say(big, [0.0, 12.0], 26.0, GOLD, Face::Brush, Align::Center);
+        pen.say(small, [0.0, -22.0], 12.0, WHITE, Face::Regular, Align::Center);
+        if !matches!(screen, Screen::Paused) {
+            pen.count("SCORE", score, [0.0, -44.0], Align::Center);
+        }
+    }
+    let _ = pen.canvas.draw(&camera, list);
+}

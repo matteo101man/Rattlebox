@@ -1,0 +1,793 @@
+//! A GLB file into `rb_data::Model`.
+
+use core::simd::prelude::*;
+use std::vec::Vec;
+
+use rb_codec::json::Value;
+use rb_codec::{jpeg, png};
+use rb_math::{Quat, Vec3};
+use rb_data::{
+    Alpha, Bounds, Channel, Clip, Image, Material, Mesh, Model, Node, Part, Pose, Skin, SkinVertex, Track, Vertex,
+};
+
+use crate::Error;
+use crate::accessor::{Access, access, item, number, view};
+use crate::{geometry, glb, parallel, validate};
+
+fn text(v: &Value, key: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if let Some(member) = v.get(key) {
+        if let Some(s) = member.as_bytes() {
+            out.extend_from_slice(s);
+        }
+    }
+    out
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.get(key) {
+        Some(x) => x.items(),
+        None => &[],
+    }
+}
+
+fn scalar(v: &Value, key: &str, default: f32) -> f32 {
+    match v.get(key) {
+        Some(x) => match x.as_f32() {
+            Some(f) => f,
+            None => default,
+        },
+        None => default,
+    }
+}
+
+fn floats<const N: usize>(v: &Value, key: &str, default: [f32; N]) -> [f32; N] {
+    let mut out = default;
+    if let Some(x) = v.get(key) {
+        let items = x.items();
+        if items.len() == N {
+            for (o, it) in out.iter_mut().zip(items) {
+                if let Some(f) = it.as_f32() {
+                    *o = f;
+                }
+            }
+        }
+    }
+    out
+}
+
+// Images.
+
+/// A PNG or JPEG file, told apart by its first bytes.
+pub(crate) fn picture(bytes: &[u8]) -> Result<png::Png, rb_codec::Error> {
+    if bytes.starts_with(&[0xff, 0xd8]) { jpeg::decode(bytes) } else { png::decode(bytes) }
+}
+
+const MAX_IMAGES: usize = 1024;
+const MAX_IMAGE_BYTES: usize = 1 << 30;
+
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    bytes: &'a [u8],
+}
+
+fn decode_images(root: &Value, bin: &[u8]) -> Result<Vec<Image>, Error> {
+    let mut jobs: Vec<Job<'_>> = Vec::new();
+    for image in list(root, "images") {
+        let Some(v) = number(image, "bufferView") else {
+            return Err(Error::Unsupported("an image outside the file"))
+        };
+        let (bytes, _) = view(root, bin, v)?;
+        jobs.push(Job { bytes });
+        if jobs.len() > MAX_IMAGES {
+            return Err(Error::Invalid("too many images"));
+        }
+    }
+    let mut decoded: Vec<Option<Result<png::Png, rb_codec::Error>>> = Vec::with_capacity(jobs.len());
+    for _ in 0..jobs.len() {
+        decoded.push(None);
+    }
+    parallel::map(&jobs, &mut decoded, &|job: &Job<'_>| -> Result<png::Png, rb_codec::Error> { picture(job.bytes) });
+    let mut images: Vec<Image> = Vec::with_capacity(decoded.len());
+    let mut bytes = 0usize;
+    for d in decoded {
+        match d {
+            Some(Ok(p)) => {
+                // Many images may name the same bytes, so the sum has its own limit.
+                bytes = bytes.saturating_add(p.pixels.len());
+                if bytes > MAX_IMAGE_BYTES {
+                    return Err(Error::Invalid("the images are too large together"));
+                }
+                images.push(Image { width: p.width, height: p.height, srgb: false, pixels: p.pixels });
+            }
+            Some(Err(e)) => return Err(Error::Codec(e)),
+            None => return Err(Error::Invalid("an image was not decoded")),
+        }
+    }
+    Ok(images)
+}
+
+/// The image of the texture that member `key` of `v` names.
+fn texture(root: &Value, v: &Value, key: &str) -> Result<Option<u32>, Error> {
+    let Some(info) = v.get(key) else { return Ok(None) };
+    let Some(i) = number(info, "index") else { return Err(Error::Invalid("texture without an index")) };
+    let t = item(root, "textures", i)?;
+    match t.get("source") {
+        Some(s) => match s.as_u32() {
+            Some(n) => Ok(Some(n)),
+            None => Err(Error::Invalid("texture source")),
+        },
+        None => Ok(None),
+    }
+}
+
+fn mark_srgb(images: &mut [Image], i: Option<u32>) {
+    if let Some(i) = i {
+        if let Some(image) = images.get_mut(i as usize) {
+            image.srgb = true;
+        }
+    }
+}
+
+fn plain_material() -> Material {
+    Material {
+        name: Vec::new(),
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        emissive: [0.0, 0.0, 0.0],
+        metallic: 1.0,
+        roughness: 1.0,
+        base_color_image: None,
+        normal_image: None,
+        metal_rough_image: None,
+        occlusion_image: None,
+        emissive_image: None,
+        alpha: Alpha::Opaque,
+        double_sided: false,
+    }
+}
+
+fn material(root: &Value, m: &Value) -> Result<Material, Error> {
+    let mut out = plain_material();
+    out.name = text(m, "name");
+    if let Some(pbr) = m.get("pbrMetallicRoughness") {
+        out.base_color = floats::<4>(pbr, "baseColorFactor", [1.0, 1.0, 1.0, 1.0]);
+        out.metallic = scalar(pbr, "metallicFactor", 1.0);
+        out.roughness = scalar(pbr, "roughnessFactor", 1.0);
+        out.base_color_image = texture(root, pbr, "baseColorTexture")?;
+        out.metal_rough_image = texture(root, pbr, "metallicRoughnessTexture")?;
+    }
+    out.normal_image = texture(root, m, "normalTexture")?;
+    out.occlusion_image = texture(root, m, "occlusionTexture")?;
+    out.emissive_image = texture(root, m, "emissiveTexture")?;
+    out.emissive = floats::<3>(m, "emissiveFactor", [0.0, 0.0, 0.0]);
+    if let Some(ext) = m.get("extensions") {
+        if let Some(es) = ext.get("KHR_materials_emissive_strength") {
+            let k = rb_lanes::real(scalar(es, "emissiveStrength", 1.0));
+            for c in &mut out.emissive {
+                *c = rb_lanes::plain(rb_lanes::real(*c) * k);
+            }
+        }
+    }
+    let mode = match m.get("alphaMode") {
+        Some(v) => v.as_bytes(),
+        None => None,
+    };
+    if let Some(mode) = mode {
+        if mode == b"MASK" {
+            out.alpha = Alpha::Mask(scalar(m, "alphaCutoff", 0.5));
+        } else if mode == b"BLEND" {
+            out.alpha = Alpha::Blend;
+        }
+    }
+    if let Some(v) = m.get("doubleSided") {
+        out.double_sided = v.as_bool() == Some(true);
+    }
+    Ok(out)
+}
+
+// Nodes.
+
+/// The nodes, parents first, and for each file index its new index.
+#[derive(Drop)]
+pub(crate) struct Tree {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) place: Vec<u32>,
+}
+
+const NO_PARENT: u32 = u32::MAX;
+
+fn optional(v: &Value, key: &str) -> Result<Option<u32>, Error> {
+    match v.get(key) {
+        Some(x) => match x.as_u32() {
+            Some(n) => Ok(Some(n)),
+            None => Err(Error::Invalid("index")),
+        },
+        None => Ok(None),
+    }
+}
+
+/// A column-major matrix as translation, rotation and scale. Shear, which glTF forbids, is lost.
+fn decompose(m: [f32; 16]) -> Pose {
+    let x = Vec3::new(m[0], m[1], m[2]);
+    let y = Vec3::new(m[4], m[5], m[6]);
+    let z = Vec3::new(m[8], m[9], m[10]);
+    // A mirrored matrix has its mirror in the x scale.
+    let flip: f32 = if x.cross(y).dot(z) < 0.0 { -1.0 } else { 1.0 };
+    let sx = rb_math::scalar::mul(x.length(), flip);
+    let ex = x.scale(flip).normalize();
+    let ey = y.normalize();
+    // The turn that takes the x axis to the first column, then the one about it that brings y to the second.
+    let first = Quat::between(Vec3::new(1.0, 0.0, 0.0), ex);
+    let moved = first.rotate(Vec3::new(0.0, 1.0, 0.0));
+    let second = if moved.dot(ey) < -0.999 {
+        Quat::from_axis_angle(ex, 3.14159265)
+    } else {
+        Quat::between(moved, ey)
+    };
+    let turn = (second * first).normalize();
+    Pose {
+        translation: [m[12], m[13], m[14]],
+        rotation: turn.0.to_array(),
+        scale: [sx, y.length(), z.length()],
+    }
+}
+
+fn pose(n: &Value) -> Result<Pose, Error> {
+    if n.get("matrix").is_some() {
+        let none = [0.0f32; 16];
+        return Ok(decompose(floats::<16>(n, "matrix", none)));
+    }
+    Ok(Pose {
+        translation: floats::<3>(n, "translation", [0.0, 0.0, 0.0]),
+        rotation: floats::<4>(n, "rotation", [0.0, 0.0, 0.0, 1.0]),
+        scale: floats::<3>(n, "scale", [1.0, 1.0, 1.0]),
+    })
+}
+
+pub(crate) fn tree(root: &Value) -> Result<Tree, Error> {
+    let source = list(root, "nodes");
+    let count = source.len();
+    let mut parent: Vec<u32> = Vec::with_capacity(count);
+    let mut place: Vec<u32> = Vec::with_capacity(count);
+    for _ in 0..count {
+        parent.push(NO_PARENT);
+        place.push(NO_PARENT);
+    }
+    for (i, n) in source.iter().enumerate() {
+        for c in list(n, "children") {
+            let Some(c) = c.as_u32() else { return Err(Error::Invalid("child index")) };
+            match parent.get_mut(c as usize) {
+                Some(slot) => {
+                    if *slot != NO_PARENT {
+                        return Err(Error::Invalid("a node with two parents"));
+                    }
+                    *slot = (i & 0xffff_ffff) as u32;
+                }
+                None => return Err(Error::Invalid("child index")),
+            }
+        }
+    }
+    // Breadth first from the roots. A node that is not reached lies on a cycle.
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    for (i, &p) in parent.iter().enumerate() {
+        if p == NO_PARENT {
+            order.push(i);
+        }
+    }
+    let mut head = 0usize;
+    while head < order.len() && order.len() <= count {
+        let old = match order.get(head) {
+            Some(&o) => o,
+            None => 0,
+        };
+        if let Some(n) = source.get(old) {
+            for c in list(n, "children") {
+                if let Some(c) = c.as_u32() {
+                    order.push(c as usize);
+                }
+            }
+        }
+        head = head.saturating_add(1);
+    }
+    if order.len() != count {
+        return Err(Error::Invalid("the nodes are not a forest"));
+    }
+    for (new, &old) in order.iter().enumerate() {
+        if let Some(slot) = place.get_mut(old) {
+            *slot = (new & 0xffff_ffff) as u32;
+        }
+    }
+    let mut nodes: Vec<Node> = Vec::with_capacity(count);
+    for &old in &order {
+        let Some(n) = source.get(old) else { return Err(Error::Invalid("node index")) };
+        let above = match parent.get(old) {
+            Some(&p) => match place.get(p as usize) {
+                Some(&q) => Some(q),
+                None => None,
+            },
+            None => None,
+        };
+        nodes.push(Node {
+            name: text(n, "name"),
+            parent: above,
+            local: pose(n)?,
+            mesh: optional(n, "mesh")?,
+            skin: optional(n, "skin")?,
+        });
+    }
+    Ok(Tree { nodes, place })
+}
+
+fn placed(place: &[u32], old: usize) -> Result<u32, Error> {
+    match place.get(old) {
+        Some(&n) => Ok(n),
+        None => Err(Error::Invalid("node index")),
+    }
+}
+
+// Meshes.
+
+/// Accessor `name` of a primitive, which must have `count` elements of `components` numbers.
+fn attribute<'a>(
+    root: &Value,
+    bin: &'a [u8],
+    attributes: &Value,
+    name: &str,
+    count: usize,
+    components: usize,
+) -> Result<Option<Access<'a>>, Error> {
+    let Some(i) = number(attributes, name) else { return Ok(None) };
+    let a = access(root, bin, i)?;
+    if a.count != count || a.components != components {
+        return Err(Error::Invalid("vertex attribute of the wrong size"));
+    }
+    Ok(Some(a))
+}
+
+const MAX_VERTICES: usize = 1 << 24;
+const MAX_INDICES: usize = 1 << 26;
+/// Keys of all the tracks of a file together: accessors may be shared, so the file's size does not bound them.
+const MAX_KEYS: usize = 1 << 24;
+
+fn blank() -> Vertex {
+    Vertex {
+        position: [0.0; 3],
+        normal: [0.0, 1.0, 0.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+        uv: [0.0; 2],
+        lightmap_uv: [0.0; 2],
+    }
+}
+
+fn unit_weights(w: [f32; 4]) -> [f32; 4] {
+    let v = rb_math::Vec4(core::simd::f32x4::from_array(w));
+    let sum = v.0.reduce_sum();
+    if sum > 0.0 {
+        let scaled = v.0 / core::simd::f32x4::splat(sum);
+        scaled.to_array()
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Appends one primitive to the mesh and gives its part.
+fn primitive(
+    root: &Value,
+    bin: &[u8],
+    p: &Value,
+    skinned: bool,
+    material: u32,
+    mesh: &mut Mesh,
+) -> Result<(), Error> {
+    if let Some(mode) = p.get("mode") {
+        if mode.as_u32() != Some(4) {
+            return Err(Error::Unsupported("a primitive that is not a triangle list"));
+        }
+    }
+    let Some(attributes) = p.get("attributes") else { return Err(Error::Invalid("primitive without attributes")) };
+    let Some(i) = number(attributes, "POSITION") else { return Err(Error::Invalid("primitive without positions")) };
+    let position = access(root, bin, i)?;
+    let count = position.count;
+    let base = mesh.vertices.len();
+    if position.components != 3 || count > MAX_VERTICES || base.saturating_add(count) > MAX_VERTICES {
+        return Err(Error::Invalid("positions"));
+    }
+    let normal = attribute(root, bin, attributes, "NORMAL", count, 3)?;
+    let tangent = attribute(root, bin, attributes, "TANGENT", count, 4)?;
+    let uv = attribute(root, bin, attributes, "TEXCOORD_0", count, 2)?;
+    let second = attribute(root, bin, attributes, "TEXCOORD_1", count, 2)?;
+
+    let mut vertices: Vec<Vertex> = Vec::with_capacity(count);
+    for v in 0..count {
+        let mut out = blank();
+        out.position = position.get::<3>(v);
+        if let Some(a) = &normal {
+            out.normal = a.get::<3>(v);
+        }
+        if let Some(a) = &tangent {
+            out.tangent = a.get::<4>(v);
+        }
+        if let Some(a) = &uv {
+            out.uv = a.get::<2>(v);
+        }
+        if let Some(a) = &second {
+            out.lightmap_uv = a.get::<2>(v);
+        }
+        vertices.push(out);
+    }
+
+    let mut indices: Vec<u32> = Vec::new();
+    match number(p, "indices") {
+        Some(i) => {
+            let a = access(root, bin, i)?;
+            if a.components != 1 || a.count > MAX_INDICES {
+                return Err(Error::Invalid("indices"));
+            }
+            indices = Vec::with_capacity(a.count);
+            for k in 0..a.count {
+                indices.push(a.uint(k, 0)?);
+            }
+        }
+        None => {
+            for k in 0..count {
+                indices.push((k & 0xffff_ffff) as u32);
+            }
+        }
+    }
+    if indices.len() % 3 != 0 {
+        return Err(Error::Invalid("a triangle is cut short"));
+    }
+    for &i in indices.as_slice() {
+        if i as usize >= count {
+            return Err(Error::Invalid("index past the vertices"));
+        }
+    }
+    if normal.is_none() {
+        geometry::normals(&mut vertices, &indices);
+    }
+    if tangent.is_none() {
+        geometry::tangents(&mut vertices, &indices);
+    }
+
+    if skinned {
+        let joints = attribute(root, bin, attributes, "JOINTS_0", count, 4)?;
+        let weights = attribute(root, bin, attributes, "WEIGHTS_0", count, 4)?;
+        for v in 0..count {
+            let mut out = SkinVertex { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] };
+            if let (Some(j), Some(w)) = (&joints, &weights) {
+                for k in 0..4 {
+                    out.joints[k] = (j.uint(v, k)? & 0xffff) as u16;
+                }
+                out.weights = unit_weights(w.get::<4>(v));
+            }
+            mesh.skin.push(out);
+        }
+    }
+
+    let first = mesh.indices.len();
+    if first.saturating_add(indices.len()) > MAX_INDICES {
+        return Err(Error::Invalid("too many indices"));
+    }
+    let mut low = core::simd::f32x4::splat(f32::MAX);
+    let mut high = core::simd::f32x4::splat(f32::MIN);
+    for v in vertices.as_slice() {
+        let p = core::simd::f32x4::from_array([v.position[0], v.position[1], v.position[2], 0.0]);
+        low = low.simd_min(p);
+        high = high.simd_max(p);
+    }
+    let (l, h) = (low.to_array(), high.to_array());
+    let bounds = if count == 0 {
+        Bounds { low: [0.0; 3], high: [0.0; 3] }
+    } else {
+        Bounds { low: [l[0], l[1], l[2]], high: [h[0], h[1], h[2]] }
+    };
+    let base = (base & 0xffff_ffff) as u32;
+    for &i in indices.as_slice() {
+        mesh.indices.push(i.wrapping_add(base));
+    }
+    for &v in vertices.as_slice() {
+        mesh.vertices.push(v);
+    }
+    mesh.parts.push(Part {
+        first_index: (first & 0xffff_ffff) as u32,
+        index_count: (indices.len() & 0xffff_ffff) as u32,
+        material,
+        bounds,
+    });
+    Ok(())
+}
+
+fn has_joints(p: &Value) -> bool {
+    match p.get("attributes") {
+        Some(a) => a.get("JOINTS_0").is_some(),
+        None => false,
+    }
+}
+
+fn mesh(root: &Value, bin: &[u8], m: &Value, plain: u32) -> Result<Mesh, Error> {
+    let mut out = Mesh {
+        name: text(m, "name"),
+        vertices: Vec::new(),
+        skin: Vec::new(),
+        indices: Vec::new(),
+        parts: Vec::new(),
+    };
+    let mut skinned = false;
+    for p in list(m, "primitives") {
+        skinned = skinned || has_joints(p);
+    }
+    for p in list(m, "primitives") {
+        let material = match optional(p, "material")? {
+            Some(m) => m,
+            None => plain,
+        };
+        primitive(root, bin, p, skinned, material, &mut out)?;
+    }
+    Ok(out)
+}
+
+// Skins and clips.
+
+fn skin(root: &Value, bin: &[u8], s: &Value, place: &[u32]) -> Result<Skin, Error> {
+    let mut joints: Vec<u32> = Vec::new();
+    for j in list(s, "joints") {
+        let Some(j) = j.as_u32() else { return Err(Error::Invalid("joint index")) };
+        joints.push(placed(place, j as usize)?);
+    }
+    let mut inverse_bind: Vec<[f32; 16]> = Vec::with_capacity(joints.len());
+    match number(s, "inverseBindMatrices") {
+        Some(i) => {
+            let a = access(root, bin, i)?;
+            if a.components != 16 || a.count != joints.len() {
+                return Err(Error::Invalid("inverse bind matrices"));
+            }
+            for k in 0..a.count {
+                inverse_bind.push(a.get::<16>(k));
+            }
+        }
+        None => {
+            for _ in 0..joints.len() {
+                inverse_bind.push([
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ]);
+            }
+        }
+    }
+    Ok(Skin { joints, inverse_bind })
+}
+
+/// The time just below `t`, for a step in a linear track.
+fn just_before(t: f32) -> f32 {
+    if t > 0.0 { f32::from_bits(t.to_bits().wrapping_sub(1)) } else { t }
+}
+
+/// Samples that a CUBICSPLINE segment becomes.
+const PIECES: u32 = 8;
+
+fn four(values: &[f32], at: usize, width: usize) -> f32x4 {
+    let mut out = [0.0f32; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        if k < width {
+            if let Some(&v) = values.get(at.saturating_add(k)) {
+                *o = v;
+            }
+        }
+    }
+    f32x4::from_array(out)
+}
+
+fn push_four(values: &mut Vec<f32>, v: f32x4, width: usize, rotation: bool) {
+    let v = if rotation { Quat(v).normalize().0 } else { v };
+    let a = v.to_array();
+    for (k, &x) in a.iter().enumerate() {
+        if k < width {
+            values.push(x);
+        }
+    }
+}
+
+/// Turns cubic spline keys (in tangent, value, out tangent for each time) into linear ones, `PIECES` to a
+/// segment, by the Hermite form of glTF's appendix C.
+fn bake(times: &[f32], data: &[f32], width: usize, rotation: bool) -> Keys {
+    let mut out = Keys { times: Vec::new(), values: Vec::new() };
+    let group = width.saturating_mul(3);
+    let mut previous: Option<f32> = None;
+    let mut k = 0usize;
+    for &t in times {
+        let at = k.saturating_mul(group);
+        let value = four(data, at.saturating_add(width), width);
+        if let Some(from) = previous {
+            let start = at.saturating_sub(group);
+            let p0 = four(data, start.saturating_add(width), width);
+            let m0 = four(data, start.saturating_add(width.saturating_mul(2)), width);
+            let m1 = four(data, at, width);
+            let span = f32x4::splat(t) - f32x4::splat(from);
+            for piece in 1..PIECES {
+                let s = f32x4::splat(f32::from((piece & 255) as u8)) * f32x4::splat(0.125);
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let two = f32x4::splat(2.0);
+                let three = f32x4::splat(3.0);
+                let v = p0 * (two * s3 - three * s2 + f32x4::splat(1.0))
+                    + m0 * span * (s3 - two * s2 + s)
+                    + value * (three * s2 - two * s3)
+                    + m1 * span * (s3 - s2);
+                out.times.push((f32x4::splat(from) + span * s).to_array()[0]);
+                push_four(&mut out.values, v, width, rotation);
+            }
+        }
+        out.times.push(t);
+        push_four(&mut out.values, value, width, rotation);
+        previous = Some(t);
+        k = k.saturating_add(1);
+    }
+    out
+}
+
+#[derive(Drop)]
+struct Keys {
+    times: Vec<f32>,
+    values: Vec<f32>,
+}
+
+/// Turns held keys into linear ones: before each new key the old value is repeated.
+fn hold(keys: &Keys, width: usize) -> Keys {
+    let mut times: Vec<f32> = Vec::new();
+    let mut values: Vec<f32> = Vec::new();
+    let mut at = 0usize;
+    for (k, &t) in keys.times.iter().enumerate() {
+        if k > 0 {
+            times.push(just_before(t));
+            let from = at.saturating_sub(width);
+            if let Some(old) = keys.values.get(from..at) {
+                values.extend_from_slice(old);
+            }
+        }
+        times.push(t);
+        let end = at.saturating_add(width);
+        if let Some(new) = keys.values.get(at..end) {
+            values.extend_from_slice(new);
+        }
+        at = end;
+    }
+    Keys { times, values }
+}
+
+fn track(root: &Value, bin: &[u8], animation: &Value, channel: &Value, place: &[u32]) -> Result<Option<Track>, Error> {
+    let Some(target) = channel.get("target") else { return Err(Error::Invalid("channel without a target")) };
+    let Some(node) = number(target, "node") else { return Ok(None) };
+    let path = match target.get("path") {
+        Some(p) => p.as_bytes(),
+        None => None,
+    };
+    let Some(path) = path else { return Err(Error::Invalid("channel without a path")) };
+    let (kind, width) = if path == b"translation" {
+        (Channel::Translation, 3usize)
+    } else if path == b"rotation" {
+        (Channel::Rotation, 4)
+    } else if path == b"scale" {
+        (Channel::Scale, 3)
+    } else {
+        return Ok(None);
+    };
+    let Some(s) = number(channel, "sampler") else { return Err(Error::Invalid("channel without a sampler")) };
+    let sampler = item(animation, "samplers", s)?;
+    let mut step = false;
+    let mut cubic = false;
+    if let Some(mode) = sampler.get("interpolation") {
+        if let Some(mode) = mode.as_bytes() {
+            if mode == b"STEP" {
+                step = true;
+            } else if mode == b"CUBICSPLINE" {
+                cubic = true;
+            } else if mode != b"LINEAR" {
+                return Err(Error::Unsupported("interpolation"));
+            }
+        }
+    }
+    let (Some(input), Some(output)) = (number(sampler, "input"), number(sampler, "output")) else {
+        return Err(Error::Invalid("sampler"))
+    };
+    let input = access(root, bin, input)?;
+    let output = access(root, bin, output)?;
+    let per_key = if cubic { 3usize } else { 1 };
+    if input.count == 0 || output.count != input.count.saturating_mul(per_key) {
+        return Err(Error::Invalid("keys and values differ in number"));
+    }
+    let mut keys = Keys { times: input.floats(1)?, values: output.floats(width)? };
+    let mut last = 0.0f32;
+    for &t in keys.times.as_slice() {
+        if t < last {
+            return Err(Error::Invalid("key times go backwards"));
+        }
+        last = t;
+    }
+    if step {
+        keys = hold(&keys, width);
+    }
+    if cubic {
+        if keys.times.len() > MAX_KEYS / 8 {
+            return Err(Error::Invalid("too many keys"));
+        }
+        keys = bake(&keys.times, &keys.values, width, path == b"rotation");
+    }
+    let Keys { times, values } = keys;
+    Ok(Some(Track { node: placed(place, node)?, channel: kind, times, values }))
+}
+
+fn clip(root: &Value, bin: &[u8], a: &Value, place: &[u32]) -> Result<Clip, Error> {
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut duration = 0.0f32;
+    for c in list(a, "channels") {
+        if let Some(t) = track(root, bin, a, c, place)? {
+            if let Some(&end) = t.times.last() {
+                duration = duration.max(end);
+            }
+            tracks.push(t);
+        }
+    }
+    Ok(Clip { name: text(a, "name"), duration, tracks })
+}
+
+/// Loads a GLB file's bytes. The result satisfies `specs.ValidModel`: every index of the model is in range and
+/// every parent comes before its children.
+pub fn load_glb(data: &[u8]) -> Result<Model, Error>
+    ensures valid { (m : _) → result ≡ Ok m → specs.ValidModel m }
+{
+    let model = read_glb(data)?;
+    if !validate::model(&model) {
+        return Err(Error::Invalid("an index is out of range"));
+    }
+    Ok(model)
+}
+
+fn read_glb(data: &[u8]) -> Result<Model, Error> {
+    let parts = glb::split(data)?;
+    let root = rb_codec::json::parse(parts.json)?;
+    let bin = parts.bin;
+    let mut images = decode_images(&root, bin)?;
+    let mut materials: Vec<Material> = Vec::new();
+    for m in list(&root, "materials") {
+        let m = material(&root, m)?;
+        mark_srgb(&mut images, m.base_color_image);
+        mark_srgb(&mut images, m.emissive_image);
+        materials.push(m);
+    }
+    let plain = (materials.len() & 0xffff_ffff) as u32;
+    let mut meshes: Vec<Mesh> = Vec::new();
+    let mut used_plain = false;
+    let (mut vertices, mut indices) = (0usize, 0usize);
+    for m in list(&root, "meshes") {
+        let m = mesh(&root, bin, m, plain)?;
+        vertices = vertices.saturating_add(m.vertices.len());
+        indices = indices.saturating_add(m.indices.len());
+        if vertices > MAX_VERTICES || indices > MAX_INDICES {
+            return Err(Error::Invalid("the meshes are too large together"));
+        }
+        for p in m.parts.as_slice() {
+            used_plain = used_plain || p.material == plain;
+        }
+        meshes.push(m);
+    }
+    if used_plain {
+        materials.push(plain_material());
+    }
+    let Tree { nodes, place } = tree(&root)?;
+    let mut skins: Vec<Skin> = Vec::new();
+    for s in list(&root, "skins") {
+        skins.push(skin(&root, bin, s, &place)?);
+    }
+    let mut clips: Vec<Clip> = Vec::new();
+    let mut keys = 0usize;
+    for a in list(&root, "animations") {
+        let c = clip(&root, bin, a, &place)?;
+        for t in c.tracks.as_slice() {
+            keys = keys.saturating_add(t.times.len());
+        }
+        if keys > MAX_KEYS {
+            return Err(Error::Invalid("too many keys"));
+        }
+        clips.push(c);
+    }
+    Ok(Model { meshes, materials, images, nodes, skins, clips })
+}

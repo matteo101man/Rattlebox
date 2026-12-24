@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_asset",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_codec",
+        "//rb_data",
+        "//rb_lanes",
+        "//rb_math",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_asset_test",
+    size = "medium",
+    o3 = True,
+    crate = ":rb_asset",
+)

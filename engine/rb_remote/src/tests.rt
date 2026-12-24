@@ -1,0 +1,81 @@
+use crate as rb_remote;
+use rb_inspector::{Inspect, Part};
+use rb_reflect::{Fields, reflect_struct, to_fields, from_fields};
+use rb_remote::{Client, Server, handle, request_of, room};
+
+#[derive(Drop)]
+pub struct Health {
+    pub now: u32,
+}
+
+reflect_struct!(Health { now });
+
+#[derive(Drop)]
+pub struct World {
+    pub health: Health,
+}
+
+impl Inspect for World {
+    fn entities(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        out.push(7);
+        out
+    }
+    fn parts(&self, entity: u32) -> Vec<Part> {
+        let mut out = Vec::new();
+        if entity == 7 {
+            out.push(Part { kind: String::from("health"), fields: to_fields(&self.health) });
+        }
+        out
+    }
+    fn store(&mut self, entity: u32, kind: &str, fields: &Fields) -> bool {
+        if entity != 7 || kind != "health" {
+            return false;
+        }
+        match from_fields::<Health>(fields) {
+            Some(health) => {
+                self.health = health;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn ask(world: &mut World, words: &[&str]) -> String {
+    match request_of(words) {
+        Some(request) => handle(world, request.as_str().as_bytes()),
+        None => String::from("no request"),
+    }
+}
+
+#[test]
+fn list_get_and_set() panics_only_if { ⊤ } {
+    let mut world = World { health: Health { now: 10 } };
+    assert!(ask(&mut world, &["list"]).as_str() == "{\"ok\":true,\"entities\":[7]}");
+    assert!(ask(&mut world, &["get", "7"]).as_str() == "{\"ok\":true,\"components\":{\"health\":\"now=10\"}}");
+    assert!(ask(&mut world, &["set", "7", "health", "now", "3"]).as_str() == "{\"ok\":true}");
+    assert!(world.health.now == 3);
+    for bad in ["", "{", "[1]", "{\"op\":\"get\"}", "{\"op\":\"boom\",\"entity\":1}"] {
+        assert!(handle(&mut world, bad.as_bytes()).as_str().starts_with("{\"ok\":false"));
+    }
+    assert!(ask(&mut world, &["set", "7", "health", "now", "-1"]).as_str().starts_with("{\"ok\":false"));
+    assert!(world.health.now == 3 && room(0) == 65536 && room(70000) == 0);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn over_a_real_socket() panics_only_if { ⊤ } {
+    let mut world = World { health: Health { now: 1 } };
+    let path = "/tmp/rb_remote_test.sock";
+    let _ = std::fs::remove_file(path);
+    let Ok(mut server) = Server::listen(path) else { panic!("listen") };
+    let Ok(mut client) = Client::connect(path) else { panic!("connect") };
+    assert!(client.send("{\"op\":\"list\"}").is_ok());
+    assert!(server.poll(&mut world) == 1);
+    let Some(reply) = client.receive() else { panic!("reply") };
+    assert!(reply.as_str() == "{\"ok\":true,\"entities\":[7]}");
+    assert!(server.poll(&mut world) == 0);
+    let _ = std::fs::remove_file(path);
+}

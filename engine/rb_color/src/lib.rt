@@ -1,0 +1,122 @@
+//! Colour spaces, tonemap curves and the colour grading table. Colours are linear unless named `srgb`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests;
+
+use core::num::casts::FloatCast;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use std::vec::Vec;
+
+fn lanes(r: f32, g: f32, b: f32) -> f32x4 {
+    f32x4::from_array([r, g, b, 0.0])
+}
+
+fn clamp01(v: f32x4) -> f32x4 {
+    v.simd_max(f32x4::splat(0.0)).simd_min(f32x4::splat(1.0))
+}
+
+fn power(v: f32x4, e: f32) -> f32x4 {
+    let a = v.to_array();
+    f32x4::from_array([a[0].powf(e), a[1].powf(e), a[2].powf(e), a[3].powf(e)])
+}
+
+/// The sRGB transfer function and its inverse, on the three colour lanes.
+pub fn srgb_to_linear(c: f32x4) -> f32x4 {
+    let low = c * f32x4::splat(0.077399381);
+    let high = power((c + f32x4::splat(0.055)) * f32x4::splat(0.94786729), 2.4);
+    c.simd_le(f32x4::splat(0.04045)).select(low, high)
+}
+
+pub fn linear_to_srgb(c: f32x4) -> f32x4 {
+    let low = c * f32x4::splat(12.92);
+    let high = power(c, 0.41666666) * f32x4::splat(1.055) - f32x4::splat(0.055);
+    c.simd_le(f32x4::splat(0.0031308)).select(low, high)
+}
+
+/// Relative luminance of a linear colour.
+pub fn luminance(c: f32x4) -> f32 {
+    (c * lanes(0.2126, 0.7152, 0.0722)).reduce_sum()
+}
+
+/// A colour of the screen, as linear light.
+pub fn from_srgb8(rgb: [u8; 3]) -> f32x4 {
+    let k = f32x4::splat(0.0039215687);
+    srgb_to_linear(lanes(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) * k)
+}
+
+/// Grading in display space: `out = ((in * gain + lift * (1 - in)) ^ (1 / gamma))`, then saturation and
+/// contrast about the middle.
+#[derive(Clone, Copy)]
+pub struct Grade {
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+    pub saturation: f32,
+    pub contrast: f32,
+}
+
+impl Grade {
+    pub fn neutral() -> Grade {
+        Grade { lift: [0.0, 0.0, 0.0], gamma: [1.0, 1.0, 1.0], gain: [1.0, 1.0, 1.0], saturation: 1.0, contrast: 1.0 }
+    }
+
+    /// Warm light and slightly cool shadows, for the lamp-lit house at dusk.
+    pub fn dusk() -> Grade {
+        Grade {
+            lift: [0.004, 0.006, 0.016],
+            gamma: [1.02, 1.0, 0.98],
+            gain: [1.03, 1.0, 0.96],
+            saturation: 1.06,
+            contrast: 1.07,
+        }
+    }
+
+    /// A display colour after grading, each lane in 0..1.
+    pub fn apply(self, c: f32x4) -> f32x4 {
+        let one = f32x4::splat(1.0);
+        let lift = lanes(self.lift[0], self.lift[1], self.lift[2]);
+        let gain = lanes(self.gain[0], self.gain[1], self.gain[2]);
+        let lifted = clamp01(c * gain + lift * (one - c));
+        let a = lifted.to_array();
+        let inverse = (one / lanes(self.gamma[0], self.gamma[1], self.gamma[2])).to_array();
+        let curved = f32x4::from_array([a[0].powf(inverse[0]), a[1].powf(inverse[1]), a[2].powf(inverse[2]), 0.0]);
+        let grey = f32x4::splat(luminance(curved));
+        let saturated = grey + (curved - grey) * f32x4::splat(self.saturation);
+        let half = f32x4::splat(0.5);
+        clamp01(half + (saturated - half) * f32x4::splat(self.contrast))
+    }
+}
+
+/// The side of the grading table.
+pub const LUT_SIDE: u32 = 32;
+
+fn byte(x: f32) -> u8 {
+    // Saturates, and a NaN gives 0.
+    x.mul_add(255.0, 0.5).cast()
+}
+
+/// The grading table as a 1024 by 32 RGBA image: red runs across each of 32 tiles, green down, and blue
+/// picks the tile.
+pub fn lut(grade: Grade) -> Vec<u8>
+    ensures { length result ≡ 32 * 32 * 32 * 4 }
+{
+    let mut out = Vec::new();
+    let mut i: u32 = 0;
+    while i < 32768 {
+        let x = i & 1023;
+        let y = (i >> 10) & 31;
+        let k = f32x4::splat(0.032258064);
+        let c = lanes((x & 31) as f32, y as f32, ((x >> 5) & 31) as f32) * k;
+        let g = grade.apply(c).to_array();
+        out.push(byte(g[0]));
+        out.push(byte(g[1]));
+        out.push(byte(g[2]));
+        out.push(255);
+        i = i.wrapping_add(1);
+    }
+    out
+}

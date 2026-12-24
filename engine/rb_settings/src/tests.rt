@@ -1,0 +1,27 @@
+use crate::Settings;
+
+fn defaults() -> Settings {
+    let mut s = Settings::new();
+    s.declare("volume", "80");
+    s.declare("fullscreen", "false");
+    s.declare("name", "ronin");
+    s
+}
+
+#[test]
+fn a_file_overrides_defaults_and_round_trips() panics_only_if { ⊤ } {
+    let mut s = defaults();
+    let bad = s.load("# video\n\n volume=250 \nfullscreen = true\nunknown = 1\nnonsense\n");
+    assert!(bad.len() == 2 && bad[0] == 5 && bad[1] == 6);
+    assert!(s.int("volume", 0, 100) == 100);
+    assert!(s.flag("fullscreen"));
+    assert!(s.int("name", 3, 9) == 3);
+    let text = s.save();
+    assert!(text.as_str() == "volume = 250\nfullscreen = true\nname = ronin\n");
+    let mut again = defaults();
+    assert!(again.load(text.as_str()).len() == 0);
+    assert!(again.save().as_str() == text.as_str());
+    again.reset();
+    assert!(again.int("volume", 0, 100) == 80);
+    assert!(!again.set("name", "a\nb"));
+}

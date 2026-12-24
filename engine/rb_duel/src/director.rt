@@ -1,0 +1,220 @@
+//! What the room adds to the computer's swordsman: it finds its way to the other, cuts or crashes through
+//! what stands in the way, drives the other toward screens, falls back through doorways, and does not
+//! back into walls.
+
+use crate::house::ItemData;
+use crate::nav::Nav;
+use rb_combat::{Action, Fighter, Intent};
+use rb_destruct::Breakable;
+use rb_math::scalar::add;
+use rb_math::{Quat, Vec3, yaw_of};
+use rb_physics::World;
+
+fn clear(world: &World, from: Vec3, direction: Vec3) -> bool {
+    match world.sphere_cast(from + Vec3::new(0.0, 0.75, 0.0), direction, 0.6, 0.26) {
+        Some(_hit) => false,
+        None => true,
+    }
+}
+
+/// How long one plan holds, in ticks.
+const PLAN_TICKS: u32 = 210;
+
+#[derive(Clone, Copy)]
+pub struct Tactic {
+    /// Ticks until the next blow on a door.
+    pub cooldown: u32,
+    pub ticks: u32,
+    /// 0 to fight, 1 to drive the other into a screen, 2 to fall back through a door.
+    pub plan: u32,
+    pub retreat: Vec3,
+    seed: u32,
+}
+
+impl Tactic {
+    pub fn new(seed: u32) -> Tactic {
+        Tactic { cooldown: 0, ticks: 0, plan: 0, retreat: Vec3::zero(), seed }
+    }
+
+    fn roll(&mut self) -> u32 {
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.seed >> 16) % 100
+    }
+}
+
+/// The nearest whole door or screen to `at`, within `reach`: its place and facing.
+fn nearest(items: &[Breakable], data: &[ItemData], at: Vec3, reach: f32) -> Option<(Vec3, f32)> {
+    let mut best: Option<(Vec3, f32)> = None;
+    let mut least = reach;
+    let mut i: usize = 0;
+    for thing in items.iter() {
+        let solid = match data.get(i) {
+            Some(info) => info.solid,
+            None => false,
+        };
+        i = i.saturating_add(1);
+        if !solid || thing.durability.health == 0 || thing.half.y() < 0.5 {
+            continue;
+        }
+        let d = thing.position - at;
+        if d.x().abs() > least || d.z().abs() > least {
+            continue;
+        }
+        let distance = Vec3::new(d.x(), 0.0, d.z()).length();
+        if distance < least {
+            least = distance;
+            best = Some((thing.position, thing.yaw));
+        }
+    }
+    best
+}
+
+fn walk(mut intent: Intent, from: Vec3, to: Vec3, run: bool) -> Intent {
+    let d = to - from;
+    intent.attack = false;
+    intent.heavy = false;
+    intent.thrust = false;
+    intent.kick = false;
+    intent.guard = false;
+    intent.side = 0.0;
+    intent.face = true;
+    intent.face_yaw = yaw_of(d.x(), d.z());
+    intent.forward = 1.0;
+    intent.run = run;
+    intent
+}
+
+/// Changes what the brain asks, for the room.
+pub fn guide(
+    mut intent: Intent,
+    me: Fighter,
+    them: Fighter,
+    world: &World,
+    nav: &mut Nav,
+    items: &[Breakable],
+    data: &[ItemData],
+    tactic: &mut Tactic,
+) -> Intent {
+    tactic.cooldown = tactic.cooldown.saturating_sub(1);
+    if !me.vitals.alive() || !them.vitals.alive() || intent.guard || intent.dodge {
+        return intent;
+    }
+    let from = me.body.position;
+    let to = them.body.position;
+    let distance = (to - from).length();
+    let up = Vec3::new(0.0, 0.8, 0.0);
+    let low = Vec3::new(0.0, 0.35, 0.0);
+    let free = match me.action {
+        Action::Ready | Action::Sheathed | Action::Draw => true,
+        _ => false,
+    };
+    if tactic.ticks == 0 {
+        tactic.ticks = PLAN_TICKS;
+        let roll = tactic.roll();
+        tactic.plan = if roll < 40 { 0 } else if roll < 82 { 1 } else { 2 };
+        if tactic.plan == 2 {
+            // Through the nearest screen that is on the far side from the other.
+            tactic.plan = 0;
+            if let Some((door, yaw)) = nearest(items, data, from + (from - to).normalize().scale(1.5), 3.5) {
+                let normal = Quat::from_yaw(yaw).rotate(Vec3::new(0.0, 0.0, 1.0));
+                let beyond = if (door - from).dot(normal) >= 0.0 { normal } else { normal.scale(-1.0) };
+                tactic.retreat = door + beyond.scale(1.3);
+                tactic.plan = 2;
+                tactic.ticks = 100;
+            }
+        }
+    }
+    tactic.ticks = tactic.ticks.saturating_sub(1);
+    if tactic.plan == 2 && free {
+        let gap = tactic.retreat - from;
+        if gap.x().abs() < 0.6 && gap.z().abs() < 0.6 {
+            tactic.plan = 0;
+        } else {
+            return walk(intent, from, tactic.retreat, true);
+        }
+    }
+    let direct = !world.blocked(from + up, to + up) && !world.blocked(from + low, to + low);
+    if !direct || distance > 4.0 {
+        if !free {
+            return intent;
+        }
+        // With no way on the grid (from the garden, say), straight at the other: low edges are climbed.
+        let way = match nav.way(from, to) {
+            Some(way) => way,
+            None => crate::nav::Way { toward: to, through: None },
+        };
+        intent.attack = false;
+        intent.heavy = false;
+        intent.thrust = false;
+        intent.kick = false;
+        intent.side = 0.0;
+        intent.face = true;
+        if let Some(index) = way.through {
+            if let Some(thing) = items.get(index as usize) {
+                let gap = thing.shape().closest(from + up) - (from + up);
+                if gap.length() < 0.75 && thing.durability.health > 0 {
+                    let d = thing.shape().center - from;
+                    intent.face_yaw = yaw_of(d.x(), d.z());
+                    intent.forward = 0.0;
+                    if tactic.cooldown == 0 && me.action == Action::Ready {
+                        intent.kick = gap.length() < 0.5;
+                        intent.heavy = !intent.kick;
+                        tactic.cooldown = 75;
+                    }
+                    return intent;
+                }
+            }
+        }
+        let d = way.toward - from;
+        intent.face_yaw = yaw_of(d.x(), d.z());
+        intent.forward = 1.0;
+        // Running, a fighter goes straight through paper.
+        intent.run = distance > 2.0;
+        return intent;
+    }
+    if tactic.plan == 1 && distance < 3.0 {
+        if let Some((screen, _)) = nearest(items, data, to, 2.8) {
+            // Get on the other side of them from the screen, and hit hard.
+            let away = (to - screen).normalize();
+            let need = to + away.scale(1.4) - from;
+            let off = Vec3::new(need.x(), 0.0, need.z());
+            if off.length() > 0.5 && free {
+                let way = off.normalize();
+                intent.forward = add(intent.forward, way.dot(me.forward())).max(-1.0).min(1.0);
+                intent.side = add(intent.side, way.dot(me.right())).max(-1.0).min(1.0);
+            } else if intent.attack && (to - screen).length_squared() < 4.0 {
+                let roll = tactic.roll();
+                if roll < 55 {
+                    intent.attack = false;
+                    if roll < 30 {
+                        intent.heavy = true;
+                    } else {
+                        intent.kick = true;
+                    }
+                }
+            }
+        }
+    }
+    let want = me.forward().scale(intent.forward) + me.right().scale(intent.side);
+    if want.length_squared() < 0.04 {
+        return intent;
+    }
+    let way = want.normalize();
+    if clear(world, from, way) {
+        return intent;
+    }
+    // Slide round: the first turn of the wanted way that is open.
+    let turns: [f32; 5] = [0.9, -0.9, 1.7, -1.7, 2.5];
+    for &turn in turns.iter() {
+        let other = Quat::from_yaw(turn).rotate(way);
+        if clear(world, from, other) {
+            intent.forward = other.dot(me.forward());
+            intent.side = other.dot(me.right());
+            intent.run = false;
+            return intent;
+        }
+    }
+    intent.forward = 0.0;
+    intent.side = 0.0;
+    intent
+}

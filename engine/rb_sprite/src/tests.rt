@@ -1,0 +1,156 @@
+use std::vec::Vec;
+
+use rb_render::UiList;
+use rb_text::{Face, Text};
+
+use crate::*;
+
+fn near(a: f32, b: f32) -> bool {
+    rb_math::scalar::sub(a, b).abs() < 0.001
+}
+
+fn four(a: [f32; 4], b: [f32; 4]) -> bool {
+    near(a[0], b[0]) && near(a[1], b[1]) && near(a[2], b[2]) && near(a[3], b[3])
+}
+
+#[test]
+fn camera_both_ways()
+    panics_only_if { ⊤ }
+{
+    let mut camera = Camera2d::new(800, 600);
+    camera.center = [100.0, 50.0];
+    camera.zoom = 2.0;
+    let s = camera.world_to_screen([110.0, 60.0]);
+    assert!(s[0] == 420.0 && s[1] == 280.0);
+    let w = camera.screen_to_world(s);
+    assert!(near(w[0], 110.0) && near(w[1], 60.0));
+    assert!(four(camera.view(), [-100.0, -100.0, 300.0, 200.0]));
+    camera.zoom = 2.4;
+    camera.pixel_perfect = true;
+    camera.center = [0.3, 0.0];
+    assert!(camera.scale() == 2.0 && near(camera.eye()[0], 0.5));
+    let fit = Camera2d::fit(1920, 1080, [480.0, 360.0], [0.0, 0.0]);
+    assert!(fit.zoom == 3.0);
+}
+
+#[test]
+fn anchors_flips_turns_and_order()
+    panics_only_if { ⊤ }
+{
+    let camera = Camera2d::new(200, 100);
+    let mut canvas = Canvas::new();
+    let mut a = Sprite::new([0.0, 0.0], [40.0, 20.0], [1, 2, 3, 255]);
+    a.anchor = [0.0, 0.0];
+    a.flip_x = true;
+    a.z = 5;
+    canvas.push(a);
+    let mut b = Sprite::new([0.0, 0.0], [10.0, 10.0], [9, 9, 9, 255]);
+    b.z = -1;
+    canvas.push(b);
+    // Off the screen.
+    canvas.push(Sprite::new([500.0, 0.0], [10.0, 10.0], [0, 0, 0, 255]));
+    let mut list = UiList::new();
+    assert!(canvas.draw(&camera, &mut list) == 2);
+    let Some(first) = list.quads.as_slice().get(0) else { panic!("no quad") };
+    assert!(first.quad.color[0] == 9 && four(first.quad.rect, [95.0, 45.0, 10.0, 10.0]));
+    let Some(second) = list.quads.as_slice().get(1) else { panic!("no quad") };
+    assert!(four(second.quad.rect, [100.0, 30.0, 40.0, 20.0]));
+    assert!(four(second.quad.uv, [1.0, 0.0, 0.0, 1.0]));
+    // A quarter turn about the bottom left corner: the sprite stands to the left of it.
+    a.rotation = 1.5707963;
+    let q = a.quad(&camera);
+    assert!(near(q.rect[0], 70.0) && near(q.rect[1], 20.0) && near(q.rotation, -1.5707963));
+}
+
+#[test]
+fn atlas_slices_and_upscale()
+    panics_only_if { ⊤ }
+{
+    let atlas = Atlas { texture: 2, width: 64, height: 32, columns: 4, rows: 2 };
+    assert!(matches!(cell(6, 4, 2), (2, 1)) && matches!(cell(9, 4, 2), (1, 0)) && matches!(cell(3, 0, 0), (0, 0)));
+    assert!(four(atlas.uv(5), [0.2578125, 0.515625, 0.4921875, 0.984375]));
+    let mut canvas = Canvas::new();
+    let panel = Sprite::new([0.0, 0.0], [100.0, 60.0], [255, 255, 255, 255]);
+    canvas.sliced(panel, Slicing { margins: [4.0, 4.0, 4.0, 4.0], region: [16.0, 16.0], scale: 2.0 });
+    assert!(canvas.len() == 9);
+    let camera = Camera2d::new(100, 60);
+    let Some(corner) = canvas.items().get(0) else { panic!("no piece") };
+    assert!(four(corner.quad(&camera).rect, [0.0, 0.0, 8.0, 8.0]));
+    assert!(four(corner.uv, [0.0, 0.0, 0.25, 0.25]));
+    let Some(middle) = canvas.items().get(4) else { panic!("no piece") };
+    assert!(four(middle.quad(&camera).rect, [8.0, 8.0, 84.0, 44.0]));
+    let Some(last) = canvas.items().get(8) else { panic!("no piece") };
+    assert!(four(last.quad(&camera).rect, [92.0, 52.0, 8.0, 8.0]));
+    let big = upscale(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8], 2);
+    assert!(matches!(&big, Some(v) if v.len() == 32 && v.as_slice().get(4..12) == Some([1u8, 2, 3, 4, 5, 6, 7, 8].as_slice())));
+    assert!(upscale(2, 2, &[0, 0], 2).is_none());
+}
+
+#[test]
+fn animation_frames()
+    panics_only_if { ⊤ }
+{
+    let run = Animation { first: 10, count: 4, frame_ms: 100, mode: Mode::Loop };
+    assert!(run.at(0) == 10 && run.at(399) == 13 && run.at(400) == 10 && !run.finished(1000));
+    let once = Animation { first: 0, count: 3, frame_ms: 50, mode: Mode::Once };
+    assert!(once.at(1000) == 2 && !once.finished(149) && once.finished(150));
+    let back = Animation { first: 0, count: 3, frame_ms: 1, mode: Mode::PingPong };
+    assert!(back.at(0) == 0 && back.at(2) == 2 && back.at(3) == 1 && back.at(4) == 0 && back.at(5) == 1);
+    assert!(step(7, 1, Mode::PingPong) == 0 && step(7, 0, Mode::Loop) == 0);
+}
+
+#[test]
+fn tiles_and_their_chunks()
+    panics_only_if { ⊤ }
+{
+    let atlas = Atlas { texture: 1, width: 32, height: 32, columns: 2, rows: 2 };
+    let mut map = TileMap::new(100, 40, atlas, 10.0);
+    map.set(0, 0, 1);
+    map.set(40, 20, 2);
+    map.set(99, 39, 3);
+    map.set(100, 0, 4);
+    assert!(map.get(40, 20) == 2 && map.get(100, 0) == 0);
+    assert!(matches!(map.tile_at([405.0, 209.0]), Some((40, 20))) && map.tile_at([-1.0, 0.0]).is_none());
+    let mut camera = Camera2d::new(200, 100);
+    camera.center = [400.0, 200.0];
+    let mut canvas = Canvas::new();
+    map.draw(&camera, &mut canvas);
+    assert!(canvas.len() == 1);
+    map.set(40, 20, 0);
+    canvas.clear();
+    map.draw(&camera, &mut canvas);
+    assert!(canvas.len() == 0);
+    camera.zoom = 0.1;
+    map.draw(&camera, &mut canvas);
+    assert!(canvas.len() == 2);
+}
+
+#[test]
+fn shapes_and_text()
+    panics_only_if { ⊤ }
+{
+    let mut canvas = Canvas::new();
+    let triangle = [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]];
+    polygon(&mut canvas, &triangle, 2.0, [255, 0, 0, 255], 0);
+    assert!(canvas.len() == 4);
+    let Some(low) = canvas.items().get(0) else { panic!("no strip") };
+    assert!(near(low.size[0], 7.0) && near(low.position[1], 1.0));
+    line(&mut canvas, [0.0, 0.0], [0.0, 10.0], 2.0, [0, 255, 0, 255], 1);
+    let Some(l) = canvas.items().get(4) else { panic!("no line") };
+    assert!(near(l.size[0], 10.0) && near(l.rotation, 1.5707963));
+    disc(&mut canvas, [0.0, 0.0], 3.0, [0, 0, 255, 255], 2);
+    ring(&mut canvas, [0.0, 0.0], 3.0, 1.0, [0, 0, 255, 255], 2);
+    canvas.clear();
+    let mut text = Text::new(256, 256);
+    let camera = Camera2d::new(400, 200);
+    let style = Label { face: Face::Regular, size: 20.0, align: Align::Center, color: [255, 255, 255, 255], z: 3 };
+    label(&mut canvas, &mut text, GlyphSheet { texture: 1 }, &camera, style, [0.0, 0.0], "HI HO");
+    assert!(canvas.len() == 4);
+    let mut list = UiList::new();
+    assert!(canvas.draw(&camera, &mut list) == 4);
+    // Centred on x 200.
+    let Some(h) = list.quads.as_slice().get(0) else { panic!("no glyph") };
+    let Some(o) = list.quads.as_slice().get(3) else { panic!("no glyph") };
+    let middle = rb_math::scalar::add(h.quad.rect[0], rb_math::scalar::add(o.quad.rect[0], o.quad.rect[2]));
+    assert!(rb_math::scalar::sub(middle, 400.0).abs() < 4.0);
+}

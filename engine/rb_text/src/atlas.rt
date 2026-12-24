@@ -1,0 +1,143 @@
+//! One grey image that holds every rendered glyph, packed in shelves. The renderer uploads it again when
+//! its `version` has changed.
+
+use crate::raster::Bitmap;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Atlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub version: u32,
+    /// How often the atlas has been emptied. Places given before the last time are stale.
+    pub resets: u32,
+    /// The rows that have changed since `take_dirty`, from and to (not included).
+    changed: (u32, u32),
+    shelf_x: u32,
+    shelf_y: u32,
+    shelf_height: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Where a `w` by `h` block goes on a shelf at (`x`, `y`), or on a new shelf below. A place that is given
+/// lies wholly inside the atlas.
+pub fn shelf_place(x: u32, y: u32, shelf: u32, w: u32, h: u32, width: u32, height: u32) -> Option<Place>
+    ensures inside {
+        (p : _) → result ≡ Some p → (p.x + w ≤ width) × (p.y + h ≤ height)
+    }
+{
+    if w > width || h > height {
+        return None;
+    }
+    if x <= width - w {
+        if y <= height - h {
+            return Some(Place { x, y });
+        }
+        return None;
+    }
+    let below = y.saturating_add(shelf);
+    if below <= height - h {
+        Some(Place { x: 0, y: below })
+    } else {
+        None
+    }
+}
+
+impl Atlas {
+    pub fn new(width: u32, height: u32) -> Atlas {
+        let width = width.min(4096).max(16);
+        let height = height.min(4096).max(16);
+        let count = (width as usize).saturating_mul(height as usize);
+        let mut atlas = Atlas {
+            width,
+            height,
+            pixels: vec![0u8; count],
+            version: 1,
+            resets: 0,
+            changed: (0, height),
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_height: 0,
+        };
+        // A white block at the origin, for plain colour.
+        let white = Bitmap { width: 3, height: 3, left: 0, top: 0, pixels: vec![255; 9] };
+        let _place = atlas.add(&white);
+        atlas
+    }
+
+    /// Forgets every block but the white one.
+    pub fn clear(&mut self) {
+        let mut i: usize = 0;
+        while i < self.pixels.len() {
+            if let Some(p) = self.pixels.get_mut(i) {
+                *p = 0;
+            }
+            i = i.saturating_add(1);
+        }
+        self.shelf_x = 0;
+        self.shelf_y = 0;
+        self.shelf_height = 0;
+        self.version = self.version.wrapping_add(1);
+        self.resets = self.resets.wrapping_add(1);
+        self.changed = (0, self.height);
+        let white = Bitmap { width: 3, height: 3, left: 0, top: 0, pixels: vec![255; 9] };
+        let _place = self.add(&white);
+    }
+
+    /// The first changed row and the number of rows, if any pixel has changed since the last call. A texture
+    /// only needs those rows again. The first call gives every row.
+    pub fn take_dirty(&mut self) -> Option<(u32, u32)>
+        ensures inside { (d : ℕ × ℕ) → result ≡ Some d → d.0 + d.1 ≤ 4096 }
+    {
+        let (from, to) = self.changed;
+        self.changed = (0, 0);
+        let to = to.min(4096);
+        if from < to { Some((from, to - from)) } else { None }
+    }
+
+    /// Copies a bitmap in, with a clear pixel between blocks. None where there is no room.
+    pub fn add(&mut self, bitmap: &Bitmap) -> Option<Place> {
+        let w = bitmap.width.saturating_add(1);
+        let h = bitmap.height.saturating_add(1);
+        let place = match shelf_place(self.shelf_x, self.shelf_y, self.shelf_height, w, h, self.width, self.height) {
+            Some(p) => p,
+            None => return None,
+        };
+        if place.y != self.shelf_y {
+            self.shelf_y = place.y;
+            self.shelf_height = 0;
+        }
+        self.shelf_x = place.x.saturating_add(w);
+        if h > self.shelf_height {
+            self.shelf_height = h;
+        }
+        let mut row: u32 = 0;
+        while row < bitmap.height {
+            let from = (row as usize).saturating_mul(bitmap.width as usize);
+            let to = (place.y.saturating_add(row) as usize)
+                .saturating_mul(self.width as usize)
+                .saturating_add(place.x as usize);
+            let mut col: usize = 0;
+            while col < bitmap.width as usize {
+                if let Some(&v) = bitmap.pixels.get(from.saturating_add(col)) {
+                    if let Some(slot) = self.pixels.get_mut(to.saturating_add(col)) {
+                        *slot = v;
+                    }
+                }
+                col = col.saturating_add(1);
+            }
+            row = row + 1;
+        }
+        self.version = self.version.wrapping_add(1);
+        let end = place.y.saturating_add(bitmap.height).min(self.height);
+        let (from, to) = self.changed;
+        self.changed = if from >= to { (place.y.min(end), end) } else { (from.min(place.y), to.max(end)) };
+        Some(place)
+    }
+}

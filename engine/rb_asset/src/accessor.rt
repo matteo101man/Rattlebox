@@ -1,0 +1,350 @@
+//! Reading glTF accessors. Every read is bounded by its buffer view, so a count in the file cannot make the
+//! loader allocate more than the file's own size (or `MAX_ZEROS` for an accessor without a view).
+
+use std::vec::Vec;
+
+use rb_codec::json::Value;
+
+use crate::Error;
+
+const MAX_ZEROS: usize = 1 << 16;
+
+/// The bytes of an accessor and how to step through them.
+#[derive(Clone, Copy)]
+pub struct Access<'a> {
+    /// From the first element on; empty for an accessor of zeros.
+    data: &'a [u8],
+    pub count: usize,
+    pub components: usize,
+    kind: u32,
+    normalized: bool,
+    stride: usize,
+    zeros: bool,
+    /// Elements that replace those of `data` (glTF "sparse").
+    sparse: Option<Sparse<'a>>,
+}
+
+/// The replaced elements: their numbers, strictly increasing, and their values, packed.
+#[derive(Clone, Copy)]
+struct Sparse<'a> {
+    indices: &'a [u8],
+    values: &'a [u8],
+    kind: u32,
+    count: usize,
+}
+
+impl<'a> Sparse<'a> {
+    fn index(&self, n: usize) -> usize {
+        let size = size_of_kind(self.kind);
+        match self.indices.get(n.saturating_mul(size)..) {
+            Some(s) => match self.kind {
+                5121 => match s.first() {
+                    Some(&b) => b as usize,
+                    None => 0,
+                },
+                5123 => le16(s) as usize,
+                _ => le32(s) as usize,
+            },
+            None => 0,
+        }
+    }
+
+    /// The replacement for element `i`, of `size` bytes, if there is one (binary search).
+    fn find(&self, i: usize, size: usize) -> Option<&'a [u8]> {
+        let mut low = 0usize;
+        let mut high = self.count;
+        for _ in 0..64u32 {
+            if low >= high {
+                return None;
+            }
+            let mid = low.saturating_add(high.saturating_sub(low) / 2);
+            let at = self.index(mid);
+            if at == i {
+                let start = mid.saturating_mul(size);
+                return self.values.get(start..start.saturating_add(size));
+            } else if at < i {
+                low = mid.saturating_add(1);
+            } else {
+                high = mid;
+            }
+        }
+        None
+    }
+}
+
+/// The sparse part of accessor `a`, checked: indices in range and increasing, both views large enough.
+fn sparse<'a>(root: &Value, bin: &'a [u8], a: &Value, count: usize, element: usize) -> Result<Option<Sparse<'a>>, Error> {
+    let Some(s) = a.get("sparse") else { return Ok(None) };
+    let (Some(replaced), Some(indices), Some(values)) = (number(s, "count"), s.get("indices"), s.get("values")) else {
+        return Err(Error::Invalid("sparse accessor"))
+    };
+    let (Some(iv), Some(vv), Some(kind)) =
+        (number(indices, "bufferView"), number(values, "bufferView"), number(indices, "componentType"))
+    else {
+        return Err(Error::Invalid("sparse accessor"))
+    };
+    let kind = (kind & 0xffff) as u32;
+    if replaced > count || !(kind == 5121 || kind == 5123 || kind == 5125) {
+        return Err(Error::Invalid("sparse accessor"));
+    }
+    let (i_data, _) = view(root, bin, iv)?;
+    let (v_data, _) = view(root, bin, vv)?;
+    let io = number(indices, "byteOffset").unwrap_or(0);
+    let vo = number(values, "byteOffset").unwrap_or(0);
+    let i_len = replaced.saturating_mul(size_of_kind(kind));
+    let v_len = replaced.saturating_mul(element);
+    let (Some(i_data), Some(v_data)) =
+        (i_data.get(io..io.saturating_add(i_len)), v_data.get(vo..vo.saturating_add(v_len)))
+    else {
+        return Err(Error::Invalid("sparse accessor outside its views"))
+    };
+    let out = Sparse { indices: i_data, values: v_data, kind, count: replaced };
+    let mut next = 0usize;
+    for n in 0..replaced {
+        let at = out.index(n);
+        if at < next || at >= count {
+            return Err(Error::Invalid("sparse indices out of order"));
+        }
+        next = at.saturating_add(1);
+    }
+    Ok(Some(out))
+}
+
+/// An index or count member of a JSON object.
+pub fn number(v: &Value, key: &str) -> Option<usize> {
+    Some(v.get(key)?.as_u32()? as usize)
+}
+
+/// Item `i` of the array `key` of `root`.
+pub fn item<'a>(root: &'a Value, key: &str, i: usize) -> Result<&'a Value, Error> {
+    match root.get(key) {
+        Some(list) => match list.at(i) {
+            Some(v) => Ok(v),
+            None => Err(Error::Invalid("index out of range")),
+        },
+        None => Err(Error::Invalid("missing list")),
+    }
+}
+
+/// The bytes of buffer view `i` and its stride (0 when the elements are packed).
+pub fn view<'a>(root: &Value, bin: &'a [u8], i: usize) -> Result<(&'a [u8], usize), Error> {
+    let v = item(root, "bufferViews", i)?;
+    if number(v, "buffer") != Some(0) {
+        return Err(Error::Unsupported("a buffer outside the file"));
+    }
+    let offset = number(v, "byteOffset").unwrap_or(0);
+    let Some(len) = number(v, "byteLength") else { return Err(Error::Invalid("view without a length")) };
+    let Some(data) = bin.get(offset..offset.saturating_add(len)) else {
+        return Err(Error::Invalid("view outside the buffer"))
+    };
+    Ok((data, number(v, "byteStride").unwrap_or(0)))
+}
+
+fn size_of_kind(kind: u32) -> usize {
+    match kind {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        _ => 4,
+    }
+}
+
+pub fn access<'a>(root: &Value, bin: &'a [u8], i: usize) -> Result<Access<'a>, Error> {
+    let a = item(root, "accessors", i)?;
+    let Some(count) = number(a, "count") else { return Err(Error::Invalid("accessor without a count")) };
+    let Some(kind) = a.get("componentType").and_then(|v: &Value| -> Option<u32> { v.as_u32() }) else {
+        return Err(Error::Invalid("accessor without a component type"))
+    };
+    if !(kind == 5120 || kind == 5121 || kind == 5122 || kind == 5123 || kind == 5125 || kind == 5126) {
+        return Err(Error::Invalid("unknown component type"));
+    }
+    let Some(shape) = a.get("type").and_then(|v: &Value| -> Option<&[u8]> { v.as_bytes() }) else {
+        return Err(Error::Invalid("accessor without a type"))
+    };
+    let components = if shape == b"SCALAR" {
+        1
+    } else if shape == b"VEC2" {
+        2
+    } else if shape == b"VEC3" {
+        3
+    } else if shape == b"VEC4" {
+        4
+    } else if shape == b"MAT4" {
+        16
+    } else {
+        return Err(Error::Unsupported("accessor type"));
+    };
+    let normalized = a.get("normalized").and_then(|v: &Value| -> Option<bool> { v.as_bool() }).unwrap_or(false);
+    let element = size_of_kind(kind).saturating_mul(components);
+    match number(a, "bufferView") {
+        None => {
+            if count > MAX_ZEROS {
+                return Err(Error::Invalid("too many zeros"));
+            }
+            let sparse = sparse(root, bin, a, count, element)?;
+            Ok(Access { data: &[], count, components, kind, normalized, stride: element, zeros: true, sparse })
+        }
+        Some(v) => {
+            let (data, stride) = view(root, bin, v)?;
+            let stride = if stride == 0 { element } else { stride };
+            let offset = number(a, "byteOffset").unwrap_or(0);
+            let Some(data) = data.get(offset..) else { return Err(Error::Invalid("accessor outside its view")) };
+            if stride < element || count > data.len() {
+                return Err(Error::Invalid("accessor larger than its view"));
+            }
+            let needed = if count == 0 {
+                0
+            } else {
+                count.saturating_sub(1).saturating_mul(stride).saturating_add(element)
+            };
+            if needed > data.len() {
+                return Err(Error::Invalid("accessor larger than its view"));
+            }
+            let sparse = sparse(root, bin, a, count, element)?;
+            Ok(Access { data, count, components, kind, normalized, stride, zeros: false, sparse })
+        }
+    }
+}
+
+fn le16(s: &[u8]) -> u16 {
+    match s.first_chunk::<2>() {
+        Some(b) => u16::from_le_bytes(*b),
+        None => 0,
+    }
+}
+
+fn le32(s: &[u8]) -> u32 {
+    match s.first_chunk::<4>() {
+        Some(b) => u32::from_le_bytes(*b),
+        None => 0,
+    }
+}
+
+fn finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// One component as a float. Integer kinds are scaled to -1..1 or 0..1 when `normalized`.
+fn float_at(s: &[u8], kind: u32, normalized: bool) -> f32 {
+    let (value, scale): (f32, f32) = match kind {
+        5126 => return finite(f32::from_bits(le32(s))),
+        5121 => (match s.first() {
+            Some(&b) => f32::from(b),
+            None => 0.0,
+        }, 1.0 / 255.0),
+        5123 => (f32::from(le16(s)), 1.0 / 65535.0),
+        5125 => {
+            let v = le32(s);
+            let high = f32::from(((v >> 16) & 0xffff) as u16);
+            let low = f32::from((v & 0xffff) as u16);
+            return rb_lanes::plain(rb_lanes::real(high) * rb_lanes::real(65536.0) + rb_lanes::real(low));
+        }
+        _ => {
+            let v: f32 = if kind == 5120 {
+                match s.first() {
+                    Some(&b) => f32::from(i8::from_le_bytes([b])),
+                    None => 0.0,
+                }
+            } else {
+                f32::from(i16::from_le_bytes(le16(s).to_le_bytes()))
+            };
+            let limit: f32 = if kind == 5120 { 1.0 / 127.0 } else { 1.0 / 32767.0 };
+            return if normalized { scaled(v, limit).max(-1.0) } else { v };
+        }
+    };
+    if normalized { scaled(value, scale) } else { value }
+}
+
+fn scaled(v: f32, k: f32) -> f32 {
+    rb_lanes::plain(rb_lanes::real(v) * rb_lanes::real(k))
+}
+
+impl<'a> Access<'a> {
+    /// The bytes of element `i` onwards; `None` for an element of zeros.
+    #[inline]
+    fn element(&self, i: usize) -> Option<&'a [u8]> {
+        if let Some(sparse) = &self.sparse {
+            let size = size_of_kind(self.kind).saturating_mul(self.components);
+            if let Some(value) = sparse.find(i, size) {
+                return Some(value);
+            }
+        }
+        if self.zeros { None } else { self.data.get(i.saturating_mul(self.stride)..) }
+    }
+
+    /// Calls `out.push` for `take` components of every element, `take` at most `components`.
+    fn each_float(&self, take: usize, out: &mut Vec<f32>) {
+        let size = size_of_kind(self.kind);
+        for i in 0..self.count {
+            let element = self.element(i);
+            for k in 0..take {
+                let v = match element {
+                    Some(e) => match e.get(k.saturating_mul(size)..) {
+                        Some(s) => float_at(s, self.kind, self.normalized),
+                        None => 0.0,
+                    },
+                    None => 0.0,
+                };
+                out.push(v);
+            }
+        }
+    }
+
+    /// All components, `count * components` floats. Values that are not finite become 0.
+    pub fn floats(&self, components: usize) -> Result<Vec<f32>, Error> {
+        if self.components != components || components > 16 {
+            return Err(Error::Invalid("accessor has the wrong type"));
+        }
+        let mut out: Vec<f32> = Vec::with_capacity(self.count.saturating_mul(components).min(1 << 24));
+        self.each_float(components, &mut out);
+        Ok(out)
+    }
+
+    /// Element `i` as `N` floats; zeros past the end.
+    #[inline]
+    pub fn get<const N: usize>(&self, i: usize) -> [f32; N] {
+        let mut out = [0.0f32; N];
+        if i >= self.count {
+            return out;
+        }
+        let size = size_of_kind(self.kind);
+        let Some(element) = self.element(i) else { return out };
+        if self.kind == 5126 {
+            let (words, _) = element.as_chunks::<4>();
+            for (o, w) in out.iter_mut().zip(words) {
+                *o = finite(f32::from_le_bytes(*w));
+            }
+        } else {
+            let mut at = 0usize;
+            for o in &mut out {
+                if let Some(s) = element.get(at..) {
+                    *o = float_at(s, self.kind, self.normalized);
+                }
+                at = at.saturating_add(size);
+            }
+        }
+        out
+    }
+
+    /// Component `k` of element `i` as an unsigned integer.
+    pub fn uint(&self, i: usize, k: usize) -> Result<u32, Error> {
+        let size = size_of_kind(self.kind);
+        let Some(element) = self.element(i) else {
+            if self.zeros {
+                return Ok(0);
+            }
+            return Err(Error::Invalid("index outside its accessor"))
+        };
+        let Some(s) = element.get(k.saturating_mul(size)..) else {
+            return Err(Error::Invalid("index outside its accessor"))
+        };
+        match self.kind {
+            5121 => match s.first() {
+                Some(&b) => Ok(b as u32),
+                None => Err(Error::Invalid("index outside its accessor")),
+            },
+            5123 => Ok(le16(s) as u32),
+            5125 => Ok(le32(s)),
+            _ => Err(Error::Invalid("indices must be unsigned")),
+        }
+    }
+}

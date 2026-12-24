@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_physics2d",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_lanes",
+        "//rb_math",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_physics2d_test",
+    size = "small",
+    crate = ":rb_physics2d",
+)

@@ -1,0 +1,289 @@
+//! Shapes and the distance and ray questions about them.
+
+use rb_math::scalar::{abs, add, clamp, div, less, more, mul, neg, sub};
+use rb_math::{Quat, Vec3};
+
+#[derive(Clone, Copy)]
+pub struct Capsule {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+
+/// An oriented box: `rotation` turns the box's own axes into world axes.
+#[derive(Clone, Copy)]
+pub struct Obb {
+    pub center: Vec3,
+    pub rotation: Quat,
+    pub half: Vec3,
+}
+
+/// Where a ray or a cast first touches. `t` is in the units of the direction's length.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub t: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+    /// Which box of a world, where the question was about a world.
+    pub index: u32,
+}
+
+#[inline]
+pub fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a + (b - a).scale(t)
+}
+
+impl Obb {
+    pub fn axis_aligned(center: Vec3, half: Vec3) -> Obb {
+        Obb { center, rotation: Quat::identity(), half }
+    }
+
+    pub fn to_local(self, p: Vec3) -> Vec3 {
+        self.rotation.conjugate().rotate(p - self.center)
+    }
+
+    pub fn to_world(self, p: Vec3) -> Vec3 {
+        self.center + self.rotation.rotate(p)
+    }
+
+    /// The point of the solid box nearest to `p`.
+    pub fn closest(self, p: Vec3) -> Vec3 {
+        let q = self.to_local(p);
+        let c = Vec3::new(
+            clamp(q.x(), neg(self.half.x()), self.half.x()),
+            clamp(q.y(), neg(self.half.y()), self.half.y()),
+            clamp(q.z(), neg(self.half.z()), self.half.z()),
+        );
+        self.to_world(c)
+    }
+
+    /// The half sizes of the world-aligned box around this one.
+    pub fn extent(self) -> Vec3 {
+        let x = self.rotation.rotate(Vec3::new(self.half.x(), 0.0, 0.0));
+        let y = self.rotation.rotate(Vec3::new(0.0, self.half.y(), 0.0));
+        let z = self.rotation.rotate(Vec3::new(0.0, 0.0, self.half.z()));
+        Vec3::new(
+            add(add(abs(x.x()), abs(y.x())), abs(z.x())),
+            add(add(abs(x.y()), abs(y.y())), abs(z.y())),
+            add(add(abs(x.z()), abs(y.z())), abs(z.z())),
+        )
+    }
+
+    /// The push that takes a sphere out of the box: unit normal and depth. `None` if they do not touch.
+    pub fn sphere_overlap(self, center: Vec3, radius: f32) -> Option<(Vec3, f32)> {
+        let q = self.to_local(center);
+        let c = Vec3::new(
+            clamp(q.x(), neg(self.half.x()), self.half.x()),
+            clamp(q.y(), neg(self.half.y()), self.half.y()),
+            clamp(q.z(), neg(self.half.z()), self.half.z()),
+        );
+        let d = q - c;
+        let dist2 = d.length_squared();
+        if dist2 >= mul(radius, radius) {
+            return None;
+        }
+        if dist2 > 1.0e-10 {
+            let dist = dist2.sqrt();
+            return Some((self.rotation.rotate(d.scale(div(1.0, dist))), sub(radius, dist)));
+        }
+        // The centre is inside: leave through the nearest face.
+        let gx = sub(self.half.x(), abs(q.x()));
+        let gy = sub(self.half.y(), abs(q.y()));
+        let gz = sub(self.half.z(), abs(q.z()));
+        let (normal, gap) = if gx <= gy && gx <= gz {
+            (Vec3::new(if q.x() < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0), gx)
+        } else if gy <= gz {
+            (Vec3::new(0.0, if q.y() < 0.0 { -1.0 } else { 1.0 }, 0.0), gy)
+        } else {
+            (Vec3::new(0.0, 0.0, if q.z() < 0.0 { -1.0 } else { 1.0 }), gz)
+        };
+        Some((self.rotation.rotate(normal), add(gap, radius)))
+    }
+}
+
+/// The point of the segment `a b` nearest to `p`, and its parameter from 0 to 1.
+pub fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, f32) {
+    let ab = b - a;
+    let length2 = ab.length_squared();
+    let t = if length2 > 1.0e-12 { clamp(div((p - a).dot(ab), length2), 0.0, 1.0) } else { 0.0 };
+    (a + ab.scale(t), t)
+}
+
+/// The nearest points of two segments.
+pub fn closest_between_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
+    let mut s = 0.0;
+    let t;
+    if a <= 1.0e-12 {
+        t = if e > 1.0e-12 { clamp(div(f, e), 0.0, 1.0) } else { 0.0 };
+    } else {
+        let c = d1.dot(r);
+        if e <= 1.0e-12 {
+            t = 0.0;
+            s = clamp(div(neg(c), a), 0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = sub(mul(a, e), mul(b, b));
+            if denom > 1.0e-12 {
+                s = clamp(div(sub(mul(b, f), mul(c, e)), denom), 0.0, 1.0);
+            }
+            let unclamped = div(add(mul(b, s), f), e);
+            if unclamped < 0.0 {
+                t = 0.0;
+                s = clamp(div(neg(c), a), 0.0, 1.0);
+            } else if unclamped > 1.0 {
+                t = 1.0;
+                s = clamp(div(sub(b, c), a), 0.0, 1.0);
+            } else {
+                t = unclamped;
+            }
+        }
+    }
+    (p1 + d1.scale(s), p2 + d2.scale(t))
+}
+
+/// The point of the segment nearest to the box, the box's point nearest to it, and their distance.
+/// Alternating projections between two convex sets.
+pub fn segment_box(a: Vec3, b: Vec3, shape: Obb) -> (Vec3, Vec3, f32) {
+    let (mut on_segment, _) = closest_on_segment(shape.center, a, b);
+    let mut on_box = shape.closest(on_segment);
+    for _ in 0..6u32 {
+        let (next, _) = closest_on_segment(on_box, a, b);
+        on_segment = next;
+        on_box = shape.closest(on_segment);
+    }
+    (on_segment, on_box, (on_segment - on_box).length())
+}
+
+/// `direction` has length 1. A ray that starts inside hits at 0.
+pub fn ray_sphere(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+    let m = origin - center;
+    let b = m.dot(direction);
+    let c = sub(m.dot(m), mul(radius, radius));
+    if c > 0.0 && b > 0.0 {
+        return None;
+    }
+    let disc = sub(mul(b, b), c);
+    if disc < 0.0 {
+        return None;
+    }
+    Some(more(sub(neg(b), disc.sqrt()), 0.0))
+}
+
+/// `direction` has length 1.
+pub fn ray_capsule(origin: Vec3, direction: Vec3, capsule: Capsule) -> Option<f32> {
+    let (near, _) = closest_on_segment(origin, capsule.a, capsule.b);
+    if (origin - near).length_squared() <= mul(capsule.radius, capsule.radius) {
+        return Some(0.0);
+    }
+    let axis = capsule.b - capsule.a;
+    let length2 = axis.length_squared();
+    let mut best: Option<f32> = ray_sphere(origin, direction, capsule.a, capsule.radius);
+    match ray_sphere(origin, direction, capsule.b, capsule.radius) {
+        Some(t) => {
+            best = Some(match best {
+                Some(u) => less(t, u),
+                None => t,
+            });
+        }
+        None => {}
+    }
+    if length2 > 1.0e-12 {
+        let m = origin - capsule.a;
+        let along_d = div(direction.dot(axis), length2);
+        let along_m = div(m.dot(axis), length2);
+        let d = direction - axis.scale(along_d);
+        let o = m - axis.scale(along_m);
+        let a = d.length_squared();
+        let b = o.dot(d);
+        let c = sub(o.length_squared(), mul(capsule.radius, capsule.radius));
+        let disc = sub(mul(b, b), mul(a, c));
+        if a > 1.0e-12 && disc >= 0.0 {
+            let t = div(sub(neg(b), disc.sqrt()), a);
+            let s = add(along_m, mul(along_d, t));
+            if t >= 0.0 && s >= 0.0 && s <= 1.0 {
+                best = Some(match best {
+                    Some(u) => less(t, u),
+                    None => t,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// One slab of a box: the ray's entry and exit times, narrowed. `sign` is the entry face's sign.
+fn slab(origin: f32, direction: f32, half: f32) -> Option<(f32, f32, f32)> {
+    if abs(direction) < 1.0e-9 {
+        return if abs(origin) > half { None } else { Some((-1.0e30, 1.0e30, 0.0)) };
+    }
+    let one = div(sub(neg(half), origin), direction);
+    let two = div(sub(half, origin), direction);
+    let sign = if direction > 0.0 { -1.0 } else { 1.0 };
+    Some((less(one, two), more(one, two), sign))
+}
+
+/// A ray against a box grown by `grow` on each face. `direction` has length 1.
+pub fn ray_box(origin: Vec3, direction: Vec3, shape: Obb, grow: f32) -> Option<Hit> {
+    let o = shape.to_local(origin);
+    let d = shape.rotation.conjugate().rotate(direction);
+    let (x0, x1, xs) = slab(o.x(), d.x(), add(shape.half.x(), grow))?;
+    let (y0, y1, ys) = slab(o.y(), d.y(), add(shape.half.y(), grow))?;
+    let (z0, z1, zs) = slab(o.z(), d.z(), add(shape.half.z(), grow))?;
+    let enter = more(more(x0, y0), z0);
+    let exit = less(less(x1, y1), z1);
+    if enter > exit || exit < 0.0 {
+        return None;
+    }
+    let local = if x0 >= y0 && x0 >= z0 {
+        Vec3::new(xs, 0.0, 0.0)
+    } else if y0 >= z0 {
+        Vec3::new(0.0, ys, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, zs)
+    };
+    let t = more(enter, 0.0);
+    Some(Hit { t, point: origin + direction.scale(t), normal: shape.rotation.rotate(local), index: 0 })
+}
+
+/// A blade that moves from `base0 tip0` to `base1 tip1`, against a capsule. Returns the first moment,
+/// from 0 to 1, and the point of the blade there. Samples are close enough that nothing as thick as the
+/// capsule can pass between two of them.
+pub fn sweep_blade_capsule(base0: Vec3, tip0: Vec3, base1: Vec3, tip1: Vec3, capsule: Capsule) -> Option<(f32, Vec3)> {
+    let steps = sweep_steps(base0, tip0, base1, tip1, capsule.radius);
+    for i in 0..=steps {
+        let t = div(rb_math::scalar::of_u32(i), rb_math::scalar::of_u32(steps));
+        let base = mix(base0, base1, t);
+        let tip = mix(tip0, tip1, t);
+        let (on_blade, on_axis) = closest_between_segments(base, tip, capsule.a, capsule.b);
+        if (on_blade - on_axis).length_squared() <= mul(capsule.radius, capsule.radius) {
+            return Some((t, on_blade));
+        }
+    }
+    None
+}
+
+/// The same against a box, for a blade `thickness` thick.
+pub fn sweep_blade_box(base0: Vec3, tip0: Vec3, base1: Vec3, tip1: Vec3, shape: Obb, thickness: f32) -> Option<(f32, Vec3)> {
+    let thin = less(less(shape.half.x(), shape.half.y()), shape.half.z());
+    let steps = sweep_steps(base0, tip0, base1, tip1, add(thin, thickness));
+    for i in 0..=steps {
+        let t = div(rb_math::scalar::of_u32(i), rb_math::scalar::of_u32(steps));
+        let (on_blade, _, distance) = segment_box(mix(base0, base1, t), mix(tip0, tip1, t), shape);
+        if distance <= thickness {
+            return Some((t, on_blade));
+        }
+    }
+    None
+}
+
+fn sweep_steps(base0: Vec3, tip0: Vec3, base1: Vec3, tip1: Vec3, size: f32) -> u32 {
+    let travel = more((tip1 - tip0).length(), (base1 - base0).length());
+    let wanted = rb_math::scalar::to_u32(div(travel, more(size, 0.02))).saturating_add(1);
+    if wanted > 32 { 32 } else { wanted }
+}

@@ -1,0 +1,81 @@
+//! A ring buffer of samples, for delay lines and streamed sound. Its indices are proved in range.
+
+use std::vec::Vec;
+
+/// `(start + offset) mod capacity`.
+pub fn wrap_index(start: usize, offset: usize, capacity: usize) -> usize
+    requires { 0 < capacity }
+    ensures { result < capacity }
+{
+    start.wrapping_add(offset) % capacity
+}
+
+#[derive(Drop)]
+pub struct Ring {
+    data: Vec<f32>,
+    head: usize,
+    count: usize,
+}
+
+impl Ring {
+    pub fn new(capacity: usize) -> Ring {
+        Ring { data: vec![0.0; capacity], head: 0, count: 0 }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.data.len()
+    }
+
+    /// How many samples wait.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Appends one sample; false where the ring is full.
+    pub fn push(&mut self, value: f32) -> bool {
+        let capacity = self.data.len();
+        if capacity == 0 || self.count >= capacity {
+            return false;
+        }
+        let at = wrap_index(self.head, self.count, capacity);
+        match self.data.get_mut(at) {
+            Some(slot) => *slot = value,
+            None => {}
+        }
+        self.count = self.count.saturating_add(1);
+        true
+    }
+
+    /// Takes the oldest sample.
+    pub fn pop(&mut self) -> Option<f32> {
+        let capacity = self.data.len();
+        if capacity == 0 || self.count == 0 {
+            return None;
+        }
+        let value = match self.data.get(self.head) {
+            Some(&v) => v,
+            None => 0.0,
+        };
+        self.head = wrap_index(self.head, 1, capacity);
+        self.count = self.count.saturating_sub(1);
+        Some(value)
+    }
+
+    /// A delay line's step: gives the sample that was put here one capacity ago, and puts `value` there.
+    pub fn exchange(&mut self, value: f32) -> f32 {
+        let capacity = self.data.len();
+        if capacity == 0 {
+            return 0.0;
+        }
+        let at = self.head;
+        self.head = wrap_index(self.head, 1, capacity);
+        match self.data.get_mut(at) {
+            Some(slot) => {
+                let old = *slot;
+                *slot = value;
+                old
+            }
+            None => 0.0,
+        }
+    }
+}

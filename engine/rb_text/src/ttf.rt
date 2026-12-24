@@ -1,0 +1,480 @@
+//! A loader of TrueType fonts with `glyf` outlines, for the player's own fonts. Every read is checked, so
+//! a broken file gives no glyphs and never a panic.
+
+use crate::num::{Real, plain, real, small};
+use crate::raster::{self, Bitmap, Edge};
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Font {
+    data: Vec<u8>,
+    glyf: usize,
+    loca: usize,
+    hmtx: usize,
+    cmap: usize,
+    /// The place of the character map subtable, and whether it is format 12.
+    wide: bool,
+    long_loca: bool,
+    pub glyph_count: u32,
+    metrics_count: u32,
+    pub units_per_em: u32,
+    /// In font units; `descender` is below 0.
+    pub ascender: i32,
+    pub descender: i32,
+}
+
+fn byte(data: &[u8], at: usize) -> u8 {
+    match data.get(at) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+fn u16at(data: &[u8], at: usize) -> u32 {
+    (byte(data, at) as u32) * 256 + byte(data, at.saturating_add(1)) as u32
+}
+
+fn i16at(data: &[u8], at: usize) -> i32 {
+    let v = u16at(data, at);
+    let wide = if v >= 0x8000 { v.wrapping_sub(0x1_0000) } else { v };
+    i32::from_le_bytes(wide.to_le_bytes())
+}
+
+fn u32at(data: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([byte(data, at), byte(data, at.saturating_add(1)), byte(data, at.saturating_add(2)), byte(data, at.saturating_add(3))])
+}
+
+fn table(data: &[u8], name: &[u8; 4]) -> Option<usize> {
+    let count = u16at(data, 4).min(512) as usize;
+    let mut i: usize = 0;
+    while i < count {
+        let at = 12usize.saturating_add(i.saturating_mul(16));
+        if byte(data, at) == name[0]
+            && byte(data, at.saturating_add(1)) == name[1]
+            && byte(data, at.saturating_add(2)) == name[2]
+            && byte(data, at.saturating_add(3)) == name[3]
+        {
+            let offset = u32at(data, at.saturating_add(8)) as usize;
+            return if offset < data.len() { Some(offset) } else { None };
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// A point of a contour, in font units.
+#[derive(Clone, Copy)]
+struct Point {
+    x: f32,
+    y: f32,
+    on: bool,
+}
+
+/// A 2 by 2 matrix and a shift, for the parts of a composite glyph.
+#[derive(Clone, Copy)]
+struct Transform {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+impl Transform {
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        let px = real(self.a) * real(x) + real(self.c) * real(y) + real(self.e);
+        let py = real(self.b) * real(x) + real(self.d) * real(y) + real(self.f);
+        (plain(px), plain(py))
+    }
+
+    /// `self` after `inner`.
+    fn after(self, inner: Transform) -> Transform {
+        let (e, f) = self.apply(inner.e, inner.f);
+        Transform {
+            a: plain(real(self.a) * real(inner.a) + real(self.c) * real(inner.b)),
+            b: plain(real(self.b) * real(inner.a) + real(self.d) * real(inner.b)),
+            c: plain(real(self.a) * real(inner.c) + real(self.c) * real(inner.d)),
+            d: plain(real(self.b) * real(inner.c) + real(self.d) * real(inner.d)),
+            e,
+            f,
+        }
+    }
+}
+
+impl Font {
+    /// None where a needed table is missing.
+    pub fn parse(data: Vec<u8>) -> Option<Font> {
+        let d = data.as_slice();
+        let head = table(d, b"head")?;
+        let maxp = table(d, b"maxp")?;
+        let hhea = table(d, b"hhea")?;
+        let hmtx = table(d, b"hmtx")?;
+        let loca = table(d, b"loca")?;
+        let glyf = table(d, b"glyf")?;
+        let cmap_table = table(d, b"cmap")?;
+        let units_per_em = u16at(d, head.saturating_add(18));
+        if units_per_em == 0 {
+            return None;
+        }
+        let long_loca = u16at(d, head.saturating_add(50)) != 0;
+        let glyph_count = u16at(d, maxp.saturating_add(4));
+        let ascender = i16at(d, hhea.saturating_add(4));
+        let descender = i16at(d, hhea.saturating_add(6));
+        let metrics_count = u16at(d, hhea.saturating_add(34));
+        // The Unicode subtable: format 12 if there is one, else format 4.
+        let count = u16at(d, cmap_table.saturating_add(2)).min(64) as usize;
+        let mut cmap: usize = 0;
+        let mut wide = false;
+        let mut i: usize = 0;
+        while i < count {
+            let record = cmap_table.saturating_add(4).saturating_add(i.saturating_mul(8));
+            let platform = u16at(d, record);
+            let at = cmap_table.saturating_add(u32at(d, record.saturating_add(4)) as usize);
+            let format = u16at(d, at);
+            if platform == 0 || platform == 3 {
+                if format == 12 {
+                    cmap = at;
+                    wide = true;
+                } else if format == 4 && !wide {
+                    cmap = at;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if cmap == 0 {
+            return None;
+        }
+        Some(Font { data, glyf, loca, hmtx, cmap, wide, long_loca, glyph_count, metrics_count, units_per_em, ascender, descender })
+    }
+
+    /// The glyph of a character; 0, the missing glyph, where the font has none.
+    pub fn glyph_of(&self, code: u32) -> u32 {
+        let d = self.data.as_slice();
+        if self.wide {
+            let groups = u32at(d, self.cmap.saturating_add(12)).min(0x1_0000);
+            let mut i: u32 = 0;
+            while i < groups {
+                let at = self.cmap.saturating_add(16).saturating_add((i as usize).saturating_mul(12));
+                let first = u32at(d, at);
+                let last = u32at(d, at.saturating_add(4));
+                if code >= first && code <= last {
+                    return u32at(d, at.saturating_add(8)).saturating_add(code.saturating_sub(first));
+                }
+                i = i.saturating_add(1);
+            }
+            return 0;
+        }
+        if code > 0xffff {
+            return 0;
+        }
+        let segments = (u16at(d, self.cmap.saturating_add(6)) / 2) as usize;
+        let ends = self.cmap.saturating_add(14);
+        let starts = ends.saturating_add(segments.saturating_mul(2)).saturating_add(2);
+        let deltas = starts.saturating_add(segments.saturating_mul(2));
+        let offsets = deltas.saturating_add(segments.saturating_mul(2));
+        let mut i: usize = 0;
+        while i < segments {
+            let k = i.saturating_mul(2);
+            if code <= u16at(d, ends.saturating_add(k)) {
+                let start = u16at(d, starts.saturating_add(k));
+                if code < start {
+                    return 0;
+                }
+                let delta = u16at(d, deltas.saturating_add(k));
+                let offset = u16at(d, offsets.saturating_add(k)) as usize;
+                if offset == 0 {
+                    return code.wrapping_add(delta) & 0xffff;
+                }
+                let place = offsets
+                    .saturating_add(k)
+                    .saturating_add(offset)
+                    .saturating_add((code.saturating_sub(start) as usize).saturating_mul(2));
+                let g = u16at(d, place);
+                return if g == 0 { 0 } else { g.wrapping_add(delta) & 0xffff };
+            }
+            i = i.saturating_add(1);
+        }
+        0
+    }
+
+    /// The advance in font units.
+    pub fn advance(&self, glyph: u32) -> u32 {
+        let last = self.metrics_count.saturating_sub(1);
+        let g = if glyph < last { glyph } else { last };
+        u16at(self.data.as_slice(), self.hmtx.saturating_add((g as usize).saturating_mul(4)))
+    }
+
+    /// The glyph's outline bytes: where they start and end.
+    fn place_of(&self, glyph: u32) -> (usize, usize) {
+        if glyph >= self.glyph_count {
+            return (0, 0);
+        }
+        let d = self.data.as_slice();
+        let g = glyph as usize;
+        let (a, b) = if self.long_loca {
+            let at = self.loca.saturating_add(g.saturating_mul(4));
+            (u32at(d, at) as usize, u32at(d, at.saturating_add(4)) as usize)
+        } else {
+            let at = self.loca.saturating_add(g.saturating_mul(2));
+            ((u16at(d, at) as usize).saturating_mul(2), (u16at(d, at.saturating_add(2)) as usize).saturating_mul(2))
+        };
+        (self.glyf.saturating_add(a), self.glyf.saturating_add(b))
+    }
+
+    /// Appends the glyph's contours as edges in pixels. `depth` limits composite glyphs.
+    fn outline(&self, glyph: u32, at: Transform, depth: u32, out: &mut Vec<Edge>) {
+        let (start, end) = self.place_of(glyph);
+        if end <= start || depth > 4 || out.len() > 20000 {
+            return;
+        }
+        let d = self.data.as_slice();
+        let contours = i16at(d, start);
+        if contours < 0 {
+            self.composite(start.saturating_add(10), at, depth, out);
+            return;
+        }
+        let contours = contours.unsigned_abs().min(256) as usize;
+        if contours == 0 {
+            return;
+        }
+        let ends_at = start.saturating_add(10);
+        let last_point = u16at(d, ends_at.saturating_add((contours - 1).saturating_mul(2)));
+        let points = (last_point as usize).saturating_add(1).min(4096);
+        let instructions_at = ends_at.saturating_add(contours.saturating_mul(2));
+        let mut cursor = instructions_at.saturating_add(2).saturating_add(u16at(d, instructions_at) as usize);
+        let mut flags: Vec<u8> = Vec::new();
+        while flags.len() < points {
+            let f = byte(d, cursor);
+            cursor = cursor.saturating_add(1);
+            flags.push(f);
+            if f & 8 != 0 {
+                let mut repeat = byte(d, cursor);
+                cursor = cursor.saturating_add(1);
+                while repeat > 0 && flags.len() < points {
+                    flags.push(f);
+                    repeat = repeat - 1;
+                }
+            }
+        }
+        let mut xs: Vec<i32> = Vec::new();
+        let mut ys: Vec<i32> = Vec::new();
+        let mut value: i32 = 0;
+        for &f in flags.as_slice() {
+            if f & 2 != 0 {
+                let step = byte(d, cursor) as i32;
+                cursor = cursor.saturating_add(1);
+                value = if f & 16 != 0 { value.saturating_add(step) } else { value.saturating_sub(step) };
+            } else if f & 16 == 0 {
+                value = value.saturating_add(i16at(d, cursor));
+                cursor = cursor.saturating_add(2);
+            }
+            xs.push(value);
+        }
+        let mut value: i32 = 0;
+        for &f in flags.as_slice() {
+            if f & 4 != 0 {
+                let step = byte(d, cursor) as i32;
+                cursor = cursor.saturating_add(1);
+                value = if f & 32 != 0 { value.saturating_add(step) } else { value.saturating_sub(step) };
+            } else if f & 32 == 0 {
+                value = value.saturating_add(i16at(d, cursor));
+                cursor = cursor.saturating_add(2);
+            }
+            ys.push(value);
+        }
+        let mut first: usize = 0;
+        let mut c: usize = 0;
+        while c < contours {
+            let last = u16at(d, ends_at.saturating_add(c.saturating_mul(2))) as usize;
+            if last < first || last >= points {
+                return;
+            }
+            let mut contour: Vec<Point> = Vec::new();
+            let mut i = first;
+            while i <= last {
+                let f = byte(flags.as_slice(), i);
+                let x = match xs.get(i) {
+                    Some(&v) => v,
+                    None => 0,
+                };
+                let y = match ys.get(i) {
+                    Some(&v) => v,
+                    None => 0,
+                };
+                let (px, py) = at.apply(small(x), small(y));
+                contour.push(Point { x: px, y: py, on: f & 1 != 0 });
+                i = i.saturating_add(1);
+            }
+            add_contour(contour.as_slice(), out);
+            first = last.saturating_add(1);
+            c = c.saturating_add(1);
+        }
+    }
+
+    fn composite(&self, mut cursor: usize, at: Transform, depth: u32, out: &mut Vec<Edge>) {
+        let d = self.data.as_slice();
+        let mut part: u32 = 0;
+        while part < 32 {
+            let flags = u16at(d, cursor);
+            let glyph = u16at(d, cursor.saturating_add(2));
+            cursor = cursor.saturating_add(4);
+            let (dx, dy) = if flags & 1 != 0 {
+                let p = (i16at(d, cursor), i16at(d, cursor.saturating_add(2)));
+                cursor = cursor.saturating_add(4);
+                p
+            } else {
+                let x = byte(d, cursor) as i32;
+                let y = byte(d, cursor.saturating_add(1)) as i32;
+                cursor = cursor.saturating_add(2);
+                (if x > 127 { x - 256 } else { x }, if y > 127 { y - 256 } else { y })
+            };
+            // Without this flag the numbers are point numbers, which this loader puts at no shift.
+            let (e, f) = if flags & 2 != 0 { (small(dx), small(dy)) } else { (0.0, 0.0) };
+            let mut t = Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e, f };
+            if flags & 8 != 0 {
+                t.a = f2dot14(d, cursor);
+                t.d = t.a;
+                cursor = cursor.saturating_add(2);
+            } else if flags & 64 != 0 {
+                t.a = f2dot14(d, cursor);
+                t.d = f2dot14(d, cursor.saturating_add(2));
+                cursor = cursor.saturating_add(4);
+            } else if flags & 128 != 0 {
+                t.a = f2dot14(d, cursor);
+                t.b = f2dot14(d, cursor.saturating_add(2));
+                t.c = f2dot14(d, cursor.saturating_add(4));
+                t.d = f2dot14(d, cursor.saturating_add(6));
+                cursor = cursor.saturating_add(8);
+            }
+            self.outline(glyph, at.after(t), depth.saturating_add(1), out);
+            if flags & 32 == 0 {
+                return;
+            }
+            part = part + 1;
+        }
+    }
+
+    /// Renders a glyph at `size` pixels to the em.
+    pub fn render(&self, glyph: u32, size: f32) -> Bitmap {
+        let scale = plain(real(size) / real(small((self.units_per_em & 0xffff) as i32)));
+        let at = Transform { a: scale, b: 0.0, c: 0.0, d: plain(real(0.0) - real(scale)), e: 0.0, f: 0.0 };
+        let mut edges = Vec::new();
+        self.outline(glyph, at, 0, &mut edges);
+        if edges.len() == 0 {
+            return Bitmap { width: 0, height: 0, left: 0, top: 0, pixels: Vec::new() };
+        }
+        let mut min_x: f32 = 100000.0;
+        let mut min_y: f32 = 100000.0;
+        let mut max_x: f32 = -100000.0;
+        let mut max_y: f32 = -100000.0;
+        for &e in edges.as_slice() {
+            if e.ax < min_x {
+                min_x = e.ax;
+            }
+            if e.ax > max_x {
+                max_x = e.ax;
+            }
+            if e.ay < min_y {
+                min_y = e.ay;
+            }
+            if e.ay > max_y {
+                max_y = e.ay;
+            }
+        }
+        let left: i32 = core::num::casts::FloatCast::cast(min_x.floor());
+        let top: i32 = core::num::casts::FloatCast::cast(min_y.floor());
+        let right: i32 = core::num::casts::FloatCast::cast(max_x.ceil());
+        let bottom: i32 = core::num::casts::FloatCast::cast(max_y.ceil());
+        let w = right.saturating_sub(left).max(0).unsigned_abs();
+        let h = bottom.saturating_sub(top).max(0).unsigned_abs();
+        raster::fill(edges.as_slice(), left, top, w, h)
+    }
+}
+
+fn f2dot14(d: &[u8], at: usize) -> f32 {
+    plain(real(small(i16at(d, at))) * real(1.0 / 16384.0))
+}
+
+fn line(a: (f32, f32), b: (f32, f32), out: &mut Vec<Edge>) {
+    out.push(Edge { ax: a.0, ay: a.1, bx: b.0, by: b.1 });
+}
+
+fn curve(a: (f32, f32), c: (f32, f32), b: (f32, f32), out: &mut Vec<Edge>) {
+    let mut last = a;
+    let mut i: u32 = 1;
+    while i <= 8 {
+        let t = real((i & 15) as f32) * real(0.125);
+        let u = real(1.0) - t;
+        let p: (Real, Real) = (
+            u * u * real(a.0) + real(2.0) * u * t * real(c.0) + t * t * real(b.0),
+            u * u * real(a.1) + real(2.0) * u * t * real(c.1) + t * t * real(b.1),
+        );
+        let next = (plain(p.0), plain(p.1));
+        line(last, next, out);
+        last = next;
+        i = i + 1;
+    }
+}
+
+fn middle(a: Point, b: Point) -> (f32, f32) {
+    (plain((real(a.x) + real(b.x)) * real(0.5)), plain((real(a.y) + real(b.y)) * real(0.5)))
+}
+
+fn point(points: &[Point], i: usize) -> Point {
+    match points.get(i) {
+        Some(&p) => p,
+        None => Point { x: 0.0, y: 0.0, on: true },
+    }
+}
+
+/// A closed contour of on and off points; between two off points lies an implied one.
+fn add_contour(points: &[Point], out: &mut Vec<Edge>) {
+    let n = points.len();
+    if n < 2 || n > 4096 {
+        return;
+    }
+    let first = point(points, 0);
+    let last = point(points, n - 1);
+    // Start on a point of the outline.
+    let (start, from, to) = if first.on {
+        ((first.x, first.y), 1usize, n)
+    } else if last.on {
+        ((last.x, last.y), 0usize, n - 1)
+    } else {
+        (middle(first, last), 0usize, n)
+    };
+    let mut here = start;
+    let mut control: Option<Point> = None;
+    let mut i = from;
+    while i < to {
+        let p = point(points, i);
+        match control {
+            Some(c) => {
+                if p.on {
+                    curve(here, (c.x, c.y), (p.x, p.y), out);
+                    here = (p.x, p.y);
+                    control = None;
+                } else {
+                    let m = middle(c, p);
+                    curve(here, (c.x, c.y), m, out);
+                    here = m;
+                    control = Some(p);
+                }
+            }
+            None => {
+                if p.on {
+                    line(here, (p.x, p.y), out);
+                    here = (p.x, p.y);
+                } else {
+                    control = Some(p);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    match control {
+        Some(c) => curve(here, (c.x, c.y), start, out),
+        None => line(here, start, out),
+    }
+}

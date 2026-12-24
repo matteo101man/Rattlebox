@@ -1,0 +1,490 @@
+//! What is live, and whether a command fits it. The host refuses a command that `accept` refuses, so what
+//! `accept` promises holds for every command that reaches OpenGL.
+
+use crate::command::{Bind, Command, Copy_, Draw, Pass, Target, Texture, Update, word};
+use crate::consts::*;
+use std::vec::Vec;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy)]
+pub enum Slot {
+    Empty,
+    /// The number of vertices, of indices, and the greatest index.
+    Mesh(u32, u32, u32),
+    /// Width, height and format.
+    Texture(u32, u32, u32),
+    /// Format, samples and layers (6 for each cube).
+    Target(u32, u32, u32),
+    /// The size in bytes.
+    Buffer(u32),
+    Pipeline,
+}
+
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    BadId,
+    InUse,
+    BadSize,
+    BadValue,
+    NotOpen,
+    AlreadyOpen,
+    Dead,
+    OutOfRange,
+}
+
+#[derive(Drop)]
+pub struct Resources {
+    slots: Vec<Slot>,
+    open: bool,
+}
+
+/// An index draw stays inside its buffers.
+pub fn draw_fits(first: u32, count: u32, indices: u32, greatest: u32, vertices: u32) -> bool
+    ensures { result ≡ true → (first + count ≤ indices) × (greatest < vertices) }
+{
+    if (first as u64).wrapping_add(count as u64) <= indices as u64 { greatest < vertices } else { false }
+}
+
+/// The little-endian word at `at`.
+pub fn word_at(bytes: &[u8], at: usize) -> Option<u32>
+    requires { at + 3 < 2 ^ 64 }
+    ensures value { (v : ℕ) → result ≡ Some v → specs.WordAt bytes.now at v }
+{
+    match (bytes.get(at), bytes.get(at + 1), bytes.get(at + 2), bytes.get(at + 3)) {
+        (Some(&a), Some(&b), Some(&c), Some(&d)) => {
+            Some((a as u32) + (b as u32) * 256 + (c as u32) * 65536 + (d as u32) * 16777216)
+        }
+        _ => None,
+    }
+}
+
+/// Record `k` of a draw list asks only for indices below `indices`.
+pub fn record_fits(records: &[u8], k: usize, indices: u32) -> bool
+    requires { k < 2 ^ 32 }
+    ensures fits { result ≡ true → specs.RecordFits records.now k indices }
+{
+    match (word_at(records, k * 16), word_at(records, k * 16 + 8)) {
+        (Some(count), Some(first)) => (first as u64) + (count as u64) <= indices as u64,
+        _ => false,
+    }
+}
+
+/// A range stays inside a buffer.
+pub fn range_fits(offset: u32, size: usize, capacity: u32) -> bool
+    ensures { result ≡ true → offset + size ≤ capacity }
+{
+    size <= capacity as usize && offset as usize <= (capacity as usize).wrapping_sub(size)
+}
+
+pub fn bytes_per_pixel(format: u32) -> u64 {
+    if format == FORMAT_R8 { 1 } else { 4 }
+}
+
+/// A texture's bytes are exactly its pixels.
+pub fn texture_fits(format: u32, width: u32, height: u32, bytes: usize) -> bool {
+    format <= FORMAT_R8
+        && width > 0
+        && height > 0
+        && width <= MAX_SIDE
+        && height <= MAX_SIDE
+        && (width as u64).wrapping_mul(height as u64).wrapping_mul(bytes_per_pixel(format)) == bytes as u64
+}
+
+fn greatest_index(data: &[u8]) -> u32 {
+    let mut greatest: u32 = 0;
+    let mut at: usize = 0;
+    while at < data.len() {
+        match word(data, at) {
+            Some(index) => {
+                if index > greatest {
+                    greatest = index;
+                }
+            }
+            None => return u32::MAX,
+        }
+        at = at.saturating_add(4);
+    }
+    greatest
+}
+
+impl Resources {
+    pub fn new() -> Resources {
+        let mut slots = Vec::new();
+        let mut i = 0;
+        while i < SLOTS {
+            slots.push(Slot::Empty);
+            i = i.saturating_add(1);
+        }
+        Resources { slots, open: false }
+    }
+
+    /// What is at an id. Past the table there is nothing.
+    pub fn slot(&self, id: u32) -> Slot
+        ensures at { (result ≡ types.validate-Slot.Empty) ⊎ (get_elem? self.now.slots id ≡ Some result) }
+    {
+        let at = id as usize;
+        let slots = self.slots.as_slice();
+        if at < slots.len() { slots[at] } else { Slot::Empty }
+    }
+
+    /// Takes a free id other than 0.
+    fn claim(&mut self, id: u32, slot: Slot) -> Result<(), Refusal> {
+        if id == 0 {
+            return Err(Refusal::BadId);
+        }
+        match self.slots.as_mut_slice().get_mut(id as usize) {
+            Some(place) => match *place {
+                Slot::Empty => {
+                    *place = slot;
+                    Ok(())
+                }
+                _ => Err(Refusal::InUse),
+            },
+            None => Err(Refusal::BadId),
+        }
+    }
+
+    fn need_pipeline(&self, id: u32) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsPipeline self.now.slots id }
+    {
+        match self.slot(id) {
+            Slot::Pipeline => Ok(()),
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    /// A texture or a target can be sampled.
+    fn need_sampled(&self, id: u32) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsSampled self.now.slots id }
+    {
+        match self.slot(id) {
+            Slot::Texture(_, _, _) => Ok(()),
+            Slot::Target(_, _, _) => Ok(()),
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    /// Id 0 means none.
+    fn need_target(&self, id: u32, layer: u32) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsTargetOrNone self.now.slots id }
+    {
+        if id == 0 {
+            return Ok(());
+        }
+        match self.slot(id) {
+            Slot::Target(_, _, layers) => if layer < layers { Ok(()) } else { Err(Refusal::OutOfRange) },
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn need_range(&self, id: u32, offset: u32, size: usize) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.InBuffer self.now.slots id offset size }
+    {
+        match self.slot(id) {
+            Slot::Buffer(capacity) => {
+                if range_fits(offset, size, capacity) { Ok(()) } else { Err(Refusal::OutOfRange) }
+            }
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn need_mesh_range(&self, id: u32, first: u32, count: u32) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.MeshHolds self.now.slots id first count }
+    {
+        match self.slot(id) {
+            Slot::Mesh(vertices, indices, greatest) => {
+                if draw_fits(first, count, indices, greatest, vertices) { Ok(()) } else { Err(Refusal::OutOfRange) }
+            }
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn check_draw(&self, d: Draw) -> Result<(), Refusal>
+        ensures live {
+            result ≡ Ok tt
+                → specs.IsPipeline self.now.slots d.pipeline × specs.MeshHolds self.now.slots d.mesh d.first d.count
+        }
+    {
+        self.need_pipeline(d.pipeline)?;
+        self.need_mesh_range(d.mesh, d.first, d.count)
+    }
+
+    /// Each record's indices are in the mesh: `specs.ListHolds` says exactly what that is.
+    fn check_list(&self, pipeline: u32, mesh: u32, records: &[u8]) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsPipeline self.now.slots pipeline × specs.ListHolds self.now.slots mesh records.now }
+    {
+        self.need_pipeline(pipeline)?;
+        let (vertices, indices, greatest) = match self.slot(mesh) {
+            Slot::Mesh(vertices, indices, greatest) => (vertices, indices, greatest),
+            _ => return Err(Refusal::Dead),
+        };
+        if greatest >= vertices {
+            return Err(Refusal::OutOfRange);
+        }
+        if records.len() % 16 != 0 || records.len() / 16 > 0xffff_ffff {
+            return Err(Refusal::BadSize);
+        }
+        let n = records.len() / 16;
+        let mut k: usize = 0;
+        while k < n {
+            if !record_fits(records, k, indices) {
+                return Err(Refusal::OutOfRange);
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn make_mesh(&mut self, id: u32, format: u32, vertices: &[u8], indices: &[u8]) -> Result<(), Refusal> {
+        if format > SKINNED_VERTEX {
+            return Err(Refusal::BadValue);
+        }
+        let stride: usize = if format == STATIC_VERTEX { 56 } else { 80 };
+        if vertices.len() == 0 || vertices.len() % stride != 0 || indices.len() == 0 || indices.len() % 4 != 0 {
+            return Err(Refusal::BadSize);
+        }
+        let count = ((vertices.len() / stride) & 0xffff_ffff) as u32;
+        let greatest = greatest_index(indices);
+        if greatest >= count {
+            return Err(Refusal::OutOfRange);
+        }
+        self.claim(id, Slot::Mesh(count, ((indices.len() / 4) & 0xffff_ffff) as u32, greatest))
+    }
+
+    fn make_target(&mut self, t: Target) -> Result<(), Refusal> {
+        if t.format > FORMAT_DEPTH32F || t.format == FORMAT_R8 && t.samples != 1 || t.kind > KIND_CUBES {
+            return Err(Refusal::BadValue);
+        }
+        if t.width == 0 || t.height == 0 || t.width > MAX_SIDE || t.height > MAX_SIDE {
+            return Err(Refusal::BadSize);
+        }
+        if t.layers == 0 || t.layers > MAX_LAYERS || !(t.samples == 1 || t.samples == 4 && t.kind == KIND_2D) {
+            return Err(Refusal::BadValue);
+        }
+        if t.kind == KIND_2D && t.layers != 1 {
+            return Err(Refusal::BadValue);
+        }
+        let layers = if t.kind == KIND_CUBES { t.layers.wrapping_mul(6) } else { t.layers };
+        self.claim(t.id, Slot::Target(t.format, t.samples, layers))
+    }
+
+    fn update(&self, u: Update<'_>) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsTexture self.now.slots u.id }
+    {
+        match self.slot(u.id) {
+            Slot::Texture(width, height, format) => {
+                if !texture_fits(format, u.width, u.height, u.pixels.len()) {
+                    return Err(Refusal::BadSize);
+                }
+                if (u.x as u64).wrapping_add(u.width as u64) > width as u64
+                    || (u.y as u64).wrapping_add(u.height as u64) > height as u64
+                {
+                    return Err(Refusal::OutOfRange);
+                }
+                Ok(())
+            }
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn pass(&self, p: Pass) -> Result<(), Refusal>
+        ensures live {
+            result ≡ Ok tt
+                → specs.IsTargetOrNone self.now.slots p.color × specs.IsTargetOrNone self.now.slots p.depth
+        }
+    {
+        self.need_target(p.color, p.color_layer)?;
+        self.need_target(p.depth, p.depth_layer)?;
+        let screen = p.flags & PASS_SCREEN != 0;
+        if screen != (p.color == 0 && p.depth == 0) { Err(Refusal::BadValue) } else { Ok(()) }
+    }
+
+    fn bind(&self, b: Bind) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.InBuffer self.now.slots b.id b.offset b.size }
+    {
+        if b.kind > STORAGE || b.point >= BUFFER_POINTS || b.offset % 256 != 0 || b.size == 0 {
+            return Err(Refusal::BadValue);
+        }
+        self.need_range(b.id, b.offset, b.size as usize)
+    }
+
+    fn resolve(&self, source: u32, target: u32) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsTarget self.now.slots source × specs.IsTarget self.now.slots target }
+    {
+        match (self.slot(source), self.slot(target)) {
+            (Slot::Target(a, _, _), Slot::Target(b, samples, _)) => {
+                if a == b && samples == 1 { Ok(()) } else { Err(Refusal::BadValue) }
+            }
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn copy(&self, c: Copy_) -> Result<(), Refusal>
+        ensures live { result ≡ Ok tt → specs.IsTarget self.now.slots c.source × specs.IsTarget self.now.slots c.target }
+    {
+        match (self.slot(c.source), self.slot(c.target)) {
+            (Slot::Target(a, one, from), Slot::Target(b, other, to)) => {
+                if a != b || one != other || c.count == 0 {
+                    return Err(Refusal::BadValue);
+                }
+                if (c.source_layer as u64).wrapping_add(c.count as u64) > from as u64
+                    || (c.target_layer as u64).wrapping_add(c.count as u64) > to as u64
+                {
+                    return Err(Refusal::OutOfRange);
+                }
+                Ok(())
+            }
+            _ => Err(Refusal::Dead),
+        }
+    }
+
+    fn destroy(&mut self, id: u32) -> Result<(), Refusal> {
+        match self.slots.as_mut_slice().get_mut(id as usize) {
+            Some(place) => match *place {
+                Slot::Empty => Err(Refusal::Dead),
+                _ => {
+                    *place = Slot::Empty;
+                    Ok(())
+                }
+            },
+            None => Err(Refusal::BadId),
+        }
+    }
+
+    /// The commands that make, change or end a resource.
+    fn resource(&mut self, command: Command<'_>) -> Result<(), Refusal>
+        ensures sampling {
+            (t : _) → command ≡ types.command-Command.Texture t → result ≡ Ok tt → t.flags < 16
+        }
+    {
+        match command {
+            Command::Mesh(id, format, vertices, indices) => self.make_mesh(id, format, vertices, indices),
+            Command::Texture(t) => {
+                if t.flags >= 16 {
+                    return Err(Refusal::BadValue);
+                }
+                if !texture_fits(t.format, t.width, t.height, t.pixels.len()) {
+                    return Err(Refusal::BadSize);
+                }
+                self.claim(t.id, Slot::Texture(t.width, t.height, t.format))
+            }
+            Command::Target(t) => self.make_target(t),
+            Command::Buffer(id, size) => {
+                if size == 0 || size > MAX_BUFFER {
+                    return Err(Refusal::BadSize);
+                }
+                self.claim(id, Slot::Buffer(size))
+            }
+            Command::Pipeline(id, _, vertex, _) => {
+                if vertex.len() == 0 {
+                    return Err(Refusal::BadSize);
+                }
+                self.claim(id, Slot::Pipeline)
+            }
+            Command::Destroy(id) => self.destroy(id),
+            _ => Ok(()),
+        }
+    }
+
+    /// Accepts a command and records what it makes, or says why not. The clauses say what an accepted
+    /// command that uses resources has found live, in the table as it was.
+    pub fn accept(&mut self, command: Command<'_>) -> Result<(), Refusal>
+        ensures draw {
+            (d : _) → command ≡ types.command-Command.Draw d → result ≡ Ok tt
+                → specs.IsPipeline self.old.slots d.pipeline × specs.MeshHolds self.old.slots d.mesh d.first d.count
+        }
+        ensures sampling {
+            (t : _) → command ≡ types.command-Command.Texture t → result ≡ Ok tt → t.flags < 16
+        }
+        ensures sync {
+            (v : ℕ) → command ≡ types.command-Command.Present v → result ≡ Ok tt → v ≤ 1
+        }
+        ensures list {
+            (p m : ℕ) (r : _) → command ≡ types.command-Command.DrawList p m r → result ≡ Ok tt
+                → specs.IsPipeline self.old.slots p × specs.ListHolds self.old.slots m r.now
+        }
+        ensures arrays {
+            (p n i : ℕ) → command ≡ types.command-Command.DrawArrays p n i → result ≡ Ok tt
+                → specs.IsPipeline self.old.slots p
+        }
+        ensures texture {
+            (u i : ℕ) → command ≡ types.command-Command.BindTexture u i → result ≡ Ok tt
+                → specs.IsSampled self.old.slots i
+        }
+        ensures buffer {
+            (b : _) → command ≡ types.command-Command.BindBuffer b → result ≡ Ok tt
+                → specs.InBuffer self.old.slots b.id b.offset b.size
+        }
+        ensures write {
+            (i o : ℕ) (bytes : _) → command ≡ types.command-Command.WriteBuffer i o bytes → result ≡ Ok tt
+                → specs.InBuffer self.old.slots i o (length bytes.now)
+        }
+        ensures update {
+            (u : _) → command ≡ types.command-Command.UpdateTexture u → result ≡ Ok tt
+                → specs.IsTexture self.old.slots u.id
+        }
+        ensures pass {
+            (p : _) → command ≡ types.command-Command.BeginPass p → result ≡ Ok tt
+                → specs.IsTargetOrNone self.old.slots p.color × specs.IsTargetOrNone self.old.slots p.depth
+        }
+        ensures resolve {
+            (s t : ℕ) → command ≡ types.command-Command.Resolve s t → result ≡ Ok tt
+                → specs.IsTarget self.old.slots s × specs.IsTarget self.old.slots t
+        }
+        ensures copy {
+            (c : _) → command ≡ types.command-Command.Copy c → result ≡ Ok tt
+                → specs.IsTarget self.old.slots c.source × specs.IsTarget self.old.slots c.target
+        }
+    {
+        if let Command::Open(_, width, height) = command {
+            if self.open {
+                return Err(Refusal::AlreadyOpen);
+            }
+            if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+                return Err(Refusal::BadSize);
+            }
+            self.open = true;
+            return Ok(());
+        }
+        if !self.open {
+            return Err(Refusal::NotOpen);
+        }
+        match command {
+            Command::Open(_, _, _) => Err(Refusal::AlreadyOpen),
+            Command::Resize(width, height) => {
+                if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+                    Err(Refusal::BadSize)
+                } else {
+                    Ok(())
+                }
+            }
+            Command::Present(vsync) => if vsync <= 1 { Ok(()) } else { Err(Refusal::BadValue) },
+            Command::Capture => Ok(()),
+            Command::Scissor(_, _, _, _) => Ok(()),
+            Command::TimerBegin(slot) => if slot < TIMERS { Ok(()) } else { Err(Refusal::BadValue) },
+            Command::TimerEnd(slot) => if slot < TIMERS { Ok(()) } else { Err(Refusal::BadValue) },
+            Command::Draw(d) => self.check_draw(d),
+            Command::DrawList(pipeline, mesh, records) => self.check_list(pipeline, mesh, records),
+            Command::DrawArrays(pipeline, _, _) => self.need_pipeline(pipeline),
+            Command::BindTexture(unit, id) => {
+                if unit >= TEXTURE_UNITS {
+                    return Err(Refusal::BadValue);
+                }
+                self.need_sampled(id)
+            }
+            Command::BindBuffer(b) => self.bind(b),
+            Command::WriteBuffer(id, offset, data) => self.need_range(id, offset, data.len()),
+            Command::UpdateTexture(u) => self.update(u),
+            Command::BeginPass(p) => self.pass(p),
+            Command::Resolve(source, target) => self.resolve(source, target),
+            Command::Copy(c) => self.copy(c),
+            Command::Mesh(_, _, _, _)
+            | Command::Texture(_)
+            | Command::Target(_)
+            | Command::Buffer(_, _)
+            | Command::Pipeline(_, _, _, _)
+            | Command::Destroy(_) => self.resource(command),
+        }
+    }
+}

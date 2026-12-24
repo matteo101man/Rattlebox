@@ -1,0 +1,136 @@
+//! Value and gradient noise in two and three dimensions, with fractal sums. The lattice repeats every
+//! 256 units on each axis.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rb_math::{Vec2, Vec3, scalar};
+use rb_random::Rng;
+
+/// The lattice cell of a whole number.
+pub fn wrap(n: i32) -> usize
+    ensures inside { result < 256 }
+{
+    (n.cast_unsigned() % 256) as usize
+}
+
+#[derive(Drop)]
+pub struct Noise {
+    /// A shuffle of 0..256.
+    table: Vec<u32>,
+}
+
+fn whole(x: f32) -> (i32, f32) {
+    let toward_zero = scalar::to_i32(x);
+    let back: f32 = scalar::sub(x, int_to_f32(toward_zero));
+    if back < 0.0 {
+        (toward_zero.wrapping_sub(1), scalar::add(back, 1.0))
+    } else {
+        (toward_zero, back)
+    }
+}
+
+fn int_to_f32(n: i32) -> f32 {
+    if n < 0 {
+        scalar::neg(scalar::of_u32(n.unsigned_abs()))
+    } else {
+        scalar::of_u32(n.unsigned_abs())
+    }
+}
+
+/// Perlin's fifth degree fade.
+fn fade(t: f32) -> f32 {
+    let inner = scalar::add(scalar::mul(t, scalar::sub(scalar::mul(t, 6.0), 15.0)), 10.0);
+    scalar::mul(scalar::mul(t, t), scalar::mul(t, inner))
+}
+
+/// The dot product of the offset with one of twelve edge directions.
+fn slope(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+    let h = hash & 15;
+    let u = if h < 8 { x } else { y };
+    let v = if h < 4 { y } else if h == 12 || h == 14 { x } else { z };
+    let u = if h & 1 == 0 { u } else { scalar::neg(u) };
+    let v = if h & 2 == 0 { v } else { scalar::neg(v) };
+    scalar::add(u, v)
+}
+
+impl Noise {
+    pub fn new(seed: u64) -> Noise {
+        let mut table: Vec<u32> = Vec::new();
+        for i in 0..256u32 {
+            table.push(i);
+        }
+        let mut rng = Rng::new(seed);
+        rng.shuffle(table.as_mut_slice());
+        Noise { table }
+    }
+
+    fn at(&self, i: usize) -> u32 {
+        match self.table.get(i & 255) {
+            Some(&v) => v,
+            None => 0,
+        }
+    }
+
+    fn corner(&self, x: i32, y: i32, z: i32) -> u32 {
+        let a = self.at(wrap(x));
+        let b = self.at((a as usize).wrapping_add(wrap(y)));
+        self.at((b as usize).wrapping_add(wrap(z)))
+    }
+
+    /// Gradient (Perlin) noise, about `-1.0..1.0`, 0 at every lattice point.
+    pub fn gradient3(&self, p: Vec3) -> f32 {
+        let (ix, fx) = whole(p.x());
+        let (iy, fy) = whole(p.y());
+        let (iz, fz) = whole(p.z());
+        let (u, v, w) = (fade(fx), fade(fy), fade(fz));
+        let (gx, gy, gz) = (ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1));
+        let (hx, hy, hz) = (scalar::sub(fx, 1.0), scalar::sub(fy, 1.0), scalar::sub(fz, 1.0));
+        let near = scalar::lerp(
+            scalar::lerp(slope(self.corner(ix, iy, iz), fx, fy, fz), slope(self.corner(gx, iy, iz), hx, fy, fz), u),
+            scalar::lerp(slope(self.corner(ix, gy, iz), fx, hy, fz), slope(self.corner(gx, gy, iz), hx, hy, fz), u),
+            v,
+        );
+        let far = scalar::lerp(
+            scalar::lerp(slope(self.corner(ix, iy, gz), fx, fy, hz), slope(self.corner(gx, iy, gz), hx, fy, hz), u),
+            scalar::lerp(slope(self.corner(ix, gy, gz), fx, hy, hz), slope(self.corner(gx, gy, gz), hx, hy, hz), u),
+            v,
+        );
+        scalar::lerp(near, far, w)
+    }
+
+    pub fn gradient2(&self, p: Vec2) -> f32 {
+        self.gradient3(Vec3::new(p.x(), p.y(), 0.0))
+    }
+
+    /// Smoothed random values at the lattice points, `0.0..=1.0`.
+    pub fn value2(&self, p: Vec2) -> f32 {
+        let (ix, fx) = whole(p.x());
+        let (iy, fy) = whole(p.y());
+        let (u, v) = (fade(fx), fade(fy));
+        let (gx, gy) = (ix.wrapping_add(1), iy.wrapping_add(1));
+        let value = |x: i32, y: i32| scalar::mul(scalar::of_u32(self.corner(x, y, 0)), 1.0 / 255.0);
+        scalar::lerp(scalar::lerp(value(ix, iy), value(gx, iy), u), scalar::lerp(value(ix, gy), value(gx, gy), u), v)
+    }
+
+    /// Octaves of gradient noise, each at twice the frequency and `gain` times the height, scaled back
+    /// to about the range of one.
+    pub fn fbm3(&self, p: Vec3, octaves: u32, gain: f32) -> f32 {
+        let mut sum: f32 = 0.0;
+        let mut height: f32 = 1.0;
+        let mut total: f32 = 0.0;
+        let mut point = p;
+        let mut i: u32 = 0;
+        'octaves: while i < octaves.min(16) {
+            sum = scalar::add(sum, scalar::mul(height, self.gradient3(point)));
+            total = scalar::add(total, height);
+            height = scalar::mul(height, gain);
+            point = point.scale(2.0);
+            i += 1;
+        }
+        if total > 0.0 { scalar::div(sum, total) } else { 0.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests;

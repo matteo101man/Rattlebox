@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.rb_audio.specs use all-snoc-eq
+from Rattle.rb_audio.crate.needs use limit-push_limited-loop-s-preserved-goal
+
+pub ruleset default_tactic = (auto)
+
+pub limit-push_limited-loop-s-preserved {𝓁} : limit-push_limited-loop-s-preserved-goal {𝓁}
+limit-push_limited-loop-s-preserved known =
+  λ h. all-snoc-eq _ _ _ known.push.ensures.value (known.loop-s.invariant h) known.safe_bits.ensures.value

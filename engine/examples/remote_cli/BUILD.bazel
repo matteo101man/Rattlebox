@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "remote_cli",
+    deps = [
+        "//rb_ecs",
+        "//rb_inspector",
+        "//rb_reflect",
+        "//rb_remote",
+        "@rattle//library/std",
+    ],
+)

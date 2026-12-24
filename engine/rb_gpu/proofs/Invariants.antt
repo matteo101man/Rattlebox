@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_gpu.crate.given use encode-put_bytes-given
+from Rattle.rb_gpu.crate.given use validate-impl-Resources-check_list-given
+from Rattle.rb_gpu.specs.Live use AllFit
+from RattleGenerated.Prelude use ◌≤◌
+from RattleGenerated.Prelude use length, ◌+◌, ◌≡◌
+
+abbrev pub encode-put_bytes {𝓁} : encode-put_bytes-given {𝓁, _}
+encode-put_bytes = record {
+  loop-b = λ now. length now.out.old + length now.b-iterator ≡ length now.args.out.old + length now.s.now;
+}
+
+abbrev pub validate-impl-Resources-check_list {𝓁} : validate-impl-Resources-check_list-given {𝓁, _}
+validate-impl-Resources-check_list = record {
+  loop-k = λ now. AllFit now.records.now now.indices now.k × (now.k ≤ now.n);
+}

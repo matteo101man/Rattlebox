@@ -1,0 +1,80 @@
+player.glb      25.31 MB  tris  56636  verts  31836  joints  76  materials 4  full-PBR True  textures 12 [1024, 2048]  weight-sum err 0.00000  max influences 4  bounds y -0.001..1.769
+rival.glb       25.19 MB  tris  57264  verts  32242  joints  76  materials 4  full-PBR True  textures 12 [1024, 2048]  weight-sum err 0.00000  max influences 4  bounds y -0.001..1.772
+katana.glb       1.35 MB  tris   4384  verts   2970  joints   0  materials 1  full-PBR True  textures 3 [1024]  weight-sum err 0.00000  max influences 0  bounds y -0.228..0.763
+scabbard.glb     0.80 MB  tris   3732  verts   2686  joints   0  materials 1  full-PBR True  textures 3 [1024]  weight-sum err 0.00000  max influences 0  bounds y 0.060..0.785
+animations: 29, missing [], extra []
+shared skeleton: 76 joints, max rest-matrix difference between files 0.000000
+clip             dur frames  hilt-R max    hilt-L max    loop err   foot slip mean/max m/s
+idle_ready      2.40     72  0.0 mm        0.0 mm        0.00000    
+walk_f          0.80     24  0.0 mm        0.0 mm        0.00000    0.027 / 0.088
+walk_b          0.80     24  0.0 mm        0.0 mm        0.00000    0.015 / 0.078
+strafe_l        0.67     20  0.0 mm        0.0 mm        0.00000    0.018 / 0.092
+strafe_r        0.67     20  0.0 mm        0.0 mm        0.00000    0.018 / 0.092
+run_f           0.60     18  0.0 mm        0.0 mm        0.00000    0.074 / 0.365
+guard_start     0.20      6  0.0 mm        0.0 mm                   
+guard_loop      1.20     36  0.0 mm        0.0 mm        0.00000    
+guard_hit       0.47     14  0.0 mm        0.0 mm                   
+slash_1         1.00     30  0.0 mm        0.0 mm                   
+slash_2         1.00     30  0.0 mm        0.0 mm                   
+slash_3         1.20     36  0.0 mm        0.0 mm                   
+heavy_slash     1.50     45  0.0 mm        0.0 mm                   
+thrust          0.93     28  0.0 mm        0.0 mm                   
+parry           0.53     16  0.0 mm        0.0 mm                   
+parried         0.90     27  0.0 mm        0.0 mm                   
+hit_front       0.60     18  0.0 mm        0.0 mm                   
+hit_back        0.63     19  0.0 mm        0.0 mm                   
+dodge_b         0.67     20  0.0 mm        0.0 mm                   
+dodge_l         0.67     20  0.0 mm        0.0 mm                   
+dodge_r         0.67     20  0.0 mm        0.0 mm                   
+kick            0.90     27  0.0 mm        0.0 mm                   
+idle_sheathed   3.00     90  -             -             0.00000    
+draw            1.00     30  0.0 mm        -                        
+sheathe         1.50     45  0.0 mm        -                        
+stagger         1.40     42  0.0 mm        -                        
+death_front     2.00     60  0.0 mm        -                        
+death_back      2.00     60  0.0 mm        -                        
+victory         3.00     90  0.0 mm        -                        
+combo slash_1@0.50s -> slash_2@0: max joint offset 1.7 mm
+combo slash_2@0.50s -> slash_3@0: max joint offset 0.0 mm
+sheathed blade axis (glTF) [0.15, -0.37, -0.92], edge axis [0.06, 0.93, -0.36]
+
+PER CLIP, skinned meshes, every frame, worst of player and rival
+palm = nearest hand-surface vertex to the hilt axis (limit R 30 mm, L 40 mm); low = lowest point above the floor, mm
+clip           frames   palm R   palm L   low body low cloth low sword  low saya
+idle_ready         73     17.5     17.5         -2        13       868       646
+walk_f             25     17.5     17.5         -2        -4       864       651
+walk_b             25     17.5     17.5         -2        -2       864       622
+strafe_l           21     17.5     17.5         -2        -6       864       622
+strafe_r           21     17.5     17.5         -2       -11       864       622
+run_f              19     17.5     17.5         -7       -20       686       660
+guard_start         7     17.5     17.5         -2         3       874       607
+guard_loop         37     17.5     17.5         -1         3      1264       603
+guard_hit          15     17.5     17.5         -1         0      1248       582
+slash_1            31     17.5     17.5         -6         0       495       628
+slash_2            31     17.5     17.5         -6         2       494       617
+slash_3            37     17.5     17.5         -7        -2       436       622
+heavy_slash        46     17.5     17.5         -5        -2       388       569
+thrust             29     17.5     17.5         -5         2       874       611
+parry              17     17.5     17.5         -2         4       876       607
+parried            28     17.5     17.5         -2        -1       874       570
+hit_front          19     17.5     17.5         -2         2       763       550
+hit_back           20     17.5     17.5         -4         1       755       578
+dodge_b            21     17.5     17.5         -4        -8       804       520
+dodge_l            21     17.5     17.5         -6        -4       804       529
+dodge_r            21     17.5     17.5         -2       -15       804       558
+kick               28     17.5     17.5         -2        15       874       515
+idle_sheathed      91        - one-hand         -1        46       696       680
+draw               31     17.5 one-hand         -2        -2       664       641
+sheathe            46     17.5 one-hand         -2         1       664       647
+stagger            43     17.5 one-hand         -4         2       413       534
+death_front        61     17.5 one-hand         -4       -13        79        66
+death_back         61     17.5 one-hand         -4       -10       211       173
+victory            91     17.5 one-hand         -2        17       252       651
+one-handed by design: idle_sheathed (sword sheathed, left hand rests on the scabbard); draw (left hand works the scabbard until 0.86 s); sheathe (left hand works the scabbard); stagger (left arm flails for balance); death_front (left arm splays); death_back (left arm splays); victory (left hand returns to the scabbard after the flick)
+
+reimport player    bones  76  mesh triangles  56636  actions 0
+reimport rival     bones  76  mesh triangles  57264  actions 0
+reimport anims     bones  76  mesh triangles      0  actions 29
+reimport katana    bones   -  mesh triangles   4384  actions 0
+reimport scabbard  bones   -  mesh triangles   3732  actions 0
+FAILURES: none

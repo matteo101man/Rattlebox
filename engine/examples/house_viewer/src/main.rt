@@ -1,0 +1,664 @@
+//! Shows the house with its two swordsmen through the renderer.
+//! Usage: house_viewer SOCKET ASSETS MODE [OUT] [SECONDS]
+//!   MODE shots  writes OUT/NN.ppm for each camera place and ends
+//!        bench  flies the camera along the places for SECONDS and prints timings
+//!        duel   the two swordsmen fight close up for SECONDS and timings are printed
+//!        empty  presents a cleared screen for SECONDS: the floor that the window system sets
+//!        free   W A S D Q E move, arrows look, Escape ends
+//! The host must be listening on SOCKET.
+
+#![targets("x86_64-linux")]
+
+mod actors;
+mod ppm;
+mod views;
+
+use core::simd::prelude::*;
+use core::num::casts::FloatCast;
+use rb_color::Grade;
+use rb_math::{Affine, Vec3};
+use rb_pbr::{Camera, HouseKit, Quality, Renderer, Settings, SPARK, Scene, ShadowSizes, Sprite, Trail, TrailPoint, BLOOD, DECAL, DUST, SPLINTER, Light, DYNAMIC, NO_SHADOW};
+use rb_platform::{Clock, Event, KEY_ESCAPE, Window};
+use rb_render::math::{div, add, mul, sub};
+use rb_render::{Gpu, UiList, UiQuad};
+use std::vec::Vec;
+
+const WIDTH: u16 = 1920;
+const HEIGHT: u16 = 1080;
+
+#[partial]
+#[unconfined]
+pub fn fail(why: &str) -> ! {
+    eprintln!("house_viewer: {}", why);
+    std::process::exit(1);
+}
+
+/// A decimal number, or `otherwise`.
+fn number(text: &[u8], otherwise: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut digits = false;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            value = value.saturating_mul(10).saturating_add((b.wrapping_sub(b'0')) as u64);
+            digits = true;
+        } else {
+            return otherwise;
+        }
+    }
+    if digits { value } else { otherwise }
+}
+
+fn seconds(micros: u64) -> f32 {
+    let millis = ((micros / 1000) & 0xf_ffff) as u32;
+    mul(f32::from((millis >> 4) as u16), 0.016)
+}
+
+/// The intact doors and props.
+fn add_items(scene: &mut Scene, house: &HouseKit) {
+    for i in 0..house.data.doors.len() {
+        if let Some(item) = house.data.doors.as_slice().get(i) {
+            if let Some(node) = house.doors.find(item.node.as_slice()) {
+                house.doors.node(scene, node, 0);
+            }
+        }
+    }
+    for i in 0..house.data.props.len() {
+        if let Some(item) = house.data.props.as_slice().get(i) {
+            if let Some(node) = house.props.find(item.node.as_slice()) {
+                house.props.node(scene, node, 0);
+            }
+        }
+    }
+}
+
+/// The number after `name` in an option such as `scale=75`, or nothing.
+fn value(option: &[u8], name: &[u8]) -> Option<u64> {
+    if option.len() <= name.len() {
+        return None;
+    }
+    for i in 0..name.len() {
+        if option.get(i) != name.get(i) {
+            return None;
+        }
+    }
+    match option.get(name.len()..) {
+        Some(rest) => Some(number(rest, 0)),
+        None => None,
+    }
+}
+
+fn low32(n: u64) -> u32 {
+    (n & 0xffff_ffff) as u32
+}
+
+/// One option of the command line: `quality=1` (1 low, 2 medium, 3 high), `msaa=N`, `fxaa=N`, `scale=N`,
+/// `moving=N`, `interval=N`, `proxy=N`, `shadows=N`, `ssao=N`, `bloom=N`, `texlimit=N`, `auto=MICROSECONDS`.
+fn choose(settings: &mut Settings, option: &[u8]) {
+    if let Some(n) = value(option, b"quality=") {
+        settings.set_quality(if n == 1 { Quality::Low } else if n == 2 { Quality::Medium } else { Quality::High });
+    }
+    if let Some(n) = value(option, b"msaa=") {
+        settings.samples = low32(n);
+    }
+    if let Some(n) = value(option, b"fxaa=") {
+        settings.fxaa = n != 0;
+    }
+    if let Some(n) = value(option, b"scale=") {
+        settings.render_scale = low32(n);
+    }
+    if let Some(n) = value(option, b"moving=") {
+        settings.moving_lights = low32(n);
+    }
+    if let Some(n) = value(option, b"interval=") {
+        settings.shadow_interval = low32(n);
+    }
+    if let Some(n) = value(option, b"proxy=") {
+        settings.shadow_proxy = n != 0;
+    }
+    if let Some(n) = value(option, b"shadows=") {
+        settings.shadows = n != 0;
+    }
+    if let Some(n) = value(option, b"ssao=") {
+        settings.ssao = n != 0;
+    }
+    if let Some(n) = value(option, b"bloom=") {
+        if n == 0 {
+            settings.bloom = 0.0;
+        }
+    }
+    if let Some(n) = value(option, b"texlimit=") {
+        settings.texture_limit = low32(n);
+    }
+    if let Some(n) = value(option, b"keep=") {
+        settings.keep_depth = n != 0;
+    }
+    if let Some(n) = value(option, b"agx=") {
+        settings.agx = n != 0;
+    }
+    if let Some(n) = value(option, b"auto=") {
+        settings.target_us = low32(n);
+    }
+}
+
+/// The scene's still part, and what moves at a time: the swordsmen, lamp flicker, a clash of blades.
+#[partial]
+#[unconfined]
+fn animate(scene: &mut Scene, cast: &actors::Cast, house: &HouseKit, view: u32, time: f32) {
+    scene.begin();
+    house.still.all(scene, Affine::identity(), 0);
+    add_items(scene, house);
+    let duel = view >= 13;
+    let (p, q) = if duel {
+        (actors::standing(Vec3::new(-0.62, 0.0, 0.1), 1.5707963), actors::standing(Vec3::new(0.62, 0.0, -0.1), -1.5707963))
+    } else {
+        let a = house.data.player_spawn.position;
+        let b = house.data.enemy_spawn.position;
+        (
+            actors::standing(Vec3::new(a[0], a[1], a[2]), 1.5707963),
+            actors::standing(Vec3::new(b[0], b[1], b[2]), -1.5707963),
+        )
+    };
+    if duel {
+        let (base, tip) = cast.add(scene, false, b"parry", 0.12, p);
+        let _player = (base, tip);
+        // The rival's swing, and the path of its blade.
+        let mut points = Vec::new();
+        let mut k: u32 = 0;
+        while k < 30 {
+            let t = add(0.22, mul(f32::from((k & 255) as u8), 0.0068));
+            let mut unseen = Scene::new();
+            let (b, e) = cast.add(&mut unseen, true, b"slash_1", t, q);
+            points.push(TrailPoint { base: b, tip: e, strength: mul(f32::from((k & 255) as u8), 0.034) });
+            k = k.wrapping_add(1);
+        }
+        let _rival = cast.add(scene, true, b"slash_1", 0.418, q);
+        scene.trails.push(Trail { points, color: [1.2, 1.35, 1.8, 0.4] });
+        let at = tip;
+        let mut i: u32 = 0;
+        while i < 70 {
+            let a = mul(f32::from((i & 255) as u8), 2.39996);
+            let (s, c) = rb_math::sin_cos(a);
+            let speed = add(0.8, mul(f32::from(((i * 37) % 23) as u8), 0.16));
+            let up = add(-0.5, mul(f32::from(((i * 11) % 17) as u8), 0.11));
+            let v = Vec3::new(mul(c, speed), up, mul(s, speed));
+            let age = add(0.02, mul(f32::from(((i * 13) % 19) as u8), 0.008));
+            scene.sprites.push(Sprite {
+                position: at + v.scale(age),
+                size: 0.006,
+                color: [14.0, 6.5, 1.8, 1.0],
+                motion: v,
+                kind: SPARK,
+            });
+            i = i.wrapping_add(1);
+        }
+        scene.sprites.push(Sprite { position: at, size: 0.16, color: [2.5, 1.5, 0.6, 0.8], motion: Vec3::zero(), kind: SPARK });
+    } else {
+        let _player = cast.add(scene, false, b"idle_ready", time, p);
+        let _rival = cast.add(scene, true, b"idle_sheathed", add(time, 0.9), q);
+    }
+}
+
+/// Lamps waver a little.
+fn flicker(scene: &mut Scene, rest: &Vec<f32>, time: f32) {
+    for i in 0..scene.lights.len() {
+        let base = match rest.as_slice().get(i) {
+            Some(&b) => b,
+            None => 0.0,
+        };
+        let phase = f32::from((i & 255) as u8);
+        let (a, _) = rb_math::sin_cos(add(mul(time, 11.0), mul(phase, 2.1)));
+        let (b, _) = rb_math::sin_cos(add(mul(time, 23.0), mul(phase, 4.7)));
+        if let Some(light) = scene.lights.as_mut_slice().get_mut(i) {
+            light.intensity = mul(base, add(1.0, add(mul(a, 0.025), mul(b, 0.015))));
+        }
+    }
+}
+
+/// A sample HUD, to exercise the UI quads.
+fn hud(ui: &mut UiList) {
+    ui.clear();
+    let mut back = UiQuad::new(40.0, 34.0, 460.0, 30.0, [12, 10, 8, 190]);
+    back.radius = 4.0;
+    back.border = 2.0;
+    back.border_color = [186, 160, 104, 255];
+    ui.push(back);
+    let mut fill = UiQuad::new(46.0, 40.0, 360.0, 18.0, [196, 52, 40, 255]);
+    fill.color_bottom = [120, 24, 20, 255];
+    fill.radius = 2.0;
+    ui.push(fill);
+    let mut stamina = UiQuad::new(46.0, 70.0, 300.0, 8.0, [92, 190, 120, 255]);
+    stamina.radius = 4.0;
+    ui.push(stamina);
+    let mut diamond = UiQuad::new(64.0, 990.0, 46.0, 46.0, [20, 16, 12, 200]);
+    diamond.rotation = 0.7853981;
+    diamond.border = 2.0;
+    diamond.border_color = [186, 160, 104, 255];
+    ui.push(diamond);
+}
+
+fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a + (b - a).scale(t)
+}
+
+/// The camera on the scripted path: 3 seconds from each place to the next.
+fn path(time: f32) -> Camera {
+    let order: [u32; 8] = [0, 2, 11, 1, 3, 4, 13, 12];
+    let mut t = mul(time, 0.33333334);
+    let mut i: usize = 0;
+    let mut guard: u32 = 0;
+    while t >= 1.0 && guard < 100000 {
+        t = sub(t, 1.0);
+        i = i.wrapping_add(1) % 8;
+        guard = guard.wrapping_add(1);
+    }
+    let a = views::camera(order[i & 7]);
+    let b = views::camera(order[(i & 7) % 8 + 1 - (if (i & 7) % 8 == 7 { 8 } else { 0 })]);
+    let s = mul(mul(t, t), sub(3.0, mul(2.0, t)));
+    Camera {
+        eye: lerp(a.eye, b.eye, s),
+        target: lerp(a.target, b.target, s),
+        fov_y: add(a.fov_y, mul(sub(b.fov_y, a.fov_y), s)),
+        near: a.near,
+        far: a.far,
+    }
+}
+
+/// The value below which `part` hundredths of the sorted times lie.
+fn percentile(times: &Vec<u64>, part: usize) -> u64 {
+    let n = times.len();
+    let at = (n / 100).wrapping_mul(part).wrapping_add((n % 100).wrapping_mul(part) / 100);
+    match times.as_slice().get(if at < n { at } else { n.wrapping_sub(1) }) {
+        Some(&t) => t,
+        None => 0,
+    }
+}
+
+/// The duel at a time: both swinging in turn, the blade's path over the last frames and a burst of sparks.
+#[partial]
+#[unconfined]
+fn fight(scene: &mut Scene, cast: &actors::Cast, house: &HouseKit, past: &mut Vec<TrailPoint>, time: f32, doors: bool) {
+    scene.begin();
+    house.still.all(scene, Affine::identity(), 0);
+    if doors {
+        // A door breaks every three seconds. The props stay away, to keep this short.
+        let n: u32 = div(time, 3.0).cast();
+        breaking(scene, house, n, sub(time, mul(f32::from((n & 255) as u8), 3.0)));
+    } else {
+        add_items(scene, house);
+    }
+    let p = actors::standing(Vec3::new(-0.62, 0.0, 0.1), 1.5707963);
+    let q = actors::standing(Vec3::new(0.62, 0.0, -0.1), -1.5707963);
+    let (_, tip) = cast.add(scene, false, b"parry", time, p);
+    let (base, end) = cast.add(scene, true, b"slash_1", time, q);
+    if past.len() >= 24 {
+        let _oldest = past.remove(0);
+    }
+    past.push(TrailPoint { base, tip: end, strength: 1.0 });
+    let mut points = Vec::new();
+    for i in 0..past.len() {
+        if let Some(&point) = past.as_slice().get(i) {
+            let strength = mul(f32::from((i & 255) as u8), 0.042);
+            points.push(TrailPoint { base: point.base, tip: point.tip, strength });
+        }
+    }
+    scene.trails.push(Trail { points, color: [1.2, 1.35, 1.8, 0.4] });
+    let mut i: u32 = 0;
+    while i < 60 {
+        let (s, c) = rb_math::sin_cos(mul(f32::from((i & 255) as u8), 2.39996));
+        let speed = add(0.8, mul(f32::from(((i * 37) % 23) as u8), 0.16));
+        let v = Vec3::new(mul(c, speed), add(-0.5, mul(f32::from(((i * 11) % 17) as u8), 0.11)), mul(s, speed));
+        let age = add(0.02, mul(f32::from(((i * 13) % 19) as u8), 0.008));
+        scene.sprites.push(Sprite { position: tip + v.scale(age), size: 0.006, color: [14.0, 6.5, 1.8, 1.0], motion: v, kind: SPARK });
+        i = i.wrapping_add(1);
+    }
+}
+
+/// What the other pictures don't show: a spot light, dust, splinters, blood and decals.
+fn effects(scene: &mut Scene) {
+    let mut spot = Light::point(Vec3::new(-2.2, 2.6, -1.4), [0.35, 0.6, 1.0], 60.0, 7.0);
+    spot.spot = true;
+    spot.direction = Vec3::new(0.25, -1.0, 0.35);
+    spot.cos_inner = 0.94;
+    spot.cos_outer = 0.86;
+    spot.shadows = false;
+    scene.lights.push(spot);
+    let mut i: u32 = 0;
+    while i < 40 {
+        let (s, c) = rb_math::sin_cos(mul(f32::from((i & 255) as u8), 2.39996));
+        let far = mul(f32::from(((i * 29) % 17) as u8), 0.022);
+        let out = Vec3::new(mul(c, far), mul(f32::from(((i * 7) % 13) as u8), 0.03), mul(s, far));
+        // Dust at the left, splinters in the middle, blood at the right.
+        scene.sprites.push(Sprite { position: Vec3::new(-1.2, 0.25, 0.3) + out, size: 0.09, color: [0.45, 0.36, 0.24, 0.35], motion: out, kind: DUST });
+        scene.sprites.push(Sprite { position: Vec3::new(0.0, 0.9, -0.5) + out, size: 0.03, color: [0.42, 0.26, 0.12, 1.0], motion: out.scale(5.0), kind: SPLINTER });
+        scene.sprites.push(Sprite { position: Vec3::new(1.0, 0.9, 0.3) + out.scale(0.7), size: 0.022, color: [0.28, 0.008, 0.006, 0.95], motion: out, kind: BLOOD });
+        i = i.wrapping_add(1);
+    }
+    // Stains on the floor.
+    let mut k: u32 = 0;
+    while k < 9 {
+        let (s, c) = rb_math::sin_cos(mul(f32::from((k & 255) as u8), 2.39996));
+        let far = mul(f32::from((k & 255) as u8), 0.06);
+        let size = add(0.05, mul(f32::from(((k * 5) % 7) as u8), 0.025));
+        scene.sprites.push(Sprite {
+            position: Vec3::new(add(-0.2, mul(c, far)), 0.006, add(-1.1, mul(s, far))),
+            size,
+            color: [0.12, 0.004, 0.003, 0.85],
+            motion: Vec3::new(0.0, 1.0, 0.0),
+            kind: DECAL,
+        });
+        k = k.wrapping_add(1);
+    }
+}
+
+/// The doors again, the first `broken` of them in pieces that have fallen for `since` seconds.
+fn breaking(scene: &mut Scene, house: &HouseKit, broken: u32, since: f32) {
+    let fall = mul(mul(since, since), 4.9);
+    let mut i: u32 = 0;
+    for item in house.data.doors.as_slice() {
+        if i >= broken {
+            if let Some(node) = house.doors.find(item.node.as_slice()) {
+                house.doors.node(scene, node, 0);
+            }
+        } else {
+            let turn = rb_math::Quat::from_yaw(mul(item.yaw_deg, 0.017453292));
+            for name in item.fracture_nodes.as_slice() {
+                if let Some(node) = house.doors.find(name.as_slice()) {
+                    let at = house.doors.at_rest(node).translation;
+                    let low = sub(at.y(), fall);
+                    let position = Vec3::new(at.x(), if low > 0.02 { low } else { 0.02 }, at.z());
+                    house.doors.piece(scene, node, position, turn, DYNAMIC | NO_SHADOW);
+                }
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    scene.still_version = broken;
+}
+
+/// The camera that circles the duel.
+fn around(time: f32) -> Camera {
+    let (s, c) = rb_math::sin_cos(add(3.9, mul(time, 0.25)));
+    Camera {
+        eye: Vec3::new(mul(c, 3.1), 1.6, mul(s, 3.1)),
+        target: Vec3::new(0.0, 1.05, 0.0),
+        fov_y: 0.65,
+        near: 0.08,
+        far: 120.0,
+    }
+}
+
+fn mean(total: u64, count: u64) -> u64 {
+    total.checked_div(count).unwrap_or(0)
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let text = |b: Option<&'static [u8]>, or: &'static str| -> &'static str {
+        match b {
+            Some(bytes) => match core::str::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => fail("an argument isn't UTF-8"),
+            },
+            None => or,
+        }
+    };
+    let socket = text(arguments.next_bytes(), "/tmp/rb_gpu.sock");
+    let assets = text(arguments.next_bytes(), "assets");
+    let mode = text(arguments.next_bytes(), "shots");
+    let out_dir = text(arguments.next_bytes(), "/tmp");
+    let limit = match arguments.next_bytes() {
+        Some(t) => number(t, 24),
+        None => 24,
+    };
+
+    let mut settings = Settings::new();
+    let (mut wide, mut high) = (WIDTH, HEIGHT);
+    let mut more: u32 = 0;
+    while more < 16 {
+        match arguments.next_bytes() {
+            Some(option) => {
+                if option == b"size=900" {
+                    (wide, high) = (1600, 900);
+                } else if option == b"size=720" {
+                    (wide, high) = (1280, 720);
+                } else {
+                    choose(&mut settings, option);
+                }
+            }
+            None => more = 16,
+        }
+        more = more.saturating_add(1);
+    }
+
+    let mut window = match Window::open(wide, high, b"Rattlebox house viewer") {
+        Ok(window) => window,
+        Err(_) => fail("no window"),
+    };
+    let mut gpu = match Gpu::connect(socket) {
+        Some(gpu) => gpu,
+        None => fail("no host"),
+    };
+    let (width, height) = (u32::from(wide), u32::from(high));
+    if !gpu.open(window.id(), width, height) {
+        fail("the host didn't open");
+    }
+    let clock = Clock::start();
+    let mut renderer = Renderer::new(&mut gpu, width, height, Grade::dusk(), ShadowSizes { cube: 768, sun: 2048 });
+    renderer.settings = settings;
+    let mut scene = Scene::new();
+    let house = HouseKit::load(&mut renderer, &mut gpu, assets);
+    house.light(&mut scene);
+    let cast = actors::load(&mut renderer, &mut gpu, assets);
+    gpu.flush();
+        let mut rest = Vec::new();
+    for i in 0..scene.lights.len() {
+        if let Some(light) = scene.lights.as_slice().get(i) {
+            rest.push(light.intensity);
+        }
+    }
+    println!("loaded in {} ms: {} lights, {} MB sent", clock.micros() / 1000, scene.lights.len(), gpu.sent / 1_000_000);
+
+    let mut ui = UiList::new();
+    if mode == "shots" {
+        let mut view: u32 = 0;
+        while view < views::COUNT {
+            animate(&mut scene, &cast, &house, view, 0.6);
+            if view >= 13 {
+                hud(&mut ui);
+            } else {
+                ui.clear();
+            }
+            let camera = views::camera(view);
+            renderer.draw(&mut gpu, &scene, camera, &ui, 1.0);
+            gpu.present();
+            renderer.draw(&mut gpu, &scene, camera, &ui, 1.0);
+            let pixels = gpu.present_and_capture();
+            let path = format!("{}/{:02}.ppm", out_dir, view);
+            let image = ppm::from_rgba(pixels.as_slice(), width, height);
+            if std::fs::write(path.as_str(), image).is_err() {
+                fail("can't write a capture");
+            }
+            let stats = renderer.stats;
+            println!("view {}: {} batches, {} records, {} triangles, {} shadow faces", view, stats.batches, stats.records, stats.triangles, stats.shadow_faces);
+            view = view.wrapping_add(1);
+        }
+        // Effects, the same with AgX, and the screen at another size.
+        animate(&mut scene, &cast, &house, 13, 0.6);
+        effects(&mut scene);
+        ui.clear();
+        renderer.settings.blood = true;
+        while view < views::COUNT + 3 {
+            renderer.settings.agx = view == views::COUNT + 1;
+            let (mut w, mut h) = (width, height);
+            if view == views::COUNT + 2 {
+                w = 1280;
+                h = 720;
+                renderer.resize(&mut gpu, w, h);
+                hud(&mut ui);
+            }
+            let camera = views::camera(13);
+            renderer.draw(&mut gpu, &scene, camera, &ui, 1.0);
+            gpu.present();
+            renderer.draw(&mut gpu, &scene, camera, &ui, 1.0);
+            let pixels = gpu.present_and_capture();
+            let path = format!("{}/{:02}.ppm", out_dir, view);
+            let image = ppm::from_rgba(pixels.as_slice(), w, h);
+            if std::fs::write(path.as_str(), image).is_err() {
+                fail("can't write a capture");
+            }
+            println!("view {}: {} bytes captured", view, pixels.len());
+            view = view.wrapping_add(1);
+        }
+    } else {
+        let free = mode == "free";
+        let duel = mode == "duel";
+        let empty = mode == "empty";
+        let breaks = mode == "break";
+        let duel = duel || breaks;
+        // Frames that took over 14 ms: their number and time.
+        let mut slow: Vec<(u64, u64)> = Vec::new();
+        let mut past = Vec::new();
+        let mut times: Vec<u64> = Vec::new();
+        let start = clock.micros();
+        let mut frames: u64 = 0;
+        let mut encode_total: u64 = 0;
+        let mut gpu_total: [u64; 5] = [0, 0, 0, 0, 0];
+        let mut gpu_frames: u64 = 0;
+        let mut worst: u64 = 0;
+        let mut bytes_total: u64 = 0;
+        let mut last = start;
+        let mut open = true;
+        let mut eye = views::camera(0).eye;
+        let mut yaw = 0.3f32;
+        let mut pitch = -0.2f32;
+        let mut held: [bool; 10] = [false; 10];
+        let keys: [u32; 10] = [0x77, 0x73, 0x61, 0x64, 0x71, 0x65, 0xff51, 0xff53, 0xff52, 0xff54];
+        while open && gpu.alive && (free || clock.micros().saturating_sub(start) < limit.saturating_mul(1_000_000)) {
+            for &event in window.poll().as_slice() {
+                match event {
+                    Event::KeyDown(key) => {
+                        if key == KEY_ESCAPE {
+                            open = false;
+                        }
+                        for k in 0..10usize {
+                            if keys[k] == key {
+                                held[k] = true;
+                            }
+                        }
+                    }
+                    Event::KeyUp(key) => {
+                        for k in 0..10usize {
+                            if keys[k] == key {
+                                held[k] = false;
+                            }
+                        }
+                    }
+                    Event::Resize(w, h) => renderer.resize(&mut gpu, u32::from(w), u32::from(h)),
+                    Event::Close => open = false,
+                    _ => {}
+                }
+            }
+            let now = clock.micros();
+            let dt_micros = now.saturating_sub(last);
+            let dt = mul(f32::from((dt_micros / 100 & 0x3ff) as u16), 0.0001);
+            last = now;
+            renderer.adapt(dt_micros);
+            let time = seconds(now.saturating_sub(start));
+            let camera = if free {
+                let axis = |a: usize, b: usize| -> f32 {
+                    let plus = if held[a % 10] { 1.0f32 } else { 0.0 };
+                    let minus = if held[b % 10] { 1.0f32 } else { 0.0 };
+                    sub(plus, minus)
+                };
+                yaw = add(yaw, mul(axis(7, 6), mul(dt, 1.8)));
+                pitch = add(pitch, mul(axis(8, 9), mul(dt, 1.2)));
+                let (ys, yc) = rb_math::sin_cos(yaw);
+                let (ps, pc) = rb_math::sin_cos(pitch);
+                let forward = Vec3::new(mul(yc, pc), ps, mul(ys, pc));
+                let right = Vec3::new(rb_render::math::neg(ys), 0.0, yc);
+                let step = mul(dt, 3.5);
+                eye = eye + forward.scale(mul(axis(0, 1), step)) + right.scale(mul(axis(3, 2), step))
+                    + Vec3::new(0.0, mul(axis(5, 4), step), 0.0);
+                Camera { eye, target: eye + forward, fov_y: 0.87, near: 0.08, far: 120.0 }
+            } else if duel {
+                around(time)
+            } else {
+                path(time)
+            };
+            if duel {
+                fight(&mut scene, &cast, &house, &mut past, time, breaks);
+            } else {
+                animate(&mut scene, &cast, &house, 0, time);
+            }
+            flicker(&mut scene, &rest, time);
+            hud(&mut ui);
+            let before = clock.micros();
+            if empty {
+                rb_gpu::encode::begin_pass(&mut gpu.out, rb_gpu::Pass {
+                    flags: rb_gpu::consts::PASS_SCREEN | rb_gpu::consts::PASS_CLEAR_COLOR,
+                    color: 0,
+                    depth: 0,
+                    color_layer: 0,
+                    depth_layer: 0,
+                    clear: [0.2f32.to_bits(), 0.1f32.to_bits(), 0.05f32.to_bits(), 1.0f32.to_bits()],
+                });
+            } else {
+                renderer.draw(&mut gpu, &scene, camera, &ui, time);
+            }
+            encode_total = encode_total.saturating_add(clock.micros().saturating_sub(before));
+            bytes_total = bytes_total.saturating_add(gpu.out.len() as u64);
+            gpu.present();
+            // From the start of one frame to the start of the next.
+            let spent = dt_micros;
+            if spent > 14_000 && slow.len() < 400 {
+                slow.push((spent, frames));
+            }
+            if frames > 30 {
+                times.push(spent);
+                if spent > worst {
+                    worst = spent;
+                }
+            }
+            if frames > 10 {
+                for i in 0..5usize {
+                    if let Some(&ns) = gpu.timers.as_slice().get(i) {
+                        gpu_total[i] = gpu_total[i].saturating_add(ns / 1000);
+                    }
+                }
+                gpu_frames = gpu_frames.saturating_add(1);
+            }
+            frames = frames.saturating_add(1);
+        }
+        let total = clock.micros().saturating_sub(start);
+        let tenths = frames.saturating_mul(10_000_000).checked_div(total).unwrap_or(0);
+        println!("frames {}  fps {}.{}  mean frame {} us  worst {} us", frames, tenths / 10, tenths % 10, mean(total, frames), worst);
+        slow.as_mut_slice().sort_unstable();
+        let mut shown: usize = 0;
+        while shown < 10 && shown < slow.len() {
+            if let Some(&(us, frame)) = slow.as_slice().get(slow.len().wrapping_sub(shown).wrapping_sub(1)) {
+                println!("slow: frame {} took {} us", frame, us);
+            }
+            shown = shown.wrapping_add(1);
+        }
+        println!("{} frames over 14 ms", slow.len());
+        times.as_mut_slice().sort_unstable();
+        println!(
+            "frame us: p50 {} p95 {} p99 {} max {}",
+            percentile(&times, 50), percentile(&times, 95), percentile(&times, 99), worst
+        );
+        println!("render scale at the end {}", renderer.settings.render_scale);
+        println!("CPU encode mean {} us, {} KB per frame", mean(encode_total, frames), mean(bytes_total, frames) / 1000);
+        println!(
+            "pass mean us (only meaningful with the host's --sync-timers): frame {}, shadows {}, occlusion {}, lit {}, post {}",
+            mean(gpu_total[0], gpu_frames), mean(gpu_total[1], gpu_frames), mean(gpu_total[2], gpu_frames),
+            mean(gpu_total[3], gpu_frames), mean(gpu_total[4], gpu_frames)
+        );
+    }
+    gpu.finish();
+    if gpu.errors > 0 {
+        println!("{} errors from the host", gpu.errors);
+    }
+}

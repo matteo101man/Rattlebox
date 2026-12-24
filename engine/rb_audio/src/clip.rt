@@ -1,0 +1,119 @@
+//! Sound data: 32-bit float samples at 48 kHz, one or two channels.
+
+use rb_data::Sound;
+use crate::num::{Real, plain, real};
+use std::vec::Vec;
+
+pub const RATE: u32 = 48000;
+
+#[derive(Drop)]
+pub struct Clip {
+    /// 1 or 2.
+    pub channels: u32,
+    /// Interleaved by channel.
+    pub samples: Vec<f32>,
+}
+
+impl Clip {
+    pub fn mono(samples: Vec<f32>) -> Clip {
+        Clip { channels: 1, samples }
+    }
+
+    pub fn stereo(samples: Vec<f32>) -> Clip {
+        Clip { channels: 2, samples }
+    }
+
+    pub fn frames(&self) -> usize {
+        if self.channels == 2 { self.samples.len() / 2 } else { self.samples.len() }
+    }
+
+    /// The frame at `index` as left and right; 0 past the end.
+    #[inline(always)]
+    pub fn frame(&self, index: usize) -> (f32, f32) {
+        let s = self.samples.as_slice();
+        if self.channels == 2 {
+            let at = index.saturating_mul(2);
+            let l = match s.get(at) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            let r = match s.get(at.saturating_add(1)) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            (l, r)
+        } else {
+            let v = match s.get(index) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            (v, v)
+        }
+    }
+
+    /// Converts a loaded 16-bit sound to 48 kHz floats, with linear interpolation.
+    pub fn from_sound(sound: &Sound) -> Clip {
+        let channels: u32 = if sound.channels >= 2 { 2 } else { 1 };
+        let stride = if sound.channels == 0 { 1 } else { sound.channels as usize };
+        let source = sound.samples.as_slice();
+        let frames = source.len() / stride;
+        let rate = if sound.rate == 0 { RATE } else { sound.rate };
+        // Source frames for each output frame, in 32.32 fixed point.
+        let step = ((rate as u64) << 32) / (RATE as u64);
+        let mut samples = Vec::new();
+        let mut pos: u64 = 0;
+        let limit = (frames as u64).saturating_mul(RATE as u64) / (rate as u64);
+        let mut produced: u64 = 0;
+        while produced < limit {
+            let index = (pos >> 32) as usize;
+            let t = fraction(pos);
+            let mut c: u32 = 0;
+            while c < channels {
+                let base = index.saturating_mul(stride).saturating_add(c as usize);
+                let a = sample_at(source, base);
+                let b = sample_at(source, base.saturating_add(stride));
+                let v = a + (b - a) * t;
+                samples.push(plain(v));
+                c = c.saturating_add(1);
+            }
+            pos = pos.wrapping_add(step);
+            produced = produced.saturating_add(1);
+        }
+        Clip { channels, samples }
+    }
+}
+
+/// The fractional part of a 32.32 position, from 0 to 1.
+#[inline(always)]
+pub fn fraction(pos: u64) -> Real {
+    let top = ((pos & 0xffff_ffff) >> 8) as u32;
+    let f = top as f32;
+    real(f) * real(1.0 / 16_777_216.0)
+}
+
+fn sample_at(source: &[i16], at: usize) -> Real {
+    let v = match source.get(at) {
+        Some(&v) => v,
+        None => 0,
+    };
+    let f = v as f32;
+    real(f) * real(1.0 / 32768.0)
+}
+
+/// The sounds that the mixer can play; a clip's handle is its place here.
+#[derive(Drop)]
+pub struct Bank {
+    pub clips: Vec<Clip>,
+}
+
+impl Bank {
+    pub fn new() -> Bank {
+        Bank { clips: Vec::new() }
+    }
+
+    pub fn add(&mut self, clip: Clip) -> u32 {
+        let id = (self.clips.len() & 0xffff_ffff) as u32;
+        self.clips.push(clip);
+        id
+    }
+}

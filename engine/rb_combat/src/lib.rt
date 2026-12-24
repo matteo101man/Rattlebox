@@ -1,0 +1,28 @@
+//! A sword duel: the fighter's state machine, swept blade hits, guard, parry, blade lock, posture,
+//! hit-stop, lock-on, the duel camera and an opponent that plays. Fixed steps of 1/60 s, deterministic.
+//!
+//! Proved (see `vitals` and `fighter`): health never rises from a blow; a swing that has landed cannot
+//! damage again; a dead fighter neither acts nor damages; a correct frontal guard loses no health.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod ai;
+pub mod blade;
+pub mod camera;
+pub mod duel;
+pub mod fighter;
+pub mod lockon;
+pub mod moves;
+pub mod rng;
+pub mod vitals;
+
+#[cfg(test)]
+mod tests;
+
+pub use ai::{Brain, Level};
+pub use camera::DuelCamera;
+pub use duel::{Duel, Event, EventKind};
+pub use fighter::{Action, Fighter, Intent};
+pub use moves::{Move, Table};
+pub use vitals::{Blow, Defence, Outcome, Swing, Vitals};

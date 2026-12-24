@@ -1,0 +1,79 @@
+use crate as rb_reflect;
+use rb_reflect::{Fields, Reflect, Scalar, from_fields, reflect_enum, reflect_struct, registry, set_path, to_fields};
+use rb_reflect::text::{load, save};
+
+#[derive(Drop)]
+pub struct Point {
+    x: f32,
+    y: i32,
+}
+
+reflect_struct!(Point { x, y });
+
+#[derive(Drop)]
+pub enum Shape {
+    Dot,
+    Ball { r: f32 },
+    Block { w: u32, h: u32 },
+}
+
+reflect_enum!(Shape { Dot, Ball { r }, Block { w, h } });
+
+#[derive(Drop)]
+pub struct Thing {
+    name: String,
+    at: Point,
+    shape: Shape,
+    live: bool,
+}
+
+reflect_struct!(Thing { name, at, shape, live });
+
+registry! { pub enum Parts { Point(Point), Thing(Thing), } }
+
+fn thing() -> Thing {
+    Thing { name: String::from("a \"b\"\n"), at: Point { x: 2.0, y: -3 }, shape: Shape::Block { w: 4, h: 5 }, live: true }
+}
+
+#[test]
+fn a_value_round_trips_through_text() panics_only_if { ⊤ } {
+    let line = save(&to_fields(&thing()));
+    assert!(line.as_str() == "name=\"a \\\"b\\\"\\n\" at.x=2.0 at.y=-3 shape=#Block shape.w=4 shape.h=5 live=true");
+    let Ok(fields) = load(line.as_str()) else { panic!("load") };
+    assert!(fields.same(&to_fields(&thing())));
+    let Some(back) = from_fields::<Thing>(&fields) else { panic!("read") };
+    assert!(back.at.y == -3 && back.live && matches!(back.shape, Shape::Block { w: 4, h: 5 }));
+}
+
+#[test]
+fn a_path_changes_one_field() panics_only_if { ⊤ } {
+    let mut value = thing();
+    assert!(set_path(&mut value, "at.x", Scalar::UInt(7)) && value.at.x == 7.0);
+    assert!(set_path(&mut value, "shape.h", Scalar::UInt(9)) && matches!(value.shape, Shape::Block { w: 4, h: 9 }));
+    assert!(!set_path(&mut value, "shape.r", Scalar::Float(1.0)));
+    assert!(!set_path(&mut value, "live", Scalar::UInt(1)) && value.live);
+}
+
+#[test]
+fn variants_and_the_registry() panics_only_if { ⊤ } {
+    for line in ["#Dot", "#Ball r=1.5", "#Block w=1 h=2"] {
+        let Ok(fields) = load(line) else { panic!("load") };
+        let Some(shape) = from_fields::<Shape>(&fields) else { panic!("shape") };
+        assert!(save(&to_fields(&shape)).as_str() == line);
+    }
+    let Ok(fields) = load("x=1.0 y=+2") else { panic!("load") };
+    let Some(part) = Parts::build("Point", &fields) else { panic!("build") };
+    assert!(part.name() == "Point" && part.fields().same(&fields) && Parts::names().len() == 2);
+    assert!(Parts::build("Nothing", &fields).is_none() && Parts::build("Thing", &fields).is_none());
+}
+
+#[test]
+fn junk_is_refused_not_fatal() panics_only_if { ⊤ } {
+    for line in ["\"open", "x=", "x=zz", "\"a\"b", "#", "\"\\q\"", "99999999999999999999999"] {
+        assert!(load(line).is_err());
+    }
+    let Ok(empty) = load("  \n\t ") else { panic!("empty") };
+    assert!(empty.len() == 0);
+    let Ok(odd) = load("a=b=c") else { return };
+    assert!(odd.len() == 0);
+}

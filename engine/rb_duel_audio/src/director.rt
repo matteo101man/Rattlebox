@@ -1,0 +1,466 @@
+//! From the duel's moments to the mixer's commands.
+
+use crate::library::Library;
+use rb_audio::mixer::{Bus, Command, Play};
+use rb_audio::num::{plain, real};
+use rb_audio::spatial::{Listener, place};
+use rb_math::Vec3;
+use std::vec::Vec;
+
+/// What happened. The same list as `rb_duel::SceneKind`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    RoundStart,
+    Draw,
+    Swing,
+    Tell,
+    Hit,
+    Death,
+    Block,
+    Parry,
+    GuardBreak,
+    Lock,
+    LockBroken,
+    WallStrike,
+    Cut,
+    Break,
+    Crash,
+    BodyFall,
+    FinalBlow,
+    RoundEnd,
+    MatchEnd,
+}
+
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: Kind,
+    /// 1 or 2, or 0 for neither.
+    pub who: u32,
+    pub point: Vec3,
+    /// The thing that was cut or broken is paper, not wood.
+    pub paper: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Tatami,
+    Wood,
+    Gravel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Menu,
+    Intro,
+    Fight,
+    FinalBlow,
+    RoundOver,
+    MatchOver,
+}
+
+/// The moment the director hears.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub phase: Phase,
+    /// Time since the last call.
+    pub millis: u32,
+    pub listener: Listener,
+    /// Where the two fighters' feet are, and what is under them.
+    pub feet: [Vec3; 2],
+    pub surface: [Surface; 2],
+    /// Who has won the match, once it is over: 1 (the player) or 2.
+    pub winner: u32,
+}
+
+/// The two loops keep these voice numbers.
+pub const WIND_VOICE: u32 = 1;
+pub const INSECTS_VOICE: u32 = 2;
+/// Effects count up from here.
+const FIRST_VOICE: u32 = 100;
+
+/// The length of a stride in metres.
+const STRIDE: f32 = 0.72;
+
+/// One of `n` variants by a random `roll`, never the one played `last`.
+pub fn choose(last: u32, roll: u32, n: u32) -> u32
+    ensures within { 0 < n → result < n }
+    ensures fresh { 1 < n → ¬ (result ≡ last) }
+{
+    if n == 0 {
+        return 0;
+    }
+    let pick = roll % n;
+    if pick != last {
+        pick
+    } else if pick + 1 < n {
+        pick + 1
+    } else {
+        0
+    }
+}
+
+/// How much of the battle layer the music has, of 1000: none outside a fight; a tension that the last
+/// blows raise to the full and that falls back over six seconds.
+pub fn music_level(phase: Phase, quiet_millis: u32) -> u32
+    ensures bounded { result ≤ 1000 }
+{
+    match phase {
+        Phase::Menu | Phase::Intro | Phase::RoundOver | Phase::MatchOver => 0,
+        Phase::FinalBlow => 1000,
+        Phase::Fight => {
+            if quiet_millis < 2500 {
+                1000
+            } else {
+                350 + 8500u32.saturating_sub(quiet_millis).min(6000).saturating_mul(650) / 6000
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Director {
+    pub library: Library,
+    seed: u32,
+    voice: u32,
+    /// The variant last played, for swings, clashes, flesh, cloth and steps.
+    last: [u32; 5],
+    phase: Phase,
+    /// Milliseconds since the last blow.
+    quiet: u32,
+    /// Milliseconds until the far bell.
+    bell: u32,
+    feet: [Vec3; 2],
+    walked: [f32; 2],
+    started: bool,
+    listener: Listener,
+}
+
+/// What a sound does besides playing.
+#[derive(Clone, Copy)]
+struct Manner {
+    gain: f32,
+    pitch: f32,
+    reverb: f32,
+    ducks: f32,
+    /// Milliseconds before it starts.
+    after: u32,
+}
+
+fn manner(gain: f32) -> Manner {
+    Manner { gain, pitch: 1.0, reverb: 0.22, ducks: 0.0, after: 0 }
+}
+
+impl Director {
+    pub fn new(library: Library, seed: u32) -> Director {
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        Director {
+            library,
+            seed: seed.wrapping_mul(2_654_435_761) | 1,
+            voice: FIRST_VOICE,
+            last: [9; 5],
+            phase: Phase::Menu,
+            quiet: 60000,
+            bell: 9000,
+            feet: [zero, zero],
+            walked: [0.0, 0.0],
+            started: false,
+            listener: Listener { position: zero, right: Vec3::new(1.0, 0.0, 0.0) },
+        }
+    }
+
+    fn roll(&mut self) -> u32 {
+        let mut x = self.seed;
+        x = x ^ x.wrapping_shl(13);
+        x = x ^ (x >> 17);
+        x = x ^ x.wrapping_shl(5);
+        self.seed = x;
+        x
+    }
+
+    /// From `1 - spread` to `1 + spread`, in thousandths.
+    fn around(&mut self, spread: u32) -> f32 {
+        let spread = spread.min(500);
+        let at = 1000u32.saturating_sub(spread).saturating_add(self.roll() % (spread.saturating_mul(2) + 1));
+        plain(real(at.min(2000) as f32) * real(0.001))
+    }
+
+    fn start(&mut self, mut play: Play, out: &mut Vec<Command>) {
+        self.voice = if self.voice >= 1_000_000 { FIRST_VOICE } else { self.voice + 1 };
+        if play.gain > 1.0 {
+            play.gain = 1.0;
+        }
+        out.push(Command::Play(self.voice, play));
+    }
+
+    /// A sound from a place in the world, with a little chance in its loudness and pitch.
+    fn at(&mut self, clip: u32, point: Vec3, how: Manner, out: &mut Vec<Command>) {
+        let placed = place(self.listener, point, 2.0, 0.7);
+        let mut play = Play::new(clip, Bus::Sfx);
+        play.gain = plain(real(how.gain) * real(placed.gain) * real(self.around(100)));
+        play.pan = placed.pan;
+        play.cutoff = placed.cutoff;
+        play.pitch = plain(real(how.pitch) * real(self.around(60)));
+        play.reverb = how.reverb;
+        play.ducks = how.ducks;
+        play.delay = how.after.min(10000).saturating_mul(48);
+        self.start(play, out);
+    }
+
+    /// One of several clips, not the same as last time.
+    fn one_of(&mut self, set: &[u32], slot: usize) -> u32 {
+        let n = (set.len() & 0xffff) as u32;
+        let last = match self.last.get(slot) {
+            Some(&l) => l,
+            None => 0,
+        };
+        let roll = self.roll();
+        let pick = choose(last, roll, n);
+        if let Some(l) = self.last.get_mut(slot) {
+            *l = pick;
+        }
+        match set.get(pick as usize) {
+            Some(&clip) => clip,
+            None => 0,
+        }
+    }
+
+    /// A note of the koto or the flute, for the endings.
+    fn note(&mut self, clip: u32, semitones: f32, after: u32, gain: f32, out: &mut Vec<Command>) {
+        let mut play = Play::new(clip, Bus::Music);
+        play.gain = gain;
+        play.pitch = plain(real(plain(real(semitones) * real(1.0 / 12.0)).exp2()));
+        play.reverb = 0.5;
+        play.delay = after.min(20000).saturating_mul(48);
+        self.start(play, out);
+    }
+
+    fn event(&mut self, event: Event, winner: u32, out: &mut Vec<Command>) {
+        let lib = self.library;
+        let e = lib.effects;
+        let p = event.point;
+        match event.kind {
+            Kind::RoundStart => {
+                self.at(e.taiko, self.listener.position, manner(0.6), out);
+                let mut second = manner(0.45);
+                second.after = 420;
+                self.at(e.taiko, self.listener.position, second, out);
+            }
+            Kind::Draw => self.at(lib.draw_blade, p, manner(0.7), out),
+            Kind::Swing => {
+                self.quiet = 0;
+                let clip = self.one_of(&e.swing, 0);
+                self.at(clip, p, manner(0.75), out);
+            }
+            Kind::Tell => {
+                let clip = self.one_of(&e.cloth, 3);
+                let mut how = manner(0.55);
+                how.pitch = 0.7;
+                self.at(clip, p, how, out);
+            }
+            Kind::Hit => {
+                self.quiet = 0;
+                let clip = self.one_of(&e.flesh, 2);
+                let mut how = manner(0.9);
+                how.ducks = 0.4;
+                self.at(clip, p, how, out);
+            }
+            Kind::Death => {
+                let clip = self.one_of(&e.flesh, 2);
+                let mut how = manner(1.0);
+                how.pitch = 0.72;
+                how.ducks = 0.6;
+                self.at(clip, p, how, out);
+            }
+            Kind::Block => {
+                self.quiet = 0;
+                let clip = self.one_of(&e.clash, 1);
+                self.at(clip, p, manner(0.8), out);
+            }
+            Kind::Parry => {
+                self.quiet = 0;
+                let mut how = manner(0.95);
+                how.ducks = 0.5;
+                how.reverb = 0.45;
+                self.at(e.parry, p, how, out);
+            }
+            Kind::GuardBreak => {
+                self.quiet = 0;
+                let clip = self.one_of(&e.clash, 1);
+                let mut how = manner(0.9);
+                how.pitch = 0.6;
+                self.at(clip, p, how, out);
+                self.at(e.taiko, p, manner(0.5), out);
+            }
+            Kind::Lock => {
+                self.quiet = 0;
+                let clip = self.one_of(&e.clash, 1);
+                let mut how = manner(0.8);
+                how.pitch = 0.85;
+                self.at(clip, p, how, out);
+                how.after = 130;
+                how.gain = 0.35;
+                how.pitch = 1.3;
+                self.at(clip, p, how, out);
+            }
+            Kind::LockBroken => {
+                let clip = self.one_of(&e.clash, 1);
+                let mut how = manner(0.85);
+                how.pitch = 1.2;
+                self.at(clip, p, how, out);
+            }
+            Kind::WallStrike => {
+                let clip = self.one_of(&e.clash, 1);
+                let mut how = manner(0.55);
+                how.pitch = 1.45;
+                self.at(clip, p, how, out);
+                self.at(e.step_wood[0], p, manner(0.6), out);
+            }
+            Kind::Cut => {
+                let clip = if event.paper { e.break_paper } else { e.break_wood };
+                let mut how = manner(0.35);
+                how.pitch = 1.4;
+                self.at(clip, p, how, out);
+            }
+            Kind::Break => {
+                let clip = if event.paper { e.break_paper } else { e.break_wood };
+                self.at(clip, p, manner(0.85), out);
+            }
+            Kind::Crash => {
+                self.at(e.break_wood, p, manner(0.95), out);
+                let mut how = manner(0.7);
+                how.after = 60;
+                self.at(e.break_paper, p, how, out);
+            }
+            Kind::BodyFall => {
+                let clip = self.one_of(&e.cloth, 3);
+                self.at(clip, p, manner(0.8), out);
+                let mut how = manner(0.3);
+                how.pitch = 0.6;
+                self.at(e.taiko, p, how, out);
+            }
+            Kind::FinalBlow => {
+                let mut how = manner(0.8);
+                how.pitch = 0.65;
+                how.reverb = 0.6;
+                self.at(e.taiko, p, how, out);
+                how.after = 250;
+                how.gain = 0.35;
+                how.pitch = 0.8;
+                self.at(e.temple_bell, p, how, out);
+            }
+            Kind::RoundEnd => self.at(lib.small_bell, self.listener.position, manner(0.5), out),
+            Kind::MatchEnd => {
+                out.push(Command::Score(false, 0.0));
+                if winner == 1 {
+                    // Up the scale, bright.
+                    self.note(lib.koto, 0.0, 0, 0.5, out);
+                    self.note(lib.koto, 5.0, 220, 0.5, out);
+                    self.note(lib.koto, 7.0, 440, 0.5, out);
+                    self.note(lib.koto, 12.0, 660, 0.6, out);
+                    self.note(lib.flute, 0.0, 900, 0.45, out);
+                } else {
+                    // Down to the half step, and a low flute.
+                    self.note(lib.koto, 8.0, 0, 0.45, out);
+                    self.note(lib.koto, 1.0, 600, 0.45, out);
+                    self.note(lib.koto, -12.0, 1400, 0.55, out);
+                    self.note(lib.flute, -11.0, 1600, 0.45, out);
+                }
+            }
+        }
+    }
+
+    /// A step for each stride a fighter has walked.
+    fn steps(&mut self, frame: Frame, out: &mut Vec<Command>) {
+        let mut i: usize = 0;
+        while i < 2 {
+            let now = frame.feet[i & 1];
+            let was = self.feet[i & 1];
+            self.feet[i & 1] = now;
+            let d = now.0 - was.0;
+            let q = (d * d).to_array();
+            let moved = plain(real(q[0]) + real(q[2])).sqrt();
+            // A jump of more than a metre is a new round, not a walk.
+            if !self.started || !(moved < 1.0) {
+                self.walked[i & 1] = 0.0;
+                i = i + 1;
+                continue;
+            }
+            let walked = plain(real(self.walked[i & 1]) + real(moved));
+            if walked >= STRIDE {
+                self.walked[i & 1] = 0.0;
+                let e = self.library.effects;
+                let gravel = self.library.step_gravel;
+                let clip = match frame.surface[i & 1] {
+                    Surface::Tatami => self.one_of(&e.step_tatami, 4),
+                    Surface::Wood => self.one_of(&e.step_wood, 4),
+                    Surface::Gravel => self.one_of(&gravel, 4),
+                };
+                let mut how = manner(0.45);
+                how.reverb = 0.12;
+                self.at(clip, now, how, out);
+            } else {
+                self.walked[i & 1] = walked;
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Wind, insects and now and then a far bell.
+    fn ambience(&mut self, millis: u32, out: &mut Vec<Command>) {
+        if !self.started {
+            let e = self.library.effects;
+            let mut wind = Play::new(e.wind, Bus::Ambient);
+            wind.looping = true;
+            wind.gain = 0.30;
+            wind.fade_in = 3.0;
+            out.push(Command::Play(WIND_VOICE, wind));
+            let mut insects = Play::new(e.insects, Bus::Ambient);
+            insects.looping = true;
+            insects.gain = 0.16;
+            insects.pan = 0.3;
+            insects.fade_in = 5.0;
+            out.push(Command::Play(INSECTS_VOICE, insects));
+        }
+        if self.bell > millis {
+            self.bell = self.bell - millis;
+        } else {
+            self.bell = 25000 + self.roll() % 20000;
+            let mut bell = Play::new(self.library.effects.temple_bell, Bus::Ambient);
+            bell.gain = 0.14;
+            bell.pan = -0.5;
+            bell.cutoff = 2500.0;
+            bell.reverb = 0.6;
+            self.start(bell, out);
+        }
+    }
+
+    /// Hears a moment: appends the commands it calls for.
+    pub fn update(&mut self, frame: Frame, events: &[Event], out: &mut Vec<Command>) {
+        let millis = frame.millis.min(1000);
+        self.listener = frame.listener;
+        self.ambience(millis, out);
+        self.quiet = self.quiet.saturating_add(millis);
+        if frame.phase != self.phase {
+            // The slow final blow: the world goes dull and the music steps back.
+            if frame.phase == Phase::FinalBlow {
+                out.push(Command::Muffle(900.0));
+                out.push(Command::Duck(0.75, 2.5));
+            } else if self.phase == Phase::FinalBlow {
+                out.push(Command::Muffle(0.0));
+            }
+            if frame.phase == Phase::Fight {
+                self.quiet = 60000;
+            }
+        }
+        self.phase = frame.phase;
+        for &event in events {
+            self.event(event, frame.winner, out);
+        }
+        self.steps(frame, out);
+        if frame.phase != Phase::MatchOver {
+            let level = music_level(frame.phase, self.quiet);
+            out.push(Command::Score(true, plain(real(level as f32) * real(0.001))));
+        }
+        self.started = true;
+    }
+}

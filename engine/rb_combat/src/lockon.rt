@@ -1,0 +1,52 @@
+//! Choosing whom to face: near before far in bands of 3 m, and in front before behind.
+
+use rb_math::Vec3;
+use rb_math::scalar::{div, to_u32};
+
+pub const ACQUIRE: f32 = 8.0;
+pub const RELEASE: f32 = 10.0;
+
+fn rank(from: Vec3, forward: Vec3, to: Vec3) -> Option<u32> {
+    let d = to - from;
+    let distance = d.length();
+    if distance > ACQUIRE {
+        return None;
+    }
+    let behind: u32 = if d.dot(forward) < 0.0 { 1 } else { 0 };
+    Some(to_u32(div(distance, 3.0)).min(100).wrapping_mul(2).wrapping_add(behind))
+}
+
+/// Keeps the current target until it is dead (`None` in the list) or too far, else takes the best one.
+pub fn choose(from: Vec3, forward: Vec3, targets: &[Option<Vec3>], current: Option<usize>) -> Option<usize> {
+    match current {
+        Some(index) => match targets.get(index) {
+            Some(&Some(position)) => {
+                if (position - from).length() <= RELEASE {
+                    return current;
+                }
+            }
+            _ => {}
+        },
+        None => {}
+    }
+    let mut best: Option<usize> = None;
+    let mut best_rank: u32 = 0xffff_ffff;
+    let mut best_distance: f32 = 1.0e30;
+    for (index, target) in targets.iter().enumerate() {
+        match *target {
+            Some(position) => match rank(from, forward, position) {
+                Some(r) => {
+                    let distance = (position - from).length();
+                    if r < best_rank || (r == best_rank && distance < best_distance) {
+                        best = Some(index);
+                        best_rank = r;
+                        best_distance = distance;
+                    }
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+    best
+}

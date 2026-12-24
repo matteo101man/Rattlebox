@@ -1,0 +1,21 @@
+//! Lantern Blocks: a brick breaker on `rb_app`, `rb_ecs`, `rb_physics2d` and `rb_sprite`. This library is the
+//! whole game without a window or a sound card: a program feeds it inputs and frame times, takes the cues to
+//! play and draws the list it makes. `src/main.rt` does that on the GPU; the tests do it with a script.
+//!
+//! Contracts: a level number always names one of the levels, and losing a ball never adds lives.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod art;
+mod draw;
+mod levels;
+mod play;
+
+#[cfg(test)]
+mod tests;
+
+pub use art::{ATLAS_SIZE, atlas_pixels};
+pub use draw::{ART_TEXTURE, GLYPH_TEXTURE, camera, draw};
+pub use levels::{COLUMNS, LEVELS, level_of, rows};
+pub use play::{Ball, Brick, Capsule, Cue, Game, Screen, Spark, World, autoplay, lose_life};

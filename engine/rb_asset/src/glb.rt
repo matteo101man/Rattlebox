@@ -1,0 +1,43 @@
+//! The GLB container: a 12-byte header, a JSON chunk and an optional binary chunk.
+
+use crate::Error;
+
+#[derive(Clone, Copy)]
+pub struct Parts<'a> {
+    pub json: &'a [u8],
+    pub bin: &'a [u8],
+}
+
+fn le32(data: &[u8], at: usize) -> Option<u32> {
+    let s = data.get(at..)?;
+    Some(u32::from_le_bytes(*s.first_chunk::<4>()?))
+}
+
+pub fn split(data: &[u8]) -> Result<Parts<'_>, Error> {
+    if le32(data, 0) != Some(0x4654_6c67) {
+        return Err(Error::Invalid("not a GLB file"));
+    }
+    if le32(data, 4) != Some(2) {
+        return Err(Error::Unsupported("glTF version"));
+    }
+    let Some(total) = le32(data, 8) else { return Err(Error::Invalid("short header")) };
+    let Some(data) = data.get(..total as usize) else { return Err(Error::Invalid("file is cut short")) };
+    let Some(json_len) = le32(data, 12) else { return Err(Error::Invalid("no JSON chunk")) };
+    if le32(data, 16) != Some(0x4e4f_534a) {
+        return Err(Error::Invalid("first chunk is not JSON"));
+    }
+    let end = 20usize.saturating_add(json_len as usize);
+    let Some(json) = data.get(20..end) else { return Err(Error::Invalid("JSON chunk is cut short")) };
+    let mut bin: &[u8] = &[];
+    if let Some(bin_len) = le32(data, end) {
+        if le32(data, end.saturating_add(4)) != Some(0x004e_4942) {
+            return Err(Error::Invalid("second chunk is not BIN"));
+        }
+        let start = end.saturating_add(8);
+        let Some(body) = data.get(start..start.saturating_add(bin_len as usize)) else {
+            return Err(Error::Invalid("BIN chunk is cut short"))
+        };
+        bin = body;
+    }
+    Ok(Parts { json, bin })
+}

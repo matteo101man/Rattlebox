@@ -1,0 +1,119 @@
+//! The index map of a sparse set: entity index to dense position and back.
+//!
+//! Invariant (`specs/Maps.antt`, `Exact`), which every `IndexMap` value has:
+//! `keys[d] == k` implies `sparse[k] == d`; `sparse[k] == d != NONE` implies `keys[d] == k`.
+//! So no key has two positions, and no position has two keys.
+
+/// Marks an entity index with no dense position.
+pub const NONE: u32 = 0xffff_ffff;
+
+#[derive(Drop)]
+pub struct IndexMap {
+    sparse: Vec<u32>,
+    keys: Vec<u32>,
+    ghost exact: { specs.Exact sparse keys },
+}
+
+impl IndexMap {
+    pub fn new() -> IndexMap
+        ensures empty { result.keys ≡ [] }
+    {
+        IndexMap { sparse: Vec::new(), keys: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.keys }
+    {
+        self.keys.len()
+    }
+
+    /// The keys in dense order.
+    pub fn keys(&self) -> &[u32]
+        ensures { result.now ≡ self.now.keys }
+    {
+        self.keys.as_slice()
+    }
+
+    pub fn key_at(&self, position: usize) -> Option<u32>
+        ensures { result ≡ get_elem? self.now.keys position }
+    {
+        let keys = self.keys.as_slice();
+        if position < keys.len() { Some(keys[position]) } else { None }
+    }
+
+    pub fn position(&self, key: u32) -> Option<usize>
+        ensures found { (d : ℕ) → result ≡ Some d → get_elem? self.now.keys d ≡ Some key }
+        ensures inside { (d : ℕ) → result ≡ Some d → d < length self.now.keys }
+        ensures missed { result ≡ None → (d : ℕ) → get_elem? self.now.keys d ≢ Some key }
+    {
+        let _ = &self.sparse;
+        let k = key as usize;
+        let sparse = self.sparse.as_slice();
+        if k < sparse.len() {
+            let d = sparse[k];
+            if d == NONE { None } else { Some(d as usize) }
+        } else {
+            None
+        }
+    }
+
+    /// Puts a key that has no position at the end. `false` when it had one already or the map is full.
+    pub fn push(&mut self, key: u32) -> bool
+        ensures placed { result ≡ true → self.new.keys ≡ self.old.keys ++ [ key ] }
+        ensures kept { result ≡ false → self.new.keys ≡ self.old.keys }
+    {
+        match self.position(key) {
+            Some(_) => return false,
+            None => {}
+        }
+        let d = self.keys.len();
+        if d >= NONE as usize {
+            return false;
+        }
+        let k = key as usize;
+        'grow: while self.sparse.len() <= k {
+            self.sparse.push(NONE);
+        }
+        self.sparse[k] = d as u32;
+        self.keys.push(key);
+        true
+    }
+
+    /// Takes `key` out. The last key moves into its position, which is returned.
+    /// The caller does the same `swap_remove` on each array that runs beside the keys.
+    pub fn swap_remove(&mut self, key: u32) -> Option<usize>
+        ensures taken { (d : ℕ) → result ≡ Some d → get_elem? self.old.keys d ≡ Some key }
+        ensures inside { (d : ℕ) → result ≡ Some d → d < length self.old.keys }
+        ensures shorter { (d : ℕ) → result ≡ Some d → length self.new.keys + 1 ≡ length self.old.keys }
+        ensures moved {
+            (d m : ℕ) → result ≡ Some d → get_elem? self.old.keys (length self.old.keys - 1) ≡ Some m
+                → self.new.keys ≡ take (length self.old.keys - 1) (set self.old.keys d m)
+        }
+        ensures kept { result ≡ None → self.new.keys ≡ self.old.keys }
+    {
+        let d = match self.position(key) {
+            Some(d) => d,
+            None => return None,
+        };
+        let n = self.keys.len();
+        if d >= n {
+            return None;
+        }
+        let k = key as usize;
+        if k >= self.sparse.len() {
+            return None;
+        }
+        let moved = self.keys[n - 1];
+        let m = moved as usize;
+        if m >= self.sparse.len() {
+            return None;
+        }
+        self.keys[d] = moved;
+        self.sparse[m] = d as u32;
+        self.sparse[k] = NONE;
+        let _ = self.keys.pop();
+        Some(d)
+    }
+}
+
+ghost { from native.List use get_elem?, set };

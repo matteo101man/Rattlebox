@@ -1,0 +1,30 @@
+//! A small seeded generator (xorshift32): the same seed gives the same duel.
+
+#[derive(Clone, Copy)]
+pub struct Rng(pub u32);
+
+impl Rng {
+    pub fn new(seed: u32) -> Rng {
+        let mixed = seed.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+        Rng(if mixed == 0 { 1 } else { mixed })
+    }
+
+    pub fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x.wrapping_shl(13);
+        x ^= x.wrapping_shr(17);
+        x ^= x.wrapping_shl(5);
+        self.0 = x;
+        x
+    }
+
+    /// True `percent` times in a hundred.
+    pub fn chance(&mut self, percent: u32) -> bool {
+        self.next() % 100 < percent
+    }
+
+    /// True `per_mille` times in a thousand.
+    pub fn rarely(&mut self, per_mille: u32) -> bool {
+        self.next() % 1000 < per_mille
+    }
+}

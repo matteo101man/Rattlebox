@@ -1,0 +1,109 @@
+//! Draws a moving pattern at 1280x720, and prints the frame rate and the time that `present` takes.
+//! Usage: pilot_window [SECONDS]. Escape ends it.
+
+#![targets("x86_64-linux")]
+
+use core::simd::prelude::*;
+use rb_platform::{Clock, Event, KEY_ESCAPE, Window};
+
+const WIDTH: usize = 1280;
+const HEIGHT: usize = 720;
+const PIXELS: usize = 921_600;
+
+/// A decimal number, or `otherwise`.
+fn number(text: &[u8], otherwise: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut digits = false;
+    for &b in text {
+        if b >= b'0' && b <= b'9' {
+            value = value.saturating_mul(10).saturating_add((b.wrapping_sub(b'0')) as u64);
+            digits = true;
+        } else {
+            return otherwise;
+        }
+    }
+    if digits { value } else { otherwise }
+}
+
+fn draw(frame: &mut [u32], time: u32) {
+    let steps = u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut y: usize = 0;
+    while y < HEIGHT {
+        let green = u32x8::splat(((y & 255) as u32).wrapping_mul(0x100));
+        let mut x: usize = 0;
+        while x < WIDTH {
+            let column = u32x8::splat(((x & 0xffff) as u32).wrapping_add(time)) + steps;
+            let red = (column & u32x8::splat(255)) * u32x8::splat(0x1_0000);
+            let blue = u32x8::splat((((x ^ y) & 0xffff) as u32).wrapping_add(time) & 255);
+            let at = y.saturating_mul(WIDTH).saturating_add(x);
+            if let Some(rest) = frame.get_mut(at..) {
+                if rest.len() >= 8 {
+                    (red | green | blue).copy_to_slice(rest);
+                }
+            }
+            x = x.saturating_add(8);
+        }
+        y = y.saturating_add(1);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let seconds = match arguments.next_bytes() {
+        Some(text) => number(text, 10),
+        None => 10,
+    };
+    let mut window = match Window::open(1280, 720, b"Rattlebox pilot") {
+        Ok(window) => window,
+        Err(_) => {
+            eprintln!("no window");
+            std::process::exit(1);
+        }
+    };
+    let mut frame = vec![0u32; PIXELS];
+    let clock = Clock::start();
+    let limit = seconds.saturating_mul(1_000_000);
+    let mut frames: u64 = 0;
+    let mut presenting: u64 = 0;
+    let mut open = true;
+    let mut failed = false;
+    while open && clock.micros() < limit {
+        for &event in window.poll().as_slice() {
+            match event {
+                Event::KeyDown(key) => {
+                    if key == KEY_ESCAPE {
+                        open = false;
+                    }
+                }
+                Event::Close => open = false,
+                _ => {}
+            }
+        }
+        draw(frame.as_mut_slice(), (frames.wrapping_mul(4) & 0xffff) as u32);
+        let before = clock.micros();
+        if window.present(frame.as_slice(), 1280, 720).is_err() {
+            failed = true;
+            open = false;
+        }
+        presenting = presenting.saturating_add(clock.micros().saturating_sub(before));
+        frames = frames.saturating_add(1);
+    }
+    let total = clock.micros();
+    let tenths = frames.saturating_mul(10_000_000).checked_div(total).unwrap_or(0);
+    let present = presenting.checked_div(frames).unwrap_or(0);
+    println!(
+        "frames {}  fps {}.{}  present {} us  seconds {}",
+        frames,
+        tenths / 10,
+        tenths % 10,
+        present,
+        total / 1_000_000
+    );
+    if failed {
+        eprintln!("present failed");
+        std::process::exit(1);
+    }
+}

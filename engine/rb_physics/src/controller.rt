@@ -1,0 +1,174 @@
+//! A capsule that walks: it slides along boxes, climbs low steps and keeps to the ground.
+
+use crate::geom::{Capsule, Obb, segment_box};
+use rb_math::scalar::{add, div, mul, of_u32, sub, to_u32};
+use crate::world::World;
+use rb_math::Vec3;
+
+/// The highest step that is climbed, and the deepest drop that keeps the feet on the floor.
+pub const STEP_HEIGHT: f32 = 0.35;
+/// Up out of the low ground (the garden, half a metre down) a longer step is taken.
+const CLIMB_HEIGHT: f32 = 0.55;
+const SKIN: f32 = 0.002;
+const GRAVITY: f32 = 9.81;
+
+#[derive(Clone, Copy)]
+pub struct Character {
+    /// The point between the feet.
+    pub position: Vec3,
+    pub vertical_speed: f32,
+    pub radius: f32,
+    pub height: f32,
+    pub grounded: bool,
+    /// Set by a move that met a wall.
+    pub touched_wall: bool,
+}
+
+impl Character {
+    pub fn new(position: Vec3) -> Character {
+        Character { position, vertical_speed: 0.0, radius: 0.3, height: 1.75, grounded: true, touched_wall: false }
+    }
+
+    pub fn capsule(self) -> Capsule {
+        Capsule {
+            a: self.position + Vec3::new(0.0, self.radius, 0.0),
+            b: self.position + Vec3::new(0.0, sub(self.height, self.radius), 0.0),
+            radius: self.radius,
+        }
+    }
+
+    /// Moves by `wanted` on the ground plane in `dt` seconds. The floor at height 0 always holds.
+    pub fn advance(&mut self, world: &World, wanted: Vec3, dt: f32) {
+        self.touched_wall = false;
+        let mut near: Vec<u32> = Vec::new();
+        let flat = Vec3::new(wanted.x(), 0.0, wanted.z());
+        let length = flat.length();
+        let mut steps = to_u32(div(length, mul(self.radius, 0.5))).saturating_add(1);
+        if steps > 16 {
+            steps = 16;
+        }
+        let part = flat.scale(div(1.0, of_u32(steps)));
+        for _ in 0..steps {
+            self.position = self.position + part;
+            self.push_out(world, &mut near);
+        }
+        self.fall(world, dt, &mut near);
+    }
+
+    fn step_height(self, world: &World) -> f32 {
+        if self.position.y() < add(world.ground(), 0.2) { CLIMB_HEIGHT } else { STEP_HEIGHT }
+    }
+
+    /// Takes the capsule out of walls. The part below the step height does not count, so that low
+    /// things are climbed and not slid along.
+    pub fn push_out(&mut self, world: &World, near: &mut Vec<u32>) {
+        for _ in 0..3u32 {
+            let reach = add(self.radius, SKIN);
+            world.query(
+                sub(self.position.x(), reach),
+                sub(self.position.z(), reach),
+                add(self.position.x(), reach),
+                add(self.position.z(), reach),
+                near,
+            );
+            let mut moved = false;
+            for &index in near.as_slice() {
+                let shape: Obb = match world.get(index) {
+                    Some(shape) => shape,
+                    None => continue,
+                };
+                let low = self.position + Vec3::new(0.0, add(add(self.radius, self.step_height(world)), SKIN), 0.0);
+                let high = self.position + Vec3::new(0.0, sub(self.height, self.radius), 0.0);
+                let (on_segment, on_box, distance) = segment_box(low, high, shape);
+                let depth = sub(self.radius, distance);
+                if depth <= 0.0 {
+                    continue;
+                }
+                let normal = if distance > 1.0e-5 {
+                    on_segment - on_box
+                } else {
+                    match shape.sphere_overlap(on_segment, self.radius) {
+                        Some((n, _)) => n,
+                        None => continue,
+                    }
+                };
+                let flat = Vec3::new(normal.x(), 0.0, normal.z()).normalize();
+                self.position = self.position + flat.scale(add(depth, SKIN));
+                self.touched_wall = true;
+                moved = true;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    /// The height of the highest floor under the capsule, not above the step height.
+    pub fn floor_under(self, world: &World, near: &mut Vec<u32>) -> f32 {
+        let reach = self.radius;
+        world.query(
+            sub(self.position.x(), reach),
+            sub(self.position.z(), reach),
+            add(self.position.x(), reach),
+            add(self.position.z(), reach),
+            near,
+        );
+        let limit = add(self.position.y(), self.step_height(world));
+        let mut floor: f32 = world.ground();
+        for &index in near.as_slice() {
+            let shape = match world.get(index) {
+                Some(shape) => shape,
+                None => continue,
+            };
+            let e = shape.extent();
+            let top = add(shape.center.y(), e.y());
+            if top > limit || top <= floor {
+                continue;
+            }
+            let probe = Vec3::new(self.position.x(), shape.center.y(), self.position.z());
+            let on = shape.closest(probe);
+            let d = on - probe;
+            let flat2 = add(mul(d.x(), d.x()), mul(d.z(), d.z()));
+            if flat2 < mul(mul(reach, reach), 0.64) {
+                floor = top;
+            }
+        }
+        floor
+    }
+
+    fn fall(&mut self, world: &World, dt: f32, near: &mut Vec<u32>) {
+        let floor = self.floor_under(world, near);
+        let y = self.position.y();
+        let snap = if self.grounded { STEP_HEIGHT } else { 0.0 };
+        if y <= add(floor, snap) && self.vertical_speed <= 0.0 {
+            self.position = Vec3::new(self.position.x(), floor, self.position.z());
+            self.vertical_speed = 0.0;
+            self.grounded = true;
+            return;
+        }
+        self.vertical_speed = sub(self.vertical_speed, mul(GRAVITY, dt));
+        let mut next = add(y, mul(self.vertical_speed, dt));
+        self.grounded = false;
+        if next <= floor {
+            next = floor;
+            self.vertical_speed = 0.0;
+            self.grounded = true;
+        }
+        self.position = Vec3::new(self.position.x(), next, self.position.z());
+    }
+}
+
+/// Pushes two characters apart on the ground, each by half.
+pub fn separate(one: &mut Character, two: &mut Character) {
+    let d = two.position - one.position;
+    let flat = Vec3::new(d.x(), 0.0, d.z());
+    let distance = flat.length();
+    let apart = add(one.radius, two.radius);
+    if distance >= apart {
+        return;
+    }
+    let away = if distance > 1.0e-5 { flat.scale(div(1.0, distance)) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let push = away.scale(mul(sub(apart, distance), 0.5));
+    one.position = one.position - push;
+    two.position = two.position + push;
+}

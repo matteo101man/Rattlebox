@@ -1,0 +1,60 @@
+//! Clips made for one file played on another's skeleton: tracks are matched to joints by name.
+
+use crate::pose::{Skeleton, same_name};
+use rb_data::{Channel, Clip, Node, Track};
+
+fn joint_of(skeleton: &Skeleton, name: &[u8]) -> Option<u32> {
+    for (i, have) in skeleton.names.iter().enumerate() {
+        if same_name(have.as_slice(), name) {
+            return match u32::try_from(i) {
+                Ok(i) => Some(i),
+                Err(_) => None,
+            };
+        }
+    }
+    None
+}
+
+fn copy_floats(list: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    for &v in list {
+        out.push(v);
+    }
+    out
+}
+
+/// The clips with each track's node replaced by the skeleton's joint of the same name; a track of a node
+/// that the skeleton has not is dropped.
+pub fn rebind(clips: &[Clip], nodes: &[Node], skeleton: &Skeleton) -> Vec<Clip> {
+    let mut map: Vec<Option<u32>> = Vec::new();
+    for node in nodes {
+        map.push(joint_of(skeleton, node.name.as_slice()));
+    }
+    let mut out: Vec<Clip> = Vec::new();
+    for clip in clips {
+        let mut tracks: Vec<Track> = Vec::new();
+        for track in clip.tracks.as_slice() {
+            let joint = match map.get(track.node as usize) {
+                Some(&Some(joint)) => joint,
+                _ => continue,
+            };
+            let channel = match track.channel {
+                Channel::Translation => Channel::Translation,
+                Channel::Rotation => Channel::Rotation,
+                Channel::Scale => Channel::Scale,
+            };
+            tracks.push(Track {
+                node: joint,
+                channel,
+                times: copy_floats(track.times.as_slice()),
+                values: copy_floats(track.values.as_slice()),
+            });
+        }
+        let mut name: Vec<u8> = Vec::new();
+        for &b in clip.name.as_slice() {
+            name.push(b);
+        }
+        out.push(Clip { name, duration: clip.duration, tracks });
+    }
+    out
+}

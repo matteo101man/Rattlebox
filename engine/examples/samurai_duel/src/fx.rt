@@ -1,0 +1,204 @@
+//! Sparks, splinters, paper, dust, blood and the trails of the blades. All of it is for the eyes only.
+
+use crate::num::{add, lerp, mix, mul, random, scatter, sub};
+use rb_math::Vec3;
+use rb_pbr::{BLOOD, DECAL, DUST, SPARK, SPLINTER, Scene, Sprite, Trail, TrailPoint};
+use std::vec::Vec;
+
+const MOST: usize = 2500;
+const STAINS: usize = 60;
+const TRAIL: usize = 12;
+
+#[derive(Clone, Copy)]
+pub struct Particle {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub color: [f32; 4],
+    pub size: f32,
+    /// Ticks left, and at the start.
+    pub life: u32,
+    pub span: u32,
+    pub kind: u32,
+    /// Metres a second squared, downwards.
+    pub fall: f32,
+    pub drag: f32,
+    /// How fast it grows, metres a tick.
+    pub grow: f32,
+}
+
+#[derive(Drop)]
+pub struct Fx {
+    pub particles: Vec<Particle>,
+    /// Dried drops on the floor, and their normal in `velocity`.
+    pub stains: Vec<Particle>,
+    next_stain: usize,
+    pub one: Vec<TrailPoint>,
+    pub two: Vec<TrailPoint>,
+    seed: u32,
+}
+
+impl Fx {
+    pub fn new() -> Fx {
+        Fx { particles: Vec::new(), stains: Vec::new(), next_stain: 0, one: Vec::new(), two: Vec::new(), seed: 41 }
+    }
+
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.stains.clear();
+        self.next_stain = 0;
+        self.one.clear();
+        self.two.clear();
+    }
+
+    fn put(&mut self, particle: Particle) {
+        if self.particles.len() < MOST {
+            self.particles.push(particle);
+        }
+    }
+
+    /// `count` particles from about `at`, thrown along `along` with `speed`.
+    fn burst(&mut self, at: Vec3, along: Vec3, count: u32, speed: f32, size: f32, color: [f32; 4], life: u32, kind: u32, fall: f32, drag: f32, grow: f32) {
+        for _ in 0..count {
+            let jitter = scatter(&mut self.seed);
+            let fast = add(0.3, random(&mut self.seed));
+            let velocity = (along.scale(0.7) + jitter.scale(0.75)).scale(mul(speed, fast));
+            let span = (life / 2).saturating_add(to_ticks(mul(random(&mut self.seed), 0.5), life));
+            let position = at + jitter.scale(0.05);
+            let s = mul(size, add(0.6, mul(random(&mut self.seed), 0.8)));
+            self.put(Particle { position, velocity, color, size: s, life: span, span: span.max(1), kind, fall, drag, grow });
+        }
+    }
+
+    pub fn sparks(&mut self, at: Vec3, along: Vec3, count: u32) {
+        self.burst(at, along, count, 3.2, 0.006, [16.0, 8.0, 2.2, 1.0], 26, SPARK, 8.0, 0.985, 0.0);
+        self.put(Particle {
+            position: at,
+            velocity: Vec3::zero(),
+            color: [3.0, 1.9, 0.8, 0.85],
+            size: 0.13,
+            life: 5,
+            span: 5,
+            kind: SPARK,
+            fall: 0.0,
+            drag: 1.0,
+            grow: 0.02,
+        });
+    }
+
+    pub fn splinters(&mut self, at: Vec3, along: Vec3, count: u32) {
+        self.burst(at, along, count, 2.6, 0.012, [0.32, 0.2, 0.1, 1.0], 80, SPLINTER, 9.0, 0.98, 0.0);
+    }
+
+    pub fn shreds(&mut self, at: Vec3, along: Vec3, count: u32) {
+        self.burst(at, along, count, 1.4, 0.016, [0.55, 0.47, 0.33, 0.9], 110, SPLINTER, 1.6, 0.93, 0.0);
+    }
+
+    pub fn dust(&mut self, at: Vec3, along: Vec3, count: u32) {
+        self.burst(at, along, count, 0.7, 0.09, [0.22, 0.17, 0.12, 0.09], 90, DUST, -0.08, 0.95, 0.004);
+    }
+
+    pub fn blood(&mut self, at: Vec3, along: Vec3, count: u32) {
+        self.burst(at, along, count, 2.4, 0.016, [0.28, 0.008, 0.006, 0.95], 38, BLOOD, 9.8, 0.97, 0.0);
+    }
+
+    /// One tick of 1/60 s. `floor` is the height the drops dry on.
+    pub fn step(&mut self, floor: f32) {
+        let dt: f32 = 1.0 / 60.0;
+        let mut i: usize = 0;
+        while i < self.particles.len() {
+            let mut gone = false;
+            let mut stain: Option<Particle> = None;
+            if let Some(p) = self.particles.as_mut_slice().get_mut(i) {
+                p.life = p.life.saturating_sub(1);
+                p.velocity = p.velocity.scale(p.drag) + Vec3::new(0.0, mul(p.fall, sub(0.0, dt)), 0.0);
+                p.position = p.position + p.velocity.scale(dt);
+                p.size = add(p.size, p.grow);
+                if p.position.y() < floor {
+                    p.position = Vec3::new(p.position.x(), floor, p.position.z());
+                    p.velocity = Vec3::zero();
+                    if p.kind == BLOOD {
+                        gone = true;
+                        stain = Some(Particle {
+                            position: p.position + Vec3::new(0.0, 0.004, 0.0),
+                            velocity: Vec3::new(0.0, 1.0, 0.0),
+                            color: [0.09, 0.004, 0.003, 0.85],
+                            size: mul(p.size, 3.5),
+                            life: 1,
+                            span: 1,
+                            kind: DECAL,
+                            fall: 0.0,
+                            drag: 1.0,
+                            grow: 0.0,
+                        });
+                    }
+                }
+                if p.life == 0 {
+                    gone = true;
+                }
+            }
+            if let Some(s) = stain {
+                if self.stains.len() < STAINS {
+                    self.stains.push(s);
+                } else {
+                    if let Some(old) = self.stains.as_mut_slice().get_mut(self.next_stain) {
+                        *old = s;
+                    }
+                    self.next_stain = self.next_stain.saturating_add(1) % STAINS;
+                }
+            }
+            if gone {
+                let _removed = self.particles.swap_remove(i);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    /// Records a live blade, or lets the trail fade.
+    pub fn trail(&mut self, first: bool, blade: Option<(Vec3, Vec3)>) {
+        let list = if first { &mut self.one } else { &mut self.two };
+        for p in list.iter_mut() {
+            p.strength = mul(p.strength, 0.78);
+        }
+        match blade {
+            Some((base, tip)) => list.push(TrailPoint { base: mix(base, tip, 0.25), tip, strength: 1.0 }),
+            None => {}
+        }
+        while list.len() > TRAIL || (match list.as_slice().first() {
+            Some(p) => p.strength < 0.04,
+            None => false,
+        }) {
+            let _old = list.remove(0);
+        }
+    }
+
+    pub fn draw(&self, scene: &mut Scene) {
+        for p in self.particles.iter() {
+            let part = crate::num::div(crate::num::of_u32(p.life), crate::num::of_u32(p.span));
+            let fade = lerp(0.0, p.color[3], crate::num::clamp(mul(part, 2.0), 0.0, 1.0));
+            scene.sprites.push(Sprite {
+                position: p.position,
+                size: p.size,
+                color: [p.color[0], p.color[1], p.color[2], fade],
+                motion: p.velocity,
+                kind: p.kind,
+            });
+        }
+        for s in self.stains.iter() {
+            scene.sprites.push(Sprite { position: s.position, size: s.size, color: s.color, motion: s.velocity, kind: s.kind });
+        }
+        for list in [&self.one, &self.two] {
+            if list.len() >= 2 {
+                let mut points: Vec<TrailPoint> = Vec::new();
+                for &p in list.iter() {
+                    points.push(TrailPoint { base: p.base, tip: p.tip, strength: mul(p.strength, 0.55) });
+                }
+                scene.trails.push(Trail { points, color: [1.1, 1.25, 1.7, 0.35] });
+            }
+        }
+    }
+}
+
+fn to_ticks(share: f32, life: u32) -> u32 {
+    crate::num::to_u32(mul(share, crate::num::of_u32(life)))
+}

@@ -1,0 +1,245 @@
+//! Draws a `UiList` into a frame of `0x00RRGGBB` pixels without a GPU, for tools, tests and pictures.
+//! It follows `docs/guide/ui-draw.md`: straight alpha in display space, gradients, rounded corners,
+//! borders, rotation, clipping and textures.
+
+use rb_render::{Clipped, UiList, UiQuad};
+use rb_text::num::{Real, plain, real, small};
+use std::vec::Vec;
+
+/// RGBA8 pixels, row by row from the top.
+#[derive(Drop)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32) -> Frame {
+        let width = width.min(4096);
+        let height = height.min(4096);
+        Frame { width, height, pixels: vec![0u32; (width as usize).saturating_mul(height as usize)] }
+    }
+
+    /// The frame as RGBA8, opaque.
+    pub fn rgba(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &p in self.pixels.as_slice() {
+            out.push(((p >> 16) & 0xff) as u8);
+            out.push(((p >> 8) & 0xff) as u8);
+            out.push((p & 0xff) as u8);
+            out.push(255);
+        }
+        out
+    }
+}
+
+/// `under` with `over` on it at `alpha` of 255, channel by channel.
+#[inline(always)]
+fn blend(under: u32, r: u32, g: u32, b: u32, alpha: u32) -> u32 {
+    let a = alpha & 0xff;
+    let k = 255 - a;
+    let one = |shift: u32, c: u32| -> u32 {
+        let u = (under >> (shift & 31)) & 0xff;
+        let v = (c & 0xff).wrapping_mul(a).wrapping_add(u.wrapping_mul(k)).wrapping_add(127) / 255;
+        (v & 0xff) << (shift & 31)
+    };
+    one(16, r) | one(8, g) | one(0, b)
+}
+
+fn whole(x: f32) -> i32 {
+    let f = x.floor();
+    if f > 100000.0 {
+        100000
+    } else if f > -100000.0 {
+        core::num::casts::FloatCast::cast(f)
+    } else {
+        -100000
+    }
+}
+
+fn byte_of(x: Real) -> u32
+    ensures { result ≤ 255 }
+{
+    let v = plain(x);
+    if v >= 1.0 {
+        255
+    } else if v > 0.0 {
+        let n: u32 = core::num::casts::FloatCast::cast(plain(x * real(255.0) + real(0.5)));
+        n.min(255)
+    } else {
+        0
+    }
+}
+
+/// The texel at (`u`, `v`) of 0 to 1, between its four neighbours.
+fn sample(t: &Texture, u: f32, v: f32) -> [u32; 4] {
+    let x = plain(real(u) * real(small((t.width & 0xfffff) as i32)) - real(0.5));
+    let y = plain(real(v) * real(small((t.height & 0xfffff) as i32)) - real(0.5));
+    let ix = whole(x);
+    let iy = whole(y);
+    let fx: u32 = core::num::casts::FloatCast::cast(plain((real(x) - real(small(ix))) * real(256.0)));
+    let fy: u32 = core::num::casts::FloatCast::cast(plain((real(y) - real(small(iy))) * real(256.0)));
+    let fx = fx.min(256);
+    let fy = fy.min(256);
+    let last_x = t.width.saturating_sub(1);
+    let last_y = t.height.saturating_sub(1);
+    let clamp = |i: i32, last: u32| -> u32 { if i < 0 { 0 } else { i.unsigned_abs().min(last) } };
+    let x0 = clamp(ix, last_x);
+    let x1 = clamp(ix.saturating_add(1), last_x);
+    let y0 = clamp(iy, last_y);
+    let y1 = clamp(iy.saturating_add(1), last_y);
+    let w00 = (256 - fx).wrapping_mul(256 - fy);
+    let w10 = fx.wrapping_mul(256 - fy);
+    let w01 = (256 - fx).wrapping_mul(fy);
+    let w11 = fx.wrapping_mul(fy);
+    let mut out = [0u32; 4];
+    let at = |x: u32, y: u32| -> usize {
+        (y as usize).saturating_mul(t.width as usize).saturating_add(x as usize).saturating_mul(4)
+    };
+    let corners = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
+    let weights = [w00, w10, w01, w11];
+    let mut c: usize = 0;
+    while c < 4 {
+        let mut sum: u32 = 0;
+        let mut k: usize = 0;
+        while k < 4 {
+            let value = match t.pixels.get(corners[k & 3].saturating_add(c)) {
+                Some(&b) => b as u32,
+                None => 0,
+            };
+            sum = sum.wrapping_add(value.wrapping_mul(weights[k & 3]));
+            k = k + 1;
+        }
+        out[c & 3] = sum.wrapping_add(32768) >> 16;
+        c = c + 1;
+    }
+    out
+}
+
+/// Draws the list's quads in order. Texture handle `h` is `textures[h - 1]`.
+pub fn draw(frame: &mut Frame, list: &UiList, textures: &[Texture]) {
+    let mut i: usize = 0;
+    while i < list.quads.len() {
+        if let Some(&c) = list.quads.get(i) {
+            quad(frame, c, textures);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+fn quad(frame: &mut Frame, c: Clipped, textures: &[Texture]) {
+    let q: UiQuad = c.quad;
+    let w = q.rect[2];
+    let h = q.rect[3];
+    if !(w > 0.0 && h > 0.0) {
+        return;
+    }
+    let half_w = real(w) * real(0.5);
+    let half_h = real(h) * real(0.5);
+    let cx = real(q.rect[0]) + half_w;
+    let cy = real(q.rect[1]) + half_h;
+    let turned = q.rotation != 0.0;
+    let (sin, cos) = if turned { (q.rotation.sin(), q.rotation.cos()) } else { (0.0, 1.0) };
+    // The box on screen that the quad can touch.
+    let reach_x = plain(half_w * real(cos.abs()) + half_h * real(sin.abs()));
+    let reach_y = plain(half_w * real(sin.abs()) + half_h * real(cos.abs()));
+    let x0 = whole(plain(cx - real(reach_x))).max(whole(c.clip[0])).max(0);
+    let y0 = whole(plain(cy - real(reach_y))).max(whole(c.clip[1])).max(0);
+    let fw = (frame.width & 0xffff) as i32;
+    let fh = (frame.height & 0xffff) as i32;
+    let x1 = whole(plain(cx + real(reach_x))).saturating_add(1).min(whole(c.clip[2])).min(fw);
+    let y1 = whole(plain(cy + real(reach_y))).saturating_add(1).min(whole(c.clip[3])).min(fh);
+    let texture = if q.texture == 0 { None } else { textures.get(q.texture.saturating_sub(1) as usize) };
+    let flat = q.radius == 0.0 && q.border == 0.0 && !turned;
+    let radius = if q.radius > 0.0 { q.radius } else { 0.0 };
+    let mut y = y0;
+    while y < y1 {
+        let py = real(small(y)) + real(0.5) - cy;
+        // How far down the quad, for the gradient and the texture.
+        let mut x = x0;
+        while x < x1 {
+            let px = real(small(x)) + real(0.5) - cx;
+            // Into the quad's own frame.
+            let lx = if turned { px * real(cos) + py * real(sin) } else { px };
+            let ly = if turned { py * real(cos) - px * real(sin) } else { py };
+            let u = lx / real(w) + real(0.5);
+            let v = ly / real(h) + real(0.5);
+            let (cover, border) = if flat {
+                // The pixel's centre must be inside.
+                let inside = plain(u) >= 0.0 && plain(u) <= 1.0 && plain(v) >= 0.0 && plain(v) <= 1.0;
+                (if inside { 1.0 } else { 0.0 }, 0.0)
+            } else {
+                // The signed distance to the rounded rectangle.
+                let qx = plain(real(plain(lx).abs()) - half_w + real(radius));
+                let qy = plain(real(plain(ly).abs()) - half_h + real(radius));
+                let ox = if qx > 0.0 { qx } else { 0.0 };
+                let oy = if qy > 0.0 { qy } else { 0.0 };
+                let outside = plain(real(ox) * real(ox) + real(oy) * real(oy)).sqrt();
+                let most = if qx > qy { qx } else { qy };
+                let inside = if most < 0.0 { most } else { 0.0 };
+                let d = real(outside) + real(inside) - real(radius);
+                let cover = plain(real(0.5) - d);
+                let cover = if cover > 1.0 { 1.0 } else if cover > 0.0 { cover } else { 0.0 };
+                let ring = if q.border > 0.0 {
+                    let b = plain(d + real(q.border) + real(0.5));
+                    if b > 1.0 { 1.0 } else if b > 0.0 { b } else { 0.0 }
+                } else {
+                    0.0
+                };
+                (cover, ring)
+            };
+            if cover > 0.0 {
+                let t = byte_of(v);
+                let mut rgba = [0u32; 4];
+                let mut k: usize = 0;
+                while k < 4 {
+                    let top = q.color[k & 3] as u32;
+                    let low = q.color_bottom[k & 3] as u32;
+                    rgba[k & 3] = top.wrapping_mul(255 - t).wrapping_add(low.wrapping_mul(t)).wrapping_add(127) / 255;
+                    k = k + 1;
+                }
+                if let Some(tex) = texture {
+                    let tu = plain(real(q.uv[0]) + (real(q.uv[2]) - real(q.uv[0])) * u);
+                    let tv = plain(real(q.uv[1]) + (real(q.uv[3]) - real(q.uv[1])) * v);
+                    let s = sample(tex, tu, tv);
+                    let mut k: usize = 0;
+                    while k < 4 {
+                        rgba[k & 3] = rgba[k & 3].wrapping_mul(s[k & 3]).wrapping_add(127) / 255;
+                        k = k + 1;
+                    }
+                }
+                if border > 0.0 {
+                    let m = byte_of(real(border));
+                    let mut k: usize = 0;
+                    while k < 4 {
+                        rgba[k & 3] = rgba[k & 3]
+                            .wrapping_mul(255 - m)
+                            .wrapping_add((q.border_color[k & 3] as u32).wrapping_mul(m))
+                            .wrapping_add(127)
+                            / 255;
+                        k = k + 1;
+                    }
+                }
+                let alpha = if cover >= 1.0 { rgba[3] } else { rgba[3].wrapping_mul(byte_of(real(cover))) / 255 };
+                if alpha > 0 {
+                    let at = (y.unsigned_abs() as usize)
+                        .saturating_mul(frame.width as usize)
+                        .saturating_add(x.unsigned_abs() as usize);
+                    if let Some(p) = frame.pixels.get_mut(at) {
+                        *p = blend(*p, rgba[0], rgba[1], rgba[2], alpha);
+                    }
+                }
+            }
+            x = x.saturating_add(1);
+        }
+        y = y.saturating_add(1);
+    }
+}

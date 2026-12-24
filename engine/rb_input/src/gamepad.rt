@@ -1,0 +1,105 @@
+//! A gamepad from Linux's event device: the 24-byte `input_event` records of `/dev/input/event*`, decoded
+//! into buttons and axes. Reading the device is the caller's; this module takes the bytes.
+//!
+//! The codes are the kernel's usual ones (an Xbox-like pad). WSL has no `/dev/input` for a pad, so this is
+//! tested on recorded bytes only.
+
+/// The bytes of one record on a 64-bit system: two times of 8 bytes, then type, code and value.
+pub const RECORD: usize = 24;
+
+pub const BUTTON_SOUTH: u16 = 0x130;
+pub const BUTTON_EAST: u16 = 0x131;
+pub const BUTTON_NORTH: u16 = 0x133;
+pub const BUTTON_WEST: u16 = 0x134;
+pub const BUTTON_LEFT: u16 = 0x136;
+pub const BUTTON_RIGHT: u16 = 0x137;
+pub const BUTTON_SELECT: u16 = 0x13a;
+pub const BUTTON_START: u16 = 0x13b;
+
+#[derive(Clone, Copy)]
+pub struct Gamepad {
+    /// One bit for each code from 0x130.
+    pub buttons: u32,
+    /// Left stick x, y; right stick x, y; left and right trigger. In thousandths.
+    pub axes: [i32; 6],
+    /// Sticks closer to the middle than this, of 1000, read as 0.
+    pub dead: i32,
+}
+
+/// How far a stick is pushed, of 1000, for a raw size up to 32768; 0 inside the dead zone.
+#[never_panics]
+pub fn deflection(raw: u32, dead: u32) -> u32
+    ensures bounded { result ≤ 1000 }
+{
+    let v = raw.min(32767).saturating_mul(1000) / 32767;
+    if v < dead { 0 } else { v.min(1000) }
+}
+
+/// A raw stick value, -32768 to 32767, in thousandths with a dead zone.
+#[never_panics]
+pub fn stick(raw: i32, dead: i32) -> i32 {
+    let dead = if dead < 0 { 0 } else { dead.unsigned_abs() };
+    let v = i32::from_le_bytes(deflection(raw.unsigned_abs(), dead).to_le_bytes());
+    if raw < 0 { 0i32.saturating_sub(v) } else { v }
+}
+
+fn half(data: &[u8], at: usize) -> u16 {
+    let a = match data.get(at) {
+        Some(&b) => b,
+        None => 0,
+    };
+    let b = match data.get(at.saturating_add(1)) {
+        Some(&b) => b,
+        None => 0,
+    };
+    u16::from_le_bytes([a, b])
+}
+
+impl Gamepad {
+    pub fn new() -> Gamepad {
+        Gamepad { buttons: 0, axes: [0; 6], dead: 120 }
+    }
+
+    pub fn down(&self, code: u16) -> bool {
+        code >= 0x130 && code < 0x150 && self.buttons & 1u32.wrapping_shl((code - 0x130) as u32) != 0
+    }
+
+    /// Applies one record of type 1 (a button) or 3 (an axis); others do nothing.
+    pub fn event(&mut self, kind: u16, code: u16, value: i32) {
+        if kind == 1 && code >= 0x130 && code < 0x150 {
+            let bit = 1u32.wrapping_shl((code - 0x130) as u32);
+            self.buttons = if value != 0 { self.buttons | bit } else { self.buttons & !bit };
+        } else if kind == 3 {
+            // Codes 0, 1 are the left stick, 3, 4 the right, 2 and 5 the triggers (0 to 1023).
+            let trigger = if value < 0 { 0 } else if value > 1023 { 1000 } else { value.saturating_mul(1000) / 1023 };
+            if code == 0 {
+                self.axes[0] = stick(value, self.dead);
+            } else if code == 1 {
+                self.axes[1] = stick(value, self.dead);
+            } else if code == 3 {
+                self.axes[2] = stick(value, self.dead);
+            } else if code == 4 {
+                self.axes[3] = stick(value, self.dead);
+            } else if code == 2 {
+                self.axes[4] = trigger;
+            } else if code == 5 {
+                self.axes[5] = trigger;
+            }
+        }
+    }
+
+    /// Applies every whole record in `data`, and says how many bytes that was; keep the rest for later.
+    pub fn read(&mut self, data: &[u8]) -> usize {
+        let mut at: usize = 0;
+        while data.len().saturating_sub(at) >= RECORD {
+            let kind = half(data, at.saturating_add(16));
+            let code = half(data, at.saturating_add(18));
+            let low = half(data, at.saturating_add(20)) as u32;
+            let high = half(data, at.saturating_add(22)) as u32;
+            let value = i32::from_le_bytes((low | high.wrapping_shl(16)).to_le_bytes());
+            self.event(kind, code, value);
+            at = at.saturating_add(RECORD);
+        }
+        at
+    }
+}

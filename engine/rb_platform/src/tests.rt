@@ -1,0 +1,51 @@
+use crate::{pulse, pulse_wire, wire};
+use std::vec::Vec;
+
+#[test]
+fn pulse_descriptor_and_tags() {
+    let mut out = Vec::new();
+    pulse_wire::put_descriptor(&mut out, 9, 3);
+    assert_eq!(out.len(), 20);
+    pulse_wire::tag_u32(&mut out, 0x01020304);
+    pulse_wire::tag_bool(&mut out, true);
+    pulse_wire::tag_string(&mut out, b"a");
+    assert_eq!(out.len(), 29);
+    let mut r = pulse_wire::Reader::new(out.as_slice());
+    assert!(r.u32() == 0x00000000 || !r.ok);
+}
+
+#[test]
+fn pulse_reader_round_trip() {
+    let mut out = Vec::new();
+    pulse_wire::tag_u32(&mut out, 0xdead_beef);
+    pulse_wire::tag_sample_spec(&mut out, 5, 2, 48000);
+    pulse_wire::tag_bool(&mut out, false);
+    pulse_wire::tag_timeval(&mut out, 1, 2);
+    let mut r = pulse_wire::Reader::new(out.as_slice());
+    assert_eq!(r.u32(), 0xdead_beef);
+    let spec = r.sample_spec();
+    assert!(spec.0 == 5 && spec.1 == 2 && spec.2 == 48000);
+    assert!(!r.boolean());
+    let t = r.timeval();
+    assert!(t.0 == 1 && t.1 == 2);
+    assert!(r.ok);
+    assert_eq!(r.u32(), 0);
+    assert!(!r.ok);
+}
+
+#[test]
+fn short_timing_reply_is_refused() {
+    let data = [b'U', 0, 0];
+    assert!(pulse::parse_timing(data.as_slice()).is_none());
+}
+
+#[test]
+fn x11_lengths() {
+    let mut out = Vec::new();
+    wire::warp_pointer(&mut out, 1, 2, 3);
+    assert_eq!(out.len(), 24);
+    wire::hidden_cursor(&mut out, 1, 2, 3, 4);
+    assert_eq!(out.len(), 112);
+    wire::net_wm_state(&mut out, 1, 2, 3, true, 4);
+    assert_eq!(out.len(), 156);
+}

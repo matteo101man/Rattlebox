@@ -1,0 +1,26 @@
+//! Collision in the plane for games: circles and axis-aligned boxes, overlap with a way out, swept motion that
+//! cannot pass through, reflection, and a grid for finding neighbours. No state and no solver: a game moves its
+//! own things and asks these functions. Bevy has no 2D physics of its own.
+//!
+//! Lengths are in any unit, y may point up or down. A sweep gives the share of the motion, 0 to 1, after which
+//! the shapes first touch, and the normal of the surface that was met. A sweep that starts inside does not hit:
+//! use the overlap functions for that.
+//!
+//! Contracts: `grid_index` is below the number of cells, and `Grid::cell_of` is a cell of the grid, for every
+//! input including NaN.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod grid;
+mod shape;
+mod sweep;
+
+#[cfg(test)]
+mod guide;
+#[cfg(test)]
+mod tests;
+
+pub use grid::{Grid, grid_index};
+pub use shape::{Circle, Contact, Rect, Vector, circle_circle, circle_rect, rect_rect, reflect};
+pub use sweep::{Hit, sweep_circle_circle, sweep_circle_rect, sweep_point_rect, sweep_rect_rect};

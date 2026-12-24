@@ -1,0 +1,100 @@
+//! Pointer events on whatever a backend says is under the pointer: hover in and out, press, release and
+//! click, each going from the thing up through its parents. A backend is any hit test: the UI's, `mesh`
+//! below, or the game's own.
+
+use std::vec::Vec;
+
+/// The parent that means none.
+pub const ROOT: u32 = 0xffff_ffff;
+
+/// The most parents an event climbs.
+pub const DEPTH: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    Over,
+    Out,
+    Down,
+    Up,
+    /// Down and up on the same thing.
+    Click,
+}
+
+#[derive(Clone, Copy)]
+pub struct PointerEvent {
+    pub kind: PointerKind,
+    /// What was hit.
+    pub target: u32,
+    /// Whom the event has reached: the target, then its parents.
+    pub current: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    pub over: Option<u32>,
+    pressed: Option<u32>,
+}
+
+/// Appends the event for the target and each of its parents. `parents[i]` is the parent of thing `i`; a
+/// parent must have a smaller number than its child, so the climb ends.
+pub fn bubble(kind: PointerKind, target: u32, parents: &[u32], out: &mut Vec<PointerEvent>) {
+    let mut current = target;
+    let mut steps: usize = 0;
+    while steps < DEPTH {
+        out.push(PointerEvent { kind, target, current });
+        let up = match parents.get(current as usize) {
+            Some(&p) => p,
+            None => return,
+        };
+        if up >= current {
+            return;
+        }
+        current = up;
+        steps = steps + 1;
+    }
+}
+
+impl Pointer {
+    pub fn new() -> Pointer {
+        Pointer { over: None, pressed: None }
+    }
+
+    /// One frame: what is under the pointer, and whether its button went down or up.
+    pub fn update(&mut self, hit: Option<u32>, pressed: bool, released: bool, parents: &[u32],
+        out: &mut Vec<PointerEvent>)
+    {
+        let same = match (self.over, hit) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            if let Some(old) = self.over {
+                bubble(PointerKind::Out, old, parents, out);
+            }
+            if let Some(new) = hit {
+                bubble(PointerKind::Over, new, parents, out);
+            }
+            self.over = hit;
+        }
+        if pressed {
+            self.pressed = hit;
+            if let Some(t) = hit {
+                bubble(PointerKind::Down, t, parents, out);
+            }
+        }
+        if released {
+            if let Some(t) = hit {
+                bubble(PointerKind::Up, t, parents, out);
+                let click = match self.pressed {
+                    Some(p) => p == t,
+                    None => false,
+                };
+                if click {
+                    bubble(PointerKind::Click, t, parents, out);
+                }
+            }
+            self.pressed = None;
+        }
+    }
+}

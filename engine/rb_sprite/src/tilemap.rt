@@ -1,0 +1,148 @@
+use std::vec::Vec;
+
+use crate::camera::Camera2d;
+use crate::canvas::{Atlas, Canvas};
+use crate::num::{add, div, floor, mul, of_u32, sub};
+
+/// Tiles in a chunk's side.
+pub const CHUNK: u32 = 16;
+
+/// A grid of square tiles from one atlas. Tile 0 is empty; tile n shows cell n - 1. Row 0 is the bottom one.
+/// Tiles are counted by chunks of `CHUNK` by `CHUNK`, so that empty parts of a large map cost nothing.
+#[derive(Drop)]
+pub struct TileMap {
+    columns: u32,
+    rows: u32,
+    pub atlas: Atlas,
+    /// World size of a tile.
+    pub tile: f32,
+    /// The bottom left corner of the map.
+    pub origin: [f32; 2],
+    pub z: i32,
+    tiles: Vec<u16>,
+    /// The tiles in each chunk that are not empty.
+    filled: Vec<u32>,
+}
+
+impl TileMap {
+    /// An empty map of at most 4096 by 4096 tiles.
+    pub fn new(columns: u32, rows: u32, atlas: Atlas, tile: f32) -> TileMap {
+        let columns = columns.min(4096);
+        let rows = rows.min(4096);
+        let mut tiles: Vec<u16> = Vec::new();
+        for _ in 0..(columns as usize).saturating_mul(rows as usize) {
+            tiles.push(0);
+        }
+        let mut filled: Vec<u32> = Vec::new();
+        let chunks = (columns.div_ceil(CHUNK) as usize).saturating_mul(rows.div_ceil(CHUNK) as usize);
+        for _ in 0..chunks {
+            filled.push(0);
+        }
+        TileMap { columns, rows, atlas, tile, origin: [0.0, 0.0], z: 0, tiles, filled }
+    }
+
+    pub fn columns(&self) -> u32 {
+        self.columns
+    }
+
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    fn index(&self, column: u32, row: u32) -> Option<usize> {
+        if column < self.columns && row < self.rows {
+            Some((row as usize).saturating_mul(self.columns as usize).saturating_add(column as usize))
+        } else {
+            None
+        }
+    }
+
+    /// The tile at a place; 0 outside the map.
+    pub fn get(&self, column: u32, row: u32) -> u16 {
+        match self.index(column, row) {
+            Some(i) => match self.tiles.as_slice().get(i) {
+                Some(&t) => t,
+                None => 0,
+            },
+            None => 0,
+        }
+    }
+
+    /// Sets a tile; nothing happens outside the map.
+    pub fn set(&mut self, column: u32, row: u32, value: u16) {
+        let Some(i) = self.index(column, row) else { return };
+        let Some(slot) = self.tiles.as_mut_slice().get_mut(i) else { return };
+        let old = *slot;
+        *slot = value;
+        let chunk = ((row / CHUNK) as usize)
+            .saturating_mul(self.columns.div_ceil(CHUNK) as usize)
+            .saturating_add((column / CHUNK) as usize);
+        if let Some(n) = self.filled.as_mut_slice().get_mut(chunk) {
+            if old == 0 && value != 0 {
+                *n = n.saturating_add(1);
+            } else if old != 0 && value == 0 {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The column and row under a world point, if it is on the map.
+    pub fn tile_at(&self, p: [f32; 2]) -> Option<(u32, u32)> {
+        let x = div(sub(p[0], self.origin[0]), self.tile);
+        let y = div(sub(p[1], self.origin[1]), self.tile);
+        if !(x >= 0.0 && y >= 0.0 && x < of_u32(self.columns) && y < of_u32(self.rows)) {
+            return None;
+        }
+        Some((rb_math::scalar::to_u32(floor(x)), rb_math::scalar::to_u32(floor(y))))
+    }
+
+    /// The middle of a tile in the world.
+    pub fn middle(&self, column: u32, row: u32) -> [f32; 2] {
+        [
+            add(self.origin[0], mul(add(of_u32(column), 0.5), self.tile)),
+            add(self.origin[1], mul(add(of_u32(row), 0.5), self.tile)),
+        ]
+    }
+
+    /// The first and one past the last tile of an axis between two world coordinates.
+    fn range(&self, low: f32, high: f32, origin: f32, count: u32) -> (u32, u32) {
+        let first = floor(div(sub(low, origin), self.tile));
+        let last = floor(div(sub(high, origin), self.tile));
+        let first = rb_math::scalar::to_u32(first).min(count);
+        let end = if last < 0.0 { 0 } else { rb_math::scalar::to_u32(last).saturating_add(1).min(count) };
+        (first, end)
+    }
+
+    /// Puts the tiles that `camera` sees on the canvas.
+    pub fn draw(&self, camera: &Camera2d, canvas: &mut Canvas) {
+        let [left, bottom, right, top] = camera.view();
+        let (x0, x1) = self.range(left, right, self.origin[0], self.columns);
+        let (y0, y1) = self.range(bottom, top, self.origin[1], self.rows);
+        let across = self.columns.div_ceil(CHUNK);
+        for chunk_row in y0 / CHUNK..y1.div_ceil(CHUNK) {
+            for chunk_column in x0 / CHUNK..x1.div_ceil(CHUNK) {
+                let chunk = (chunk_row as usize).saturating_mul(across as usize).saturating_add(chunk_column as usize);
+                if matches!(self.filled.as_slice().get(chunk), Some(&0) | None) {
+                    continue;
+                }
+                let cx = chunk_column.saturating_mul(CHUNK);
+                let cy = chunk_row.saturating_mul(CHUNK);
+                for row in cy.max(y0)..cy.saturating_add(CHUNK).min(y1) {
+                    for column in cx.max(x0)..cx.saturating_add(CHUNK).min(x1) {
+                        let tile = self.get(column, row);
+                        if tile == 0 {
+                            continue;
+                        }
+                        let mut s = self.atlas.sprite(
+                            (tile as u32).saturating_sub(1),
+                            self.middle(column, row),
+                            [self.tile, self.tile],
+                        );
+                        s.z = self.z;
+                        canvas.push(s);
+                    }
+                }
+            }
+        }
+    }
+}

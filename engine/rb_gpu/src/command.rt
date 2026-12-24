@@ -1,0 +1,350 @@
+//! The commands, and reading one from bytes.
+
+use crate::consts::*;
+
+#[derive(Clone, Copy)]
+pub struct Texture<'a> {
+    pub id: u32,
+    /// `FORMAT_RGBA8`, `FORMAT_SRGB8` or `FORMAT_R8`.
+    pub format: u32,
+    /// `TEXTURE_*` bits.
+    pub flags: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Rows from `v = 0`, tightly packed.
+    pub pixels: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct Update<'a> {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
+}
+
+/// A texture that passes draw into.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub id: u32,
+    pub format: u32,
+    /// `KIND_2D`, `KIND_ARRAY` or `KIND_CUBES`.
+    pub kind: u32,
+    /// `TARGET_*` bits.
+    pub flags: u32,
+    /// With `TARGET_RELATIVE`, the window's width is divided by this, and `height` likewise.
+    pub width: u32,
+    pub height: u32,
+    /// Layers of an array, or cubes of a cube array.
+    pub layers: u32,
+    /// 1 or 4.
+    pub samples: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Pass {
+    /// `PASS_*` bits.
+    pub flags: u32,
+    /// A colour target, or 0.
+    pub color: u32,
+    /// A depth target, or 0.
+    pub depth: u32,
+    pub color_layer: u32,
+    pub depth_layer: u32,
+    /// The clear colour, as the bits of floats.
+    pub clear: [u32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct Bind {
+    /// `UNIFORM` or `STORAGE`.
+    pub kind: u32,
+    pub point: u32,
+    pub id: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Draw {
+    pub pipeline: u32,
+    pub mesh: u32,
+    pub first: u32,
+    pub count: u32,
+    pub instances: u32,
+    pub base_instance: u32,
+}
+
+/// Copies whole layers of one depth or colour target into another of the same size and format.
+#[derive(Clone, Copy)]
+pub struct Copy_ {
+    pub source: u32,
+    pub target: u32,
+    pub source_layer: u32,
+    pub target_layer: u32,
+    pub count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum Command<'a> {
+    /// The X11 window, its width and its height.
+    Open(u32, u32, u32),
+    /// The window's new width and height.
+    Resize(u32, u32),
+    /// Shows the frame. The host answers with `FRAME`.
+    /// Shows the frame. 1 waits for the screen's vertical blank, 0 does not.
+    Present(u32),
+    /// Asks for the screen's pixels as they stand: RGBA by rows, the bottom row first.
+    Capture,
+    /// An id, the vertex format, the vertices' bytes and the indices' bytes (4 each).
+    Mesh(u32, u32, &'a [u8], &'a [u8]),
+    Texture(Texture<'a>),
+    UpdateTexture(Update<'a>),
+    Target(Target),
+    /// An id and a size in bytes, for a uniform or storage buffer.
+    Buffer(u32, u32),
+    /// An id, the offset and the bytes.
+    WriteBuffer(u32, u32, &'a [u8]),
+    /// An id, the state bits, and the source of the vertex and of the fragment shader.
+    /// An empty fragment source means that only depth is written.
+    Pipeline(u32, u32, &'a [u8], &'a [u8]),
+    BeginPass(Pass),
+    /// A unit and a texture or target.
+    BindTexture(u32, u32),
+    BindBuffer(Bind),
+    Draw(Draw),
+    /// A pipeline, a mesh, and records of 16 bytes: count, instances, first index, base instance.
+    DrawList(u32, u32, &'a [u8]),
+    /// A pipeline, a vertex count and an instance count, with no mesh: the shader reads storage buffers.
+    DrawArrays(u32, u32, u32),
+    /// x, y (from the bottom), width, height. A width of 0 ends the scissor test.
+    Scissor(u32, u32, u32, u32),
+    TimerBegin(u32),
+    TimerEnd(u32),
+    Destroy(u32),
+    /// A multisampled colour target into a single-sampled one of the same size.
+    Resolve(u32, u32),
+    Copy(Copy_),
+}
+
+#[derive(Clone, Copy)]
+pub enum DecodeError {
+    /// The bytes end before the command does.
+    Short,
+    TooLong,
+    Unknown,
+    /// The payload doesn't fit the opcode.
+    Malformed,
+}
+
+pub fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    match bytes.get(at..) {
+        Some(rest) => match (rest.get(0), rest.get(1), rest.get(2), rest.get(3)) {
+            (Some(&a), Some(&b), Some(&c), Some(&d)) => Some(u32::from_le_bytes([a, b, c, d])),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn field(payload: &[u8], at: usize) -> Result<u32, DecodeError> {
+    match word(payload, at) {
+        Some(value) => Ok(value),
+        None => Err(DecodeError::Malformed),
+    }
+}
+
+fn from<'a>(payload: &'a [u8], at: usize) -> Result<&'a [u8], DecodeError> {
+    match payload.get(at..) {
+        Some(rest) => Ok(rest),
+        None => Err(DecodeError::Malformed),
+    }
+}
+
+fn exactly(payload: &[u8], size: usize) -> Result<(), DecodeError> {
+    if payload.len() == size { Ok(()) } else { Err(DecodeError::Malformed) }
+}
+
+/// The first `first` bytes and the rest.
+fn halves<'a>(bytes: &'a [u8], first: u32) -> Result<(&'a [u8], &'a [u8]), DecodeError> {
+    let first = first as usize;
+    match (bytes.get(..first), bytes.get(first..)) {
+        (Some(a), Some(b)) => Ok((a, b)),
+        _ => Err(DecodeError::Malformed),
+    }
+}
+
+/// Reads the command at the start, and says how many bytes it took.
+#[never_panics]
+pub fn decode<'a>(bytes: &'a [u8]) -> Result<(Command<'a>, usize), DecodeError> {
+    let (opcode, length) = match (word(bytes, 0), word(bytes, 4)) {
+        (Some(opcode), Some(length)) => (opcode, length as usize),
+        _ => return Err(DecodeError::Short),
+    };
+    if length > MAX_PAYLOAD {
+        return Err(DecodeError::TooLong);
+    }
+    let end = length.saturating_add(HEAD);
+    let payload = match bytes.get(HEAD..end) {
+        Some(payload) => payload,
+        None => return Err(DecodeError::Short),
+    };
+    let command = body(opcode, payload)?;
+    Ok((command, end))
+}
+
+fn body<'a>(opcode: u32, p: &'a [u8]) -> Result<Command<'a>, DecodeError> {
+    match opcode {
+        OPEN => {
+            exactly(p, 12)?;
+            return Ok(Command::Open(field(p, 0)?, field(p, 4)?, field(p, 8)?));
+        }
+        RESIZE => {
+            exactly(p, 8)?;
+            return Ok(Command::Resize(field(p, 0)?, field(p, 4)?));
+        }
+        PRESENT => {
+            exactly(p, 4)?;
+            return Ok(Command::Present(field(p, 0)?));
+        }
+        CAPTURE => {
+            exactly(p, 0)?;
+            return Ok(Command::Capture);
+        }
+        CREATE_MESH => {
+            let (vertices, indices) = halves(from(p, 12)?, field(p, 8)?)?;
+            return Ok(Command::Mesh(field(p, 0)?, field(p, 4)?, vertices, indices));
+        }
+        CREATE_TEXTURE => {
+            return Ok(Command::Texture(Texture {
+                id: field(p, 0)?,
+                format: field(p, 4)?,
+                flags: field(p, 8)?,
+                width: field(p, 12)?,
+                height: field(p, 16)?,
+                pixels: from(p, 20)?,
+            }));
+        }
+        UPDATE_TEXTURE => {
+            return Ok(Command::UpdateTexture(Update {
+                id: field(p, 0)?,
+                x: field(p, 4)?,
+                y: field(p, 8)?,
+                width: field(p, 12)?,
+                height: field(p, 16)?,
+                pixels: from(p, 20)?,
+            }));
+        }
+        CREATE_TARGET => {
+            exactly(p, 32)?;
+            return Ok(Command::Target(Target {
+                id: field(p, 0)?,
+                format: field(p, 4)?,
+                kind: field(p, 8)?,
+                flags: field(p, 12)?,
+                width: field(p, 16)?,
+                height: field(p, 20)?,
+                layers: field(p, 24)?,
+                samples: field(p, 28)?,
+            }));
+        }
+        CREATE_BUFFER => {
+            exactly(p, 8)?;
+            return Ok(Command::Buffer(field(p, 0)?, field(p, 4)?));
+        }
+        WRITE_BUFFER => {
+            return Ok(Command::WriteBuffer(field(p, 0)?, field(p, 4)?, from(p, 8)?));
+        }
+        CREATE_PIPELINE => {
+            let (vertex, fragment) = halves(from(p, 12)?, field(p, 8)?)?;
+            return Ok(Command::Pipeline(field(p, 0)?, field(p, 4)?, vertex, fragment));
+        }
+        _ => {}
+    }
+    drawing(opcode, p)
+}
+
+fn drawing<'a>(opcode: u32, p: &'a [u8]) -> Result<Command<'a>, DecodeError> {
+    match opcode {
+        BEGIN_PASS => {
+            exactly(p, 36)?;
+            Ok(Command::BeginPass(Pass {
+                flags: field(p, 0)?,
+                color: field(p, 4)?,
+                depth: field(p, 8)?,
+                color_layer: field(p, 12)?,
+                depth_layer: field(p, 16)?,
+                clear: [field(p, 20)?, field(p, 24)?, field(p, 28)?, field(p, 32)?],
+            }))
+        }
+        BIND_TEXTURE => {
+            exactly(p, 8)?;
+            Ok(Command::BindTexture(field(p, 0)?, field(p, 4)?))
+        }
+        BIND_BUFFER => {
+            exactly(p, 20)?;
+            Ok(Command::BindBuffer(Bind {
+                kind: field(p, 0)?,
+                point: field(p, 4)?,
+                id: field(p, 8)?,
+                offset: field(p, 12)?,
+                size: field(p, 16)?,
+            }))
+        }
+        DRAW => {
+            exactly(p, 24)?;
+            Ok(Command::Draw(Draw {
+                pipeline: field(p, 0)?,
+                mesh: field(p, 4)?,
+                first: field(p, 8)?,
+                count: field(p, 12)?,
+                instances: field(p, 16)?,
+                base_instance: field(p, 20)?,
+            }))
+        }
+        DRAW_LIST => {
+            let records = from(p, 8)?;
+            if records.len() % 16 != 0 {
+                return Err(DecodeError::Malformed);
+            }
+            Ok(Command::DrawList(field(p, 0)?, field(p, 4)?, records))
+        }
+        DRAW_ARRAYS => {
+            exactly(p, 12)?;
+            Ok(Command::DrawArrays(field(p, 0)?, field(p, 4)?, field(p, 8)?))
+        }
+        SCISSOR => {
+            exactly(p, 16)?;
+            Ok(Command::Scissor(field(p, 0)?, field(p, 4)?, field(p, 8)?, field(p, 12)?))
+        }
+        TIMER_BEGIN => {
+            exactly(p, 4)?;
+            Ok(Command::TimerBegin(field(p, 0)?))
+        }
+        TIMER_END => {
+            exactly(p, 4)?;
+            Ok(Command::TimerEnd(field(p, 0)?))
+        }
+        DESTROY => {
+            exactly(p, 4)?;
+            Ok(Command::Destroy(field(p, 0)?))
+        }
+        RESOLVE => {
+            exactly(p, 8)?;
+            Ok(Command::Resolve(field(p, 0)?, field(p, 4)?))
+        }
+        COPY => {
+            exactly(p, 20)?;
+            Ok(Command::Copy(Copy_ {
+                source: field(p, 0)?,
+                target: field(p, 4)?,
+                source_layer: field(p, 8)?,
+                target_layer: field(p, 12)?,
+                count: field(p, 16)?,
+            }))
+        }
+        _ => Err(DecodeError::Unknown),
+    }
+}

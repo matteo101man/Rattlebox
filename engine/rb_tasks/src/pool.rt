@@ -1,0 +1,145 @@
+//! Long-lived worker threads.
+//!
+//! A worker outlives any one call, so it may not borrow the caller's data: a job owns what it works on,
+//! moves to a worker and comes back. Moving a `Vec` moves three words, not its items.
+//!
+//! The calling thread takes jobs too. A call whose jobs are tiny is therefore usually finished by the
+//! caller before a sleeping worker has woken, and costs a few microseconds.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+/// Work that owns its data. A trait method cannot promise not to panic, so what calls `run` says it may.
+pub trait Job: Send + Drop + 'static {
+    fn run(&mut self);
+}
+
+#[derive(Drop)]
+struct Queue<J: Job> {
+    /// Jobs nobody has taken, the next one last.
+    pending: Vec<(usize, J)>,
+    finished: Vec<(usize, J)>,
+    shutdown: bool,
+}
+
+#[derive(Drop)]
+struct Shared<J: Job> {
+    queue: Mutex<Queue<J>>,
+    work: Condvar,
+    done: Condvar,
+}
+
+#[derive(Drop)]
+pub struct Pool<J: Job> {
+    shared: Arc<Shared<J>>,
+    workers: usize,
+}
+
+fn serve<J: Job>(shared: Arc<Shared<J>>)
+        panics_only_if { ⊤ }
+    {
+    'serving: loop {
+        let mut queue = shared.queue.lock();
+        'idle: while queue.pending.len() == 0 && !queue.shutdown {
+            queue = shared.work.wait(queue);
+        }
+        if queue.shutdown {
+            return;
+        }
+        let taken = queue.pending.pop();
+        queue.unlock();
+        if let Some((index, mut job)) = taken {
+            job.run();
+            let mut queue = shared.queue.lock();
+            queue.finished.push((index, job));
+            queue.unlock();
+            shared.done.notify_one();
+        }
+    }
+}
+
+impl<J: Job> Pool<J> {
+    /// Starts `workers` threads. With zero, the caller does everything.
+    pub fn new(workers: usize) -> Pool<J>
+        panics_only_if { ⊤ }
+    {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue { pending: Vec::new(), finished: Vec::new(), shutdown: false }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+        });
+        for _ in 0..workers {
+            let theirs = shared.clone();
+            std::thread::spawn_detached(move || panics_only_if { ⊤ } { serve(theirs) });
+        }
+        Pool { shared, workers }
+    }
+
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Runs every job and gives them back in the order they came in, whichever thread ran them.
+    pub fn run(&mut self, mut jobs: Vec<J>) -> Vec<J>
+        panics_only_if { ⊤ }
+    {
+        let count = jobs.len();
+        let shared = &*self.shared;
+        {
+            let mut queue = shared.queue.lock();
+            let mut index = count;
+            while let Some(job) = jobs.pop() {
+                index = index.saturating_sub(1);
+                queue.pending.push((index, job));
+            }
+            queue.unlock();
+        }
+        if count > 1 && self.workers > 0 {
+            shared.work.notify_all();
+        }
+        loop {
+            let mut queue = shared.queue.lock();
+            let taken = queue.pending.pop();
+            queue.unlock();
+            match taken {
+                Some((index, mut job)) => {
+                    job.run();
+                    let mut queue = shared.queue.lock();
+                    queue.finished.push((index, job));
+                    queue.unlock();
+                }
+                None => break,
+            }
+        }
+        let mut queue = shared.queue.lock();
+        'waiting: while queue.finished.len() < count {
+            queue = shared.done.wait(queue);
+        }
+        let mut finished = std::mem::take(&mut queue.finished);
+        queue.unlock();
+        // Put the results back in job order.
+        let mut slots = Vec::new();
+        for _ in 0..count {
+            slots.push(None);
+        }
+        while let Some((index, job)) = finished.pop() {
+            if let Some(slot) = slots.get_mut(index) {
+                *slot = Some(job);
+            }
+        }
+        let mut ordered = Vec::new();
+        for slot in slots {
+            if let Some(job) = slot {
+                ordered.push(job);
+            }
+        }
+        ordered
+    }
+
+    /// Tells the workers to end. A pool that is only dropped leaves them asleep until the program ends.
+    pub fn shutdown(self) {
+        let mut queue = self.shared.queue.lock();
+        queue.shutdown = true;
+        queue.unlock();
+        self.shared.work.notify_all();
+    }
+}

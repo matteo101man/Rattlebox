@@ -1,0 +1,52 @@
+//! CRC-32 as PNG and zip use it, eight bytes a step.
+
+/// The tables are made once for each user: 8 KiB.
+#[derive(Drop)]
+pub struct Crc {
+    table: [[u32; 256]; 8],
+}
+
+impl Crc {
+    pub fn new() -> Crc {
+        let mut table = [[0u32; 256]; 8];
+        for n in 0..256usize {
+            let mut c = (n & 0xff) as u32;
+            for _ in 0..8 {
+                c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            table[0][n & 0xff] = c;
+        }
+        for k in 1..8usize {
+            for n in 0..256usize {
+                let c = table[k.wrapping_sub(1) & 7][n & 0xff];
+                table[k & 7][n & 0xff] = table[0][(c & 0xff) as usize] ^ (c >> 8);
+            }
+        }
+        Crc { table }
+    }
+
+    fn at(&self, k: usize, byte: u32) -> u32 {
+        self.table[k & 7][(byte & 0xff) as usize]
+    }
+
+    /// The CRC of `data`.
+    pub fn sum(&self, data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        let (words, rest) = data.as_chunks::<8>();
+        for w in words {
+            let low = c ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            c = self.at(7, low)
+                ^ self.at(6, low >> 8)
+                ^ self.at(5, low >> 16)
+                ^ self.at(4, low >> 24)
+                ^ self.at(3, w[4] as u32)
+                ^ self.at(2, w[5] as u32)
+                ^ self.at(1, w[6] as u32)
+                ^ self.at(0, w[7] as u32);
+        }
+        for &b in rest {
+            c = self.at(0, c ^ (b as u32)) ^ (c >> 8);
+        }
+        !c
+    }
+}

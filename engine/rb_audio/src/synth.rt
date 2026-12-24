@@ -1,0 +1,707 @@
+//! Original sound effects and instrument notes, made from code: noise, resonant modes, filters and
+//! envelopes. Every function gives mono samples at 48 kHz, peak normalised, and the same ones each time.
+
+use core::num::casts::FloatCast;
+use crate::num::{Real, plain, real};
+use std::vec::Vec;
+
+const RATE: f32 = 48000.0;
+const TAU: f32 = 6.2831853;
+
+/// Frames in so many seconds.
+pub fn frames(seconds: f32) -> u32 {
+    let f: f32 = plain(real(seconds) * real(RATE));
+    let n: u32 = f.cast();
+    n.min(48000 * 60)
+}
+
+/// `index / count` as a float.
+#[inline(always)]
+fn ratio(index: u32, count: u32) -> Real {
+    let a = (index & 0xff_ffff) as f32;
+    let b = (count.max(1) & 0xff_ffff) as f32;
+    real(a) / real(b)
+}
+
+/// White noise in [-1, 1) from a xorshift generator.
+#[derive(Clone, Copy)]
+pub struct Noise(pub u32);
+
+impl Noise {
+    pub fn new(seed: u32) -> Noise {
+        Noise(seed.wrapping_mul(2_654_435_761) | 1)
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self) -> Real {
+        let mut x = self.0;
+        x = x ^ x.wrapping_shl(13);
+        x = x ^ (x >> 17);
+        x = x ^ x.wrapping_shl(5);
+        self.0 = x;
+        let f = (x >> 8) as f32;
+        real(f) * real(1.0 / 8_388_608.0) - real(1.0)
+    }
+
+    /// From `low` to `high`.
+    pub fn between(&mut self, low: f32, high: f32) -> f32 {
+        let t = (self.next() + real(1.0)) * real(0.5);
+        plain(real(low) + (real(high) - real(low)) * t)
+    }
+}
+
+/// A state variable filter (Simper's trapezoidal form): low, band and high pass at once.
+#[derive(Clone, Copy)]
+pub struct Filter {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    k: f32,
+    one: f32,
+    two: f32,
+}
+
+impl Filter {
+    pub fn new(cutoff: f32, q: f32) -> Filter {
+        let mut f = Filter { a1: 0.0, a2: 0.0, a3: 0.0, k: 1.0, one: 0.0, two: 0.0 };
+        f.tune(cutoff, q);
+        f
+    }
+
+    pub fn tune(&mut self, cutoff: f32, q: f32) {
+        let c = if cutoff > 20000.0 { 20000.0 } else if cutoff > 10.0 { cutoff } else { 10.0 };
+        let g = plain(real(c) * real(TAU / 2.0 / RATE)).tan();
+        let k = if q > 0.1 { plain(real(1.0) / real(q)) } else { 10.0 };
+        let a1 = real(1.0) / (real(1.0) + real(g) * (real(g) + real(k)));
+        let a2 = real(g) * a1;
+        self.a1 = plain(a1);
+        self.a2 = plain(a2);
+        self.a3 = plain(real(g) * a2);
+        self.k = k;
+    }
+
+    /// Low, band and high.
+    #[inline(always)]
+    pub fn run(&mut self, input: Real) -> (Real, Real, Real) {
+        let v3 = input - real(self.two);
+        let v1 = real(self.a1) * real(self.one) + real(self.a2) * v3;
+        let v2 = real(self.two) + real(self.a2) * real(self.one) + real(self.a3) * v3;
+        self.one = plain(v1 * real(2.0) - real(self.one));
+        self.two = plain(v2 * real(2.0) - real(self.two));
+        (v2, v1, input - real(self.k) * v1 - v2)
+    }
+}
+
+/// `exp(-t / tau)` for `t` seconds after the start of a decay.
+#[inline(always)]
+fn decay(t: Real, tau: f32) -> Real {
+    real(plain(real(0.0) - t / real(tau)).exp())
+}
+
+#[inline(always)]
+fn sine(cycles: Real) -> Real {
+    let c = plain(cycles);
+    let turn = plain(cycles - real(c.floor()));
+    real(plain(real(turn) * real(TAU)).sin())
+}
+
+/// A linear fade at both ends so no sound starts or ends with a step.
+fn fade_ends(samples: &mut Vec<f32>, start: u32, end: u32) {
+    let n = (samples.len() & 0xffff_ffff) as u32;
+    let mut i: u32 = 0;
+    while i < n {
+        let left = n - i;
+        let mut g = real(1.0);
+        if i < start {
+            g = ratio(i, start);
+        }
+        if left <= end {
+            g = g * ratio(left - 1, end);
+        }
+        if let Some(s) = samples.get_mut(i as usize) {
+            *s = plain(real(*s) * g);
+        }
+        i = i + 1;
+    }
+}
+
+/// Scales so that the largest sample has the size `peak`.
+pub fn normalize(samples: &mut Vec<f32>, peak: f32) {
+    let mut most: f32 = 0.0;
+    for &s in samples.as_slice() {
+        if s.abs() > most {
+            most = s.abs();
+        }
+    }
+    if most > 0.000001 {
+        let k = real(peak) / real(most);
+        let mut i: usize = 0;
+        while i < samples.len() {
+            if let Some(s) = samples.get_mut(i) {
+                *s = plain(real(*s) * k);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+fn finish(mut samples: Vec<f32>, peak: f32) -> Vec<f32> {
+    fade_ends(&mut samples, 48, 480);
+    normalize(&mut samples, peak);
+    samples
+}
+
+/// Adds a damped sine: one resonant mode of a struck body.
+fn mode(out: &mut Vec<f32>, at: u32, frequency: f32, amplitude: f32, tau: f32, phase: f32) {
+    let n = (out.len() & 0xffff_ffff) as u32;
+    let mut i: u32 = at;
+    while i < n {
+        let t = ratio(i.wrapping_sub(at), 48000);
+        let envelope = decay(t, tau);
+        if plain(envelope) < 0.0005 {
+            break;
+        }
+        let v = sine(t * real(frequency) + real(phase)) * envelope * real(amplitude);
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(real(*s) + v);
+        }
+        i = i + 1;
+    }
+}
+
+/// Adds a burst of filtered noise. `pass` 0 is low, 1 band, 2 high.
+fn burst(out: &mut Vec<f32>, noise: &mut Noise, at: u32, length_frames: u32, cutoff: f32, q: f32, pass: u8, amplitude: f32, tau: f32) {
+    let n = (out.len() & 0xffff_ffff) as u32;
+    let mut filter = Filter::new(cutoff, q);
+    let mut i: u32 = 0;
+    while i < length_frames {
+        let place = at.saturating_add(i);
+        if place >= n {
+            break;
+        }
+        let t = ratio(i, 48000);
+        let (low, band, high) = filter.run(noise.next());
+        let x = if pass == 0 { low } else if pass == 1 { band } else { high };
+        let attack = if i < 24 { ratio(i, 24) } else { real(1.0) };
+        let v = x * decay(t, tau) * real(amplitude) * attack;
+        if let Some(s) = out.get_mut(place as usize) {
+            *s = plain(real(*s) + v);
+        }
+        i = i + 1;
+    }
+}
+
+fn silence(n: u32) -> Vec<f32> {
+    vec![0.0; n as usize]
+}
+
+/// A blade through the air. `speed` from 0.6 (heavy) to 1.6 (quick) moves the pitch.
+pub fn swing(seed: u32, speed: f32) -> Vec<f32> {
+    let n = frames(0.34);
+    let mut noise = Noise::new(seed);
+    let mut narrow = Filter::new(600.0, 4.0);
+    let mut wide = Filter::new(1800.0, 1.2);
+    let mut out = silence(n);
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, n);
+        // A bell that peaks early, at 45 %.
+        let bell = sine(t * real(0.5));
+        let shape = bell * bell * bell;
+        if (i & 31) == 0 {
+            let centre = plain((real(380.0) + real(1900.0) * bell * bell) * real(speed));
+            narrow.tune(centre, 4.0);
+            wide.tune(plain(real(centre) * real(2.7)), 1.5);
+        }
+        let x = noise.next();
+        let (_, a, _) = narrow.run(x);
+        let (_, b, _) = wide.run(x);
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain((a + b * real(0.35)) * shape);
+        }
+        i = i + 1;
+    }
+    finish(out, 0.7)
+}
+
+/// Two blades meet.
+pub fn clash(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.9));
+    let base = noise.between(690.0, 800.0);
+    burst(&mut out, &mut noise, 0, 900, 4500.0, 0.8, 2, 1.6, 0.004);
+    burst(&mut out, &mut noise, 0, 2400, 2600.0, 1.5, 1, 0.8, 0.018);
+    let partials: [f32; 8] = [1.0, 1.47, 2.09, 2.56, 3.39, 4.21, 5.43, 7.9];
+    let levels: [f32; 8] = [0.30, 0.42, 0.55, 0.40, 0.50, 0.32, 0.25, 0.18];
+    let decays: [f32; 8] = [0.22, 0.30, 0.16, 0.20, 0.11, 0.09, 0.06, 0.035];
+    let mut k: usize = 0;
+    while k < 8 {
+        let f = plain(real(base) * real(partials[k & 7]) * real(noise.between(0.994, 1.006)));
+        mode(&mut out, 0, f, levels[k & 7], decays[k & 7], noise.between(0.0, 1.0));
+        k = k + 1;
+    }
+    finish(out, 0.85)
+}
+
+/// The clear ring of a well timed parry: high partials in beating pairs.
+pub fn parry(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(2.0));
+    burst(&mut out, &mut noise, 0, 600, 6000.0, 0.8, 2, 1.0, 0.003);
+    let base: f32 = 1320.0;
+    let partials: [f32; 5] = [1.0, 2.76, 3.91, 5.40, 8.13];
+    let levels: [f32; 5] = [0.55, 0.40, 0.14, 0.22, 0.09];
+    let decays: [f32; 5] = [0.62, 0.42, 0.26, 0.17, 0.09];
+    let mut k: usize = 0;
+    while k < 5 {
+        let f = plain(real(base) * real(partials[k % 5]));
+        mode(&mut out, 0, f, levels[k % 5], decays[k % 5], 0.0);
+        mode(&mut out, 0, plain(real(f) * real(1.0023)), plain(real(levels[k % 5]) * real(0.7)), decays[k % 5], 0.25);
+        k = k + 1;
+    }
+    finish(out, 0.8)
+}
+
+/// A blade or a blow that lands on a body.
+pub fn flesh(seed: u32) -> Vec<f32> {
+    let n = frames(0.42);
+    let mut noise = Noise::new(seed);
+    let mut out = silence(n);
+    let mut phase = real(0.0);
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, 48000);
+        let f = real(52.0) + real(110.0) * decay(t, 0.035);
+        phase = phase + f * real(1.0 / RATE);
+        let attack = if i < 96 { ratio(i, 96) } else { real(1.0) };
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(sine(phase) * decay(t, 0.09) * attack);
+        }
+        i = i + 1;
+    }
+    burst(&mut out, &mut noise, 0, frames(0.2), 750.0, 0.9, 0, 1.5, 0.035);
+    burst(&mut out, &mut noise, frames(0.012), frames(0.12), 1500.0, 2.5, 1, 0.45, 0.03);
+    burst(&mut out, &mut noise, frames(0.05), frames(0.2), 950.0, 3.0, 1, 0.3, 0.05);
+    finish(out, 0.85)
+}
+
+/// Loose cloth that moves.
+pub fn cloth(seed: u32) -> Vec<f32> {
+    let n = frames(0.3);
+    let mut noise = Noise::new(seed);
+    let mut grain = Noise::new(seed.wrapping_add(7));
+    let mut filter = Filter::new(2300.0, 0.7);
+    let mut out = silence(n);
+    let mut level = real(0.5);
+    let mut wanted = real(0.5);
+    let mut i: u32 = 0;
+    while i < n {
+        if i % 190 == 0 {
+            wanted = (grain.next() + real(1.0)) * real(0.5);
+        }
+        level = level + (wanted - level) * real(0.02);
+        let shape = sine(ratio(i, n) * real(0.5));
+        let (_, band, _) = filter.run(noise.next());
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(band * shape * level * level);
+        }
+        i = i + 1;
+    }
+    finish(out, 0.35)
+}
+
+/// A step on a straw mat: a soft thud with a little rustle.
+pub fn step_tatami(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.2));
+    let soft = noise.between(330.0, 460.0);
+    burst(&mut out, &mut noise, 0, frames(0.15), soft, 0.8, 0, 1.6, 0.022);
+    burst(&mut out, &mut noise, frames(0.008), frames(0.1), 3200.0, 0.7, 1, 0.16, 0.025);
+    mode(&mut out, 0, noise.between(82.0, 100.0), 0.35, 0.025, 0.0);
+    finish(out, 0.4)
+}
+
+/// A step on a board floor: a knock with its resonances.
+pub fn step_wood(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.28));
+    burst(&mut out, &mut noise, 0, frames(0.04), 1500.0, 1.0, 0, 0.8, 0.007);
+    mode(&mut out, 0, noise.between(155.0, 180.0), 0.7, 0.045, 0.0);
+    mode(&mut out, 0, noise.between(360.0, 420.0), 0.45, 0.03, 0.0);
+    mode(&mut out, 0, noise.between(690.0, 790.0), 0.2, 0.018, 0.0);
+    finish(out, 0.5)
+}
+
+/// A beam or frame breaks: cracks, then pieces that fall.
+pub fn break_wood(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(1.1));
+    burst(&mut out, &mut noise, 0, 2400, 1900.0, 0.9, 0, 2.4, 0.012);
+    mode(&mut out, 0, 128.0, 0.9, 0.09, 0.0);
+    mode(&mut out, 0, 263.0, 0.6, 0.07, 0.0);
+    mode(&mut out, 0, 431.0, 0.4, 0.05, 0.0);
+    let mut k: u32 = 0;
+    while k < 22 {
+        // Dense at first, sparse later.
+        let t = noise.between(0.0, 1.0);
+        let when = frames(plain(real(t) * real(t) * real(0.8)));
+        let level = plain((real(1.0) - real(t) * real(0.75)) * real(noise.between(0.3, 1.2)));
+        let tone = noise.between(600.0, 3800.0);
+        burst(&mut out, &mut noise, when, 1200, tone, 3.0, 1, level, 0.006);
+        mode(&mut out, when, noise.between(180.0, 900.0), plain(real(level) * real(0.25)), 0.025, 0.0);
+        k = k + 1;
+    }
+    finish(out, 0.9)
+}
+
+/// A paper screen tears.
+pub fn break_paper(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.6));
+    let mut k: u32 = 0;
+    while k < 160 {
+        let t = noise.between(0.0, 1.0);
+        let when = frames(plain(real(t) * real(t) * real(0.42)));
+        let level = plain((real(1.0) - real(t)) * real(noise.between(0.2, 1.0)));
+        let tone = noise.between(2500.0, 9000.0);
+        burst(&mut out, &mut noise, when, 200, tone, 1.0, 2, level, 0.0012);
+        k = k + 1;
+    }
+    burst(&mut out, &mut noise, 0, frames(0.3), 3800.0, 0.8, 1, 0.55, 0.09);
+    mode(&mut out, 0, 310.0, 0.25, 0.03, 0.0);
+    finish(out, 0.7)
+}
+
+/// A sliding screen door runs and stops.
+pub fn door_slide(seed: u32) -> Vec<f32> {
+    let n = frames(0.85);
+    let mut noise = Noise::new(seed);
+    let mut filter = Filter::new(520.0, 1.6);
+    let mut high = Filter::new(2600.0, 0.8);
+    let mut out = silence(frames(1.0));
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, n);
+        let shape = sine(t * real(0.5));
+        // The grain of wood running in its groove.
+        let grain = real(0.65) + real(0.35) * sine(ratio(i, 48000) * (real(38.0) + real(20.0) * shape));
+        let x = noise.next();
+        let (low, band, _) = filter.run(x);
+        let (_, hiss, _) = high.run(x);
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain((band + low * real(0.3) + hiss * real(0.18)) * shape * grain);
+        }
+        i = i + 1;
+    }
+    mode(&mut out, n.saturating_sub(2000), 142.0, 0.9, 0.05, 0.0);
+    mode(&mut out, n.saturating_sub(2000), 385.0, 0.5, 0.03, 0.0);
+    burst(&mut out, &mut noise, n.saturating_sub(2000), 1500, 1200.0, 1.0, 0, 0.7, 0.008);
+    finish(out, 0.6)
+}
+
+/// Makes the end run into the start: the last `overlap` frames are mixed into the first and dropped.
+fn seamless(samples: Vec<f32>, overlap: u32) -> Vec<f32> {
+    let n = (samples.len() & 0xffff_ffff) as u32;
+    if overlap >= n / 2 {
+        return samples;
+    }
+    let keep = n - overlap;
+    let mut out = Vec::new();
+    let mut i: u32 = 0;
+    while i < keep {
+        let here = match samples.get(i as usize) {
+            Some(&v) => v,
+            None => 0.0,
+        };
+        let v = if i < overlap {
+            let tail = match samples.get(keep.wrapping_add(i) as usize) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            // Equal power, since the two are unrelated noise.
+            let t = plain(ratio(i, overlap));
+            let up = real(t.sqrt());
+            let down = real(plain(real(1.0) - real(t)).sqrt());
+            plain(real(here) * up + real(tail) * down)
+        } else {
+            here
+        };
+        out.push(v);
+        i = i + 1;
+    }
+    out
+}
+
+/// A loop of wind: two bands of noise whose strength and pitch wander.
+pub fn wind(seed: u32) -> Vec<f32> {
+    let n = frames(9.0);
+    let mut noise = Noise::new(seed);
+    let mut low = Filter::new(300.0, 1.1);
+    let mut whistle = Filter::new(900.0, 7.0);
+    let mut out = silence(n);
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, 48000);
+        let gust = real(0.55) + real(0.3) * sine(t * real(0.13)) + real(0.15) * sine(t * real(0.31) + real(0.4));
+        if (i & 63) == 0 {
+            low.tune(plain(real(180.0) + real(420.0) * gust), 1.0);
+            whistle.tune(plain(real(560.0) + real(700.0) * gust * gust), 8.0);
+        }
+        let x = noise.next();
+        let (body, _, _) = low.run(x);
+        let (_, edge, _) = whistle.run(x);
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(body * gust + edge * gust * gust * gust * real(0.09));
+        }
+        i = i + 1;
+    }
+    let mut looped = seamless(out, frames(1.0));
+    normalize(&mut looped, 0.5);
+    looped
+}
+
+/// One insect's chirp: `pulses` short tones of `frequency`, `gap` seconds apart.
+fn chirp(out: &mut Vec<f32>, at: u32, frequency: f32, pulses: u32, gap: f32, level: f32) {
+    let n = (out.len() & 0xffff_ffff) as u32;
+    let mut p: u32 = 0;
+    while p < pulses.min(64) {
+        let start = at.saturating_add(frames(gap).saturating_mul(p));
+        let size = frames(plain(real(gap) * real(0.55)));
+        let mut i: u32 = 0;
+        while i < size {
+            // The loop wraps, so a chirp that runs off the end goes on at the start.
+            let place = if n == 0 { 0 } else { start.wrapping_add(i) % n.max(1) };
+            let shape = sine(ratio(i, size) * real(0.5));
+            let t = ratio(i, 48000);
+            let v = (sine(t * real(frequency)) + sine(t * real(frequency) * real(2.0)) * real(0.12)) * shape * shape * real(level);
+            if let Some(s) = out.get_mut(place as usize) {
+                *s = plain(real(*s) + v);
+            }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+}
+
+/// A loop of night insects: two crickets and a bell cricket, over a faint hiss.
+pub fn insects(seed: u32) -> Vec<f32> {
+    let n = frames(8.0);
+    let mut noise = Noise::new(seed);
+    let mut out = silence(n);
+    let mut k: u32 = 0;
+    while k < 13 {
+        let at = frames(plain(ratio(k, 13) * real(8.0) + real(noise.between(0.0, 0.08))));
+        chirp(&mut out, at, 4420.0, 4, 0.034, noise.between(0.35, 0.5));
+        k = k + 1;
+    }
+    let mut k: u32 = 0;
+    while k < 9 {
+        let at = frames(plain(ratio(k, 9) * real(8.0) + real(noise.between(0.1, 0.5))));
+        chirp(&mut out, at, 5150.0, 3, 0.052, noise.between(0.14, 0.24));
+        k = k + 1;
+    }
+    let mut k: u32 = 0;
+    while k < 3 {
+        let at = frames(plain(ratio(k, 3) * real(8.0) + real(noise.between(0.6, 1.4))));
+        chirp(&mut out, at, 3650.0, 26, 0.042, 0.16);
+        k = k + 1;
+    }
+    let mut air = Filter::new(6500.0, 0.6);
+    let mut i: u32 = 0;
+    while i < n {
+        let (_, band, _) = air.run(noise.next());
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(real(*s) + band * real(0.012));
+        }
+        i = i + 1;
+    }
+    normalize(&mut out, 0.35);
+    out
+}
+
+/// A large temple bell, struck once: a low hum with slow beating and a long tail.
+pub fn temple_bell(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(9.0));
+    let base: f32 = 98.0;
+    let partials: [f32; 8] = [0.5, 1.0, 1.183, 1.506, 2.0, 2.66, 3.01, 4.17];
+    let levels: [f32; 8] = [0.45, 0.80, 0.42, 0.30, 0.40, 0.24, 0.16, 0.10];
+    let decays: [f32; 8] = [4.5, 3.6, 2.6, 1.9, 1.5, 0.9, 0.6, 0.35];
+    let mut k: usize = 0;
+    while k < 8 {
+        let f = plain(real(base) * real(partials[k & 7]));
+        let half = plain(real(levels[k & 7]) * real(0.5));
+        mode(&mut out, 0, f, half, decays[k & 7], 0.0);
+        mode(&mut out, 0, plain(real(f) + real(noise.between(0.4, 1.4))), half, decays[k & 7], 0.0);
+        k = k + 1;
+    }
+    burst(&mut out, &mut noise, 0, frames(0.1), 800.0, 1.0, 0, 0.9, 0.015);
+    finish(out, 0.75)
+}
+
+/// The large drum: a pitch that falls, and the slap of the stick on the skin.
+pub fn taiko(seed: u32) -> Vec<f32> {
+    let n = frames(1.0);
+    let mut noise = Noise::new(seed);
+    let mut out = silence(n);
+    let mut phase = real(0.0);
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, 48000);
+        let f = real(68.0) + real(55.0) * decay(t, 0.05);
+        phase = phase + f * real(1.0 / RATE);
+        let attack = if i < 120 { ratio(i, 120) } else { real(1.0) };
+        let v = sine(phase) * decay(t, 0.28) + sine(phase * real(1.59)) * decay(t, 0.12) * real(0.35);
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(v * attack);
+        }
+        i = i + 1;
+    }
+    burst(&mut out, &mut noise, 0, frames(0.08), 1100.0, 0.8, 0, 0.9, 0.012);
+    finish(out, 0.9)
+}
+
+/// A wooden clapper or the drum's rim: also the interface's click.
+pub fn wood_block(seed: u32, pitch: f32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.16));
+    burst(&mut out, &mut noise, 0, 300, 3500.0, 1.0, 2, 0.4, 0.0015);
+    mode(&mut out, 0, plain(real(880.0) * real(pitch)), 0.9, 0.022, 0.0);
+    mode(&mut out, 0, plain(real(2180.0) * real(pitch)), 0.35, 0.012, 0.0);
+    finish(out, 0.5)
+}
+
+/// A small bell for a confirmed choice.
+pub fn small_bell() -> Vec<f32> {
+    let mut out = silence(frames(1.2));
+    mode(&mut out, 0, 1567.98, 0.7, 0.3, 0.0);
+    mode(&mut out, 0, 1571.6, 0.4, 0.3, 0.0);
+    mode(&mut out, 0, 4233.5, 0.2, 0.12, 0.0);
+    finish(out, 0.45)
+}
+
+/// A plucked silk string (Karplus and Strong): noise that goes round a delay with a gentle low-pass.
+pub fn koto(seed: u32, frequency: f32, seconds: f32) -> Vec<f32> {
+    let n = frames(seconds);
+    let period_f = if frequency > 20.0 { plain(real(RATE) / real(frequency)) } else { 2400.0 };
+    let period: u32 = period_f.cast();
+    let period = period.max(2).min(4800);
+    let mut noise = Noise::new(seed);
+    let mut pick = Filter::new(3800.0, 0.6);
+    // The pluck, at a fifth of the string: a comb takes out every fifth harmonic.
+    let mut raw = Vec::new();
+    let mut i: u32 = 0;
+    while i < period {
+        let (low, _, _) = pick.run(noise.next());
+        raw.push(plain(low));
+        i = i + 1;
+    }
+    let shift = period / 5;
+    let mut out: Vec<f32> = Vec::new();
+    let mut i: u32 = 0;
+    let mut previous = real(0.0);
+    while i < n {
+        let v = if i < period {
+            let a = match raw.get(i as usize) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            let b = match raw.get(i.wrapping_add(shift) as usize % period.max(1) as usize) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            real(a) - real(b)
+        } else {
+            let old = match out.get((i - period) as usize) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+            let mixed = (real(old) * real(0.62) + previous * real(0.38)) * real(0.9965);
+            previous = real(old);
+            mixed
+        };
+        out.push(plain(v));
+        i = i + 1;
+    }
+    mode(&mut out, 0, frequency, 0.25, 0.5, 0.0);
+    finish(out, 0.6)
+}
+
+/// A breathy bamboo flute note: it slides up into the pitch, and vibrato grows while it is held.
+pub fn shakuhachi(seed: u32, frequency: f32, seconds: f32) -> Vec<f32> {
+    let n = frames(seconds);
+    let mut noise = Noise::new(seed);
+    let mut breath = Filter::new(plain(real(frequency) * real(2.0)), 9.0);
+    let mut air = Filter::new(4200.0, 0.7);
+    let mut out = silence(n);
+    let mut phase = real(0.0);
+    let mut i: u32 = 0;
+    while i < n {
+        let t = ratio(i, 48000);
+        let left = ratio(n - i, 48000);
+        let rise = if plain(t) < 0.18 { t / real(0.18) } else { real(1.0) };
+        let fall = if plain(left) < 0.45 { left / real(0.45) } else { real(1.0) };
+        let envelope = rise * rise * fall * fall;
+        // The bend into the note: from a semitone below.
+        let bend = real(1.0) - real(0.056) * decay(t, 0.09);
+        let grown = if plain(t) < 1.2 { t / real(1.2) } else { real(1.0) };
+        let vibrato = real(1.0) + real(0.011) * grown * grown * sine(t * real(5.1));
+        let f = real(frequency) * bend * vibrato;
+        phase = phase + f * real(1.0 / RATE);
+        let tone = sine(phase) + sine(phase * real(2.0)) * real(0.22) + sine(phase * real(3.0)) * real(0.12)
+            + sine(phase * real(4.0)) * real(0.035);
+        let x = noise.next();
+        let (_, pitched, _) = breath.run(x);
+        let (_, hiss, _) = air.run(x);
+        // A puff of air at the start.
+        let puff = real(1.0) + real(3.0) * decay(t, 0.06);
+        let v = (tone * real(0.8) + (pitched * real(0.5) + hiss * real(0.09)) * puff) * envelope;
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(v);
+        }
+        i = i + 1;
+    }
+    finish(out, 0.5)
+}
+
+/// A step on gravel: a short run of small stones.
+pub fn step_gravel(seed: u32) -> Vec<f32> {
+    let mut noise = Noise::new(seed);
+    let mut out = silence(frames(0.26));
+    let mut i: u32 = 0;
+    while i < 18 {
+        let at = frames(noise.between(0.0, 0.13));
+        let pitch = noise.between(1800.0, 6200.0);
+        let level = noise.between(0.2, 0.8);
+        burst(&mut out, &mut noise, at, frames(0.03), pitch, 2.0, 1, level, 0.005);
+        i = i + 1;
+    }
+    burst(&mut out, &mut noise, 0, frames(0.1), 420.0, 0.8, 0, 0.7, 0.02);
+    finish(out, 0.42)
+}
+
+/// A blade leaving its sheath: a rising scrape that ends in a thin ring.
+pub fn draw_blade(seed: u32) -> Vec<f32> {
+    let n = frames(0.9);
+    let mut noise = Noise::new(seed);
+    let mut filter = Filter::new(2400.0, 3.0);
+    let mut out = silence(n);
+    let length = frames(0.28);
+    let mut i: u32 = 0;
+    while i < length {
+        if i % 64 == 0 {
+            filter.tune(plain(real(2400.0) + ratio(i, length) * real(4200.0)), 3.0);
+        }
+        let (_, band, _) = filter.run(noise.next());
+        let shape = sine(ratio(i, length) * real(0.4));
+        if let Some(s) = out.get_mut(i as usize) {
+            *s = plain(band * shape * real(0.5));
+        }
+        i = i + 1;
+    }
+    let end = frames(0.25);
+    mode(&mut out, end, 3480.0, 0.22, 0.2, 0.0);
+    mode(&mut out, end, 5210.0, 0.14, 0.14, 0.25);
+    mode(&mut out, end, 7930.0, 0.07, 0.09, 0.5);
+    finish(out, 0.45)
+}

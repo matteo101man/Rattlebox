@@ -1,0 +1,99 @@
+//! The settings on disk: a `key = value` file, by `rb_settings`.
+
+use rb_duel_ui::Model;
+use rb_input::ActionMap;
+use rb_settings::Settings;
+use std::vec::Vec;
+
+const NAMES: [&str; 12] = [
+    "key_forward", "key_back", "key_left", "key_right", "key_run", "key_cut", "key_heavy", "key_thrust", "key_kick",
+    "key_guard", "key_step", "key_draw",
+];
+
+fn flag(on: bool) -> &'static str {
+    if on { "true" } else { "false" }
+}
+
+/// The file's keys, with the model's values.
+fn table(model: &Model) -> Settings {
+    let s = &model.settings;
+    let mut t = Settings::new();
+    let numbers = [
+        ("master", s.master),
+        ("music", s.music),
+        ("effects", s.effects),
+        ("look_speed", s.sensitivity),
+        ("rival", s.difficulty),
+        ("quality", s.quality),
+    ];
+    for &(name, value) in numbers.iter() {
+        t.declare(name, format!("{}", value).as_str());
+    }
+    t.declare("blood", flag(s.blood));
+    t.declare("fullscreen", flag(s.fullscreen));
+    for (action, &name) in NAMES.iter().enumerate() {
+        let code = match u16::try_from(action) {
+            Ok(a) => match s.keys.code_of(a) {
+                Some(c) => c,
+                None => 0,
+            },
+            Err(_) => 0,
+        };
+        t.declare(name, format!("{}", code).as_str());
+    }
+    t
+}
+
+fn number(t: &Settings, name: &str, high: u32) -> u32 {
+    match u32::try_from(t.int(name, 0, u64::from(high))) {
+        Ok(n) => n,
+        Err(_) => high,
+    }
+}
+
+/// Puts the file's values into the model. A missing file or line leaves the default.
+#[partial]
+#[unconfined]
+pub fn load(path: &str, model: &mut Model) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let text = match core::str::from_utf8(bytes.as_slice()) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    let mut t = table(model);
+    let bad: Vec<u32> = t.load(text);
+    if bad.len() > 0 {
+        eprintln!("rattlebox: {} lines of {} are not settings", bad.len(), path);
+    }
+    let s = &mut model.settings;
+    s.master = number(&t, "master", 1000);
+    s.music = number(&t, "music", 1000);
+    s.effects = number(&t, "effects", 1000);
+    s.sensitivity = number(&t, "look_speed", 1000);
+    s.difficulty = number(&t, "rival", 2);
+    s.quality = number(&t, "quality", 3);
+    s.blood = t.flag("blood");
+    s.fullscreen = t.flag("fullscreen");
+    let mut keys = ActionMap::new();
+    for (action, &name) in NAMES.iter().enumerate() {
+        let code = number(&t, name, 0x7fff_ffff);
+        if let Ok(a) = u16::try_from(action) {
+            if code != 0 {
+                keys.bind(a, code);
+            }
+        }
+    }
+    s.keys = keys;
+}
+
+#[partial]
+#[unconfined]
+pub fn save(path: &str, model: &Model) {
+    let text = table(model).save();
+    if std::fs::write(path, text.as_bytes()).is_err() {
+        eprintln!("rattlebox: can't write {}", path);
+    }
+}

@@ -1,0 +1,34 @@
+//! 2D drawing for games, after Bevy's `bevy_sprite`, `bevy_sprite_render` and 2D camera: sprites with atlases,
+//! anchors, flips, tints and nine-slicing, z order, frame animation, text in the world, tile maps and simple
+//! shapes. This crate has no GPU code. A game puts things on a `Canvas` each frame, and `Canvas::draw` turns
+//! them into quads of a `rb_render::UiList` as a `Camera2d` sees them, for the renderer's UI pass to draw.
+//! See `docs/guide/sprites.md`.
+//!
+//! World coordinates have x to the right and y up; angles turn counterclockwise. At zoom 1 a world unit is a
+//! pixel.
+//!
+//! Contracts: an animation's frame is below its frame count, an atlas cell lies in the atlas, `upscale` gives
+//! exactly the bytes of the larger picture, and each `Canvas::push` adds one item.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod anim;
+mod camera;
+mod canvas;
+mod num;
+mod shapes;
+mod text;
+mod tilemap;
+
+#[cfg(test)]
+mod guide;
+#[cfg(test)]
+mod tests;
+
+pub use anim::{Animation, Mode, step};
+pub use camera::Camera2d;
+pub use canvas::{Atlas, Canvas, Slicing, Sprite, cell, upscale};
+pub use shapes::{disc, line, polygon, rect, ring};
+pub use text::{Align, GlyphSheet, Label, label};
+pub use tilemap::{CHUNK, TileMap};

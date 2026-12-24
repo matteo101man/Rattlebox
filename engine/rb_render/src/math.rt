@@ -1,0 +1,136 @@
+//! Scalar helpers that owe no float proofs, matrices that `rb_math` lacks, boxes and view frusta.
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use rb_data::Bounds;
+use rb_lanes::{plain, real};
+use rb_math::{Affine, Mat4, Vec3};
+
+pub fn add(a: f32, b: f32) -> f32 {
+    plain(real(a) + real(b))
+}
+
+pub fn sub(a: f32, b: f32) -> f32 {
+    plain(real(a) - real(b))
+}
+
+pub fn mul(a: f32, b: f32) -> f32 {
+    plain(real(a) * real(b))
+}
+
+pub fn div(a: f32, b: f32) -> f32 {
+    plain(real(a) / real(b))
+}
+
+pub fn neg(a: f32) -> f32 {
+    f32::from_bits(a.to_bits() ^ 0x8000_0000)
+}
+
+pub fn clamp(x: f32, low: f32, high: f32) -> f32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+/// Orthographic, right-handed, looking down -Z, with depth from 0 at `near` to 1 at `far`.
+pub fn ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let w = sub(right, left);
+    let h = sub(top, bottom);
+    let d = sub(near, far);
+    Mat4 {
+        x: f32x4::from_array([div(2.0, w), 0.0, 0.0, 0.0]),
+        y: f32x4::from_array([0.0, div(2.0, h), 0.0, 0.0]),
+        z: f32x4::from_array([0.0, 0.0, div(1.0, d), 0.0]),
+        w: f32x4::from_array([neg(div(add(right, left), w)), neg(div(add(top, bottom), h)), div(near, d), 1.0]),
+    }
+}
+
+/// The view of a cube map's face 0 to 5 (+x, -x, +y, -y, +z, -z) from `eye`, as OpenGL lays cube faces out.
+pub fn cube_view(eye: Vec3, face: u32) -> Mat4 {
+    let (forward, up) = if face == 0 {
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0))
+    } else if face == 1 {
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0))
+    } else if face == 2 {
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0))
+    } else if face == 3 {
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, -1.0))
+    } else if face == 4 {
+        (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, -1.0, 0.0))
+    } else {
+        (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, -1.0, 0.0))
+    };
+    Mat4::look_at_rh(eye, eye + forward, up)
+}
+
+fn abs4(v: f32x4) -> f32x4 {
+    v.abs()
+}
+
+/// A box by its centre and half sizes. The fourth lanes are 0.
+#[derive(Clone, Copy)]
+pub struct Aabb {
+    pub center: f32x4,
+    pub half: f32x4,
+}
+
+impl Aabb {
+    pub fn from_bounds(b: Bounds) -> Aabb {
+        let low = f32x4::from_array([b.low[0], b.low[1], b.low[2], 0.0]);
+        let high = f32x4::from_array([b.high[0], b.high[1], b.high[2], 0.0]);
+        let half = f32x4::splat(0.5);
+        Aabb { center: (low + high) * half, half: (high - low) * half }
+    }
+
+    /// The box around this box moved by `m`.
+    pub fn transformed(self, m: Affine) -> Aabb {
+        let c = m.transform_point(Vec3(self.center)).0;
+        let h = self.half.to_array();
+        let half = abs4(m.x.0) * f32x4::splat(h[0]) + abs4(m.y.0) * f32x4::splat(h[1]) + abs4(m.z.0) * f32x4::splat(h[2]);
+        Aabb { center: c, half }
+    }
+
+    /// The smallest box around both.
+    pub fn union(self, other: Aabb) -> Aabb {
+        let low = (self.center - self.half).simd_min(other.center - other.half);
+        let high = (self.center + self.half).simd_max(other.center + other.half);
+        let half = f32x4::splat(0.5);
+        Aabb { center: (low + high) * half, half: (high - low) * half }
+    }
+
+    /// Whether a ball touches the box.
+    pub fn touches_ball(self, center: Vec3, radius: f32) -> bool {
+        let gap = (abs4(center.0 - self.center) - self.half).simd_max(f32x4::splat(0.0));
+        (gap * gap).reduce_sum() <= mul(radius, radius)
+    }
+}
+
+/// Six planes; a point `p` is inside when `dot(plane.xyz, p) + plane.w >= 0` for each.
+#[derive(Clone, Copy)]
+pub struct Frustum {
+    pub planes: [f32x4; 6],
+}
+
+fn row(m: Mat4, i: usize) -> f32x4 {
+    let (x, y, z, w) = (m.x.to_array(), m.y.to_array(), m.z.to_array(), m.w.to_array());
+    let k = i & 3;
+    f32x4::from_array([x[k], y[k], z[k], w[k]])
+}
+
+impl Frustum {
+    /// Of a view-projection matrix with depth from 0 to 1.
+    pub fn new(m: Mat4) -> Frustum {
+        let (a, b, c, d) = (row(m, 0), row(m, 1), row(m, 2), row(m, 3));
+        Frustum { planes: [d + a, d - a, d + b, d - b, c, d - c] }
+    }
+
+    /// False only if the box is wholly outside one plane.
+    pub fn sees(&self, b: Aabb) -> bool {
+        let center = b.center + f32x4::from_array([0.0, 0.0, 0.0, 1.0]);
+        for &plane in self.planes.as_slice() {
+            let reach = (abs4(plane) * b.half).reduce_sum();
+            if (plane * center).reduce_sum() < neg(reach) {
+                return false;
+            }
+        }
+        true
+    }
+}

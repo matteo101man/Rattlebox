@@ -1,0 +1,14 @@
+-- The index map of a sparse set is exact: `sparse` and `keys` are inverse to each other.
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.List use get_elem?
+from RattleGenerated.Prelude use length
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ◌≢◌
+
+abbrev pub Exact : (sparse keys : List ℕ) → Type 0
+Exact sparse keys =
+    ((d k : ℕ) → get_elem? keys d ≡ some k → get_elem? sparse k ≡ some d)
+    × ((k d : ℕ) → get_elem? sparse k ≡ some d → d ≢ 4294967295 → get_elem? keys d ≡ some k)
+    × (length keys < 4294967296)

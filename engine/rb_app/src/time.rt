@@ -1,0 +1,118 @@
+//! Real, virtual and fixed time, all in whole nanoseconds so that runs repeat exactly.
+
+use core::num::casts::FloatCast;
+
+/// 1/60 s.
+pub const FIXED_STEP_NS: u64 = 16_666_667;
+/// A frame longer than this counts as this long for virtual and fixed time.
+pub const MAX_DELTA_NS: u64 = 250_000_000;
+
+/// Whole nanoseconds as seconds.
+pub fn seconds(ns: u64) -> f32 {
+    let micros = ns / 1000;
+    // Integer to float only where it is exact (`u32` to `f64`), then round to `f32`.
+    let whole = (((micros / 1_000_000) & 0xffff_ffff) as u32) as f64;
+    let part = ((micros % 1_000_000) as u32) as f64;
+    let whole: f32 = whole.cast();
+    let part: f32 = part.cast();
+    let whole = core::num::MaybeNan::<f32>::new(whole);
+    let part = core::num::MaybeNan::<f32>::new(part);
+    let million = core::num::MaybeNan::<f32>::new(1_000_000.0);
+    f32::from_bits((whole + part / million).to_bits())
+}
+
+/// The clock that systems read. In the Fixed schedule `delta_ns` is the fixed step and `elapsed_ns`
+/// the fixed clock; everywhere else they are the virtual frame time.
+#[derive(Clone, Copy, Drop)]
+pub struct Time {
+    pub delta_ns: u64,
+    pub elapsed_ns: u64,
+    pub real_delta_ns: u64,
+    pub real_elapsed_ns: u64,
+    pub virtual_delta_ns: u64,
+    pub virtual_elapsed_ns: u64,
+    pub fixed_elapsed_ns: u64,
+    pub fixed_step_ns: u64,
+    /// Virtual time not yet used by a fixed step.
+    pub overstep_ns: u64,
+    pub paused: bool,
+    /// Virtual speed in thousandths: 1000 is real time.
+    pub speed_permille: u32,
+}
+
+impl Time {
+    pub fn new() -> Time {
+        Time {
+            delta_ns: 0,
+            elapsed_ns: 0,
+            real_delta_ns: 0,
+            real_elapsed_ns: 0,
+            virtual_delta_ns: 0,
+            virtual_elapsed_ns: 0,
+            fixed_elapsed_ns: 0,
+            fixed_step_ns: FIXED_STEP_NS,
+            overstep_ns: 0,
+            paused: false,
+            speed_permille: 1000,
+        }
+    }
+
+    pub fn delta_secs(&self) -> f32 {
+        seconds(self.delta_ns)
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        seconds(self.elapsed_ns)
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn unpause(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn set_speed_permille(&mut self, speed: u32) {
+        self.speed_permille = speed;
+    }
+
+    /// Starts a frame that lasted `real_ns`.
+    pub fn advance(&mut self, real_ns: u64) {
+        self.real_delta_ns = real_ns;
+        self.real_elapsed_ns = self.real_elapsed_ns.saturating_add(real_ns);
+        let clamped = clamp_delta(real_ns);
+        let speed = if self.paused { 0 } else { self.speed_permille };
+        self.virtual_delta_ns = clamped.saturating_mul(speed as u64) / 1000;
+        self.virtual_elapsed_ns = self.virtual_elapsed_ns.saturating_add(self.virtual_delta_ns);
+        self.overstep_ns = self.overstep_ns.saturating_add(self.virtual_delta_ns);
+        self.show_virtual();
+    }
+
+    /// Takes one fixed step out of the overstep and shows the fixed clock. `false` when none is due.
+    pub fn take_fixed_step(&mut self) -> bool
+        ensures used { result ≡ true → self.new.overstep_ns < self.old.overstep_ns }
+    {
+        if self.fixed_step_ns == 0 || self.overstep_ns < self.fixed_step_ns {
+            return false;
+        }
+        self.overstep_ns -= self.fixed_step_ns;
+        self.fixed_elapsed_ns = self.fixed_elapsed_ns.saturating_add(self.fixed_step_ns);
+        self.delta_ns = self.fixed_step_ns;
+        self.elapsed_ns = self.fixed_elapsed_ns;
+        true
+    }
+
+    pub fn show_virtual(&mut self) {
+        self.delta_ns = self.virtual_delta_ns;
+        self.elapsed_ns = self.virtual_elapsed_ns;
+    }
+}
+
+/// The clamp that keeps a long stall from asking for hundreds of fixed steps.
+pub fn clamp_delta(real_ns: u64) -> u64
+    ensures bounded { result ≤ 250000000 }
+    ensures short { real_ns ≤ 250000000 → result ≡ real_ns }
+{
+    if real_ns > MAX_DELTA_NS { MAX_DELTA_NS } else { real_ns }
+}

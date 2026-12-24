@@ -1,0 +1,130 @@
+Date: 2026-12-24T03:19:11Z
+Compiler: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+$ bazel build //rb_lanes //rb_math //rb_platform //rb_gpu //pilot_window //pilot_gpu //rb_gpu_host //examples/samurai_duel
+INFO: Build completed successfully, 288 total actions
+
+$ bazel test //rb_math:rb_math_test //rb_gpu:rb_gpu_test
+//rb_gpu:rb_gpu_test                                            (cached) PASSED in 0.0s
+//rb_math:rb_math_test                                          (cached) PASSED in 0.0s
+Executed 0 out of 2 tests: 2 tests pass.
+
+== //pilot_gpu: the verdict action's outputs and the axioms it was given
+  Outputs: [bazel-out/k8-fastbuild/bin/pilot_gpu/pilot_gpu.verdict, bazel-out/k8-fastbuild/bin/pilot_gpu/pilot_gpu.verdict.cache (TreeArtifact)]
+  rattle verdict
+  rattle verdict
+b18f1445cabbb9b385c52750d63ddbe4e20d9c6eb08e1dd3e341865d464cd12b  bazel-bin/pilot_gpu/pilot_gpu
+b18f1445cabbb9b385c52750d63ddbe4e20d9c6eb08e1dd3e341865d464cd12b  bazel-bin/pilot_gpu/pilot_gpu.verdict
+Full verdict: no --axiom argument and no pilot_gpu.verdict.axioms file.
+
+== //pilot_window: the verdict action's outputs and the axioms it was given
+  Outputs: [bazel-out/k8-fastbuild/bin/pilot_window/pilot_window.verdict, bazel-out/k8-fastbuild/bin/pilot_window/pilot_window.verdict.cache (TreeArtifact)]
+  rattle verdict
+  rattle verdict
+0784127945ddcecac0e78e502d4417969ed67a11fa9865be8062dbb7c7bafc7e  bazel-bin/pilot_window/pilot_window
+0784127945ddcecac0e78e502d4417969ed67a11fa9865be8062dbb7c7bafc7e  bazel-bin/pilot_window/pilot_window.verdict
+Full verdict: no --axiom argument and no pilot_window.verdict.axioms file.
+
+== //rb_gpu_host: the verdict action's outputs and the axioms it was given
+  Outputs: [bazel-out/k8-fastbuild/bin/rb_gpu_host/rb_gpu_host.verdict, bazel-out/k8-fastbuild/bin/rb_gpu_host/rb_gpu_host.verdict.axioms, bazel-out/k8-fastbuild/bin/rb_gpu_host/rb_gpu_host.verdict.cache (TreeArtifact)]
+  rattle verdict
+  rattle verdict
+  --axiom rb_gl
+fff532850873140ace7bc05223fc2b648f26544dea38d379a342a19bdc7f21eb  bazel-bin/rb_gpu_host/rb_gpu_host
+fff532850873140ace7bc05223fc2b648f26544dea38d379a342a19bdc7f21eb  bazel-bin/rb_gpu_host/rb_gpu_host.verdict
+CONDITIONAL verdict. Axioms, listed in full in rb_gpu_host.verdict.axioms.txt:
+axiom rb_gl::ffi::XOpenDisplay, of the symbol `XOpenDisplay`
+axiom rb_gl::ffi::XGetWindowAttributes, of the symbol `XGetWindowAttributes`
+axiom rb_gl::ffi::XVisualIDFromVisual, of the symbol `XVisualIDFromVisual`
+axiom rb_gl::ffi::XGetVisualInfo, of the symbol `XGetVisualInfo`
+axiom rb_gl::ffi::glXCreateContext, of the symbol `glXCreateContext`
+axiom rb_gl::ffi::glXMakeCurrent, of the symbol `glXMakeCurrent`
+axiom rb_gl::ffi::glViewport, of the symbol `glViewport`
+axiom rb_gl::ffi::glScissor, of the symbol `glScissor`
+axiom rb_gl::ffi::glClipControl, of the symbol `glClipControl`
+axiom rb_gl::ffi::glEnable, of the symbol `glEnable`
+axiom rb_gl::ffi::glDisable, of the symbol `glDisable`
+axiom rb_gl::ffi::glCullFace, of the symbol `glCullFace`
+axiom rb_gl::ffi::glDepthFunc, of the symbol `glDepthFunc`
+axiom rb_gl::ffi::glDepthMask, of the symbol `glDepthMask`
+axiom rb_gl::ffi::glColorMask, of the symbol `glColorMask`
+axiom rb_gl::ffi::glBlendFuncSeparate, of the symbol `glBlendFuncSeparate`
+axiom rb_gl::ffi::glPolygonOffset, of the symbol `glPolygonOffset`
+axiom rb_gl::ffi::glClearColor, of the symbol `glClearColor`
+axiom rb_gl::ffi::glClear, of the symbol `glClear`
+axiom rb_gl::ffi::glGetError, of the symbol `glGetError`
+axiom rb_gl::ffi::glFinish, of the symbol `glFinish`
+axiom rb_gl::ffi::_exit, of the symbol `_exit`
+axiom rb_gl::ffi::glPixelStorei, of the symbol `glPixelStorei`
+axiom rb_gl::ffi::glCreateBuffers, of the symbol `glCreateBuffers`
+axiom rb_gl::ffi::glNamedBufferData, of the symbol `glNamedBufferData`
+axiom rb_gl::ffi::glNamedBufferSubData, of the symbol `glNamedBufferSubData`
+axiom rb_gl::ffi::glBindBufferRange, of the symbol `glBindBufferRange`
+axiom rb_gl::ffi::glDeleteBuffers, of the symbol `glDeleteBuffers`
+axiom rb_gl::ffi::glCreateVertexArrays, of the symbol `glCreateVertexArrays`
+axiom rb_gl::ffi::glBindVertexArray, of the symbol `glBindVertexArray`
+axiom rb_gl::ffi::glVertexArrayVertexBuffer, of the symbol `glVertexArrayVertexBuffer`
+axiom rb_gl::ffi::glVertexArrayElementBuffer, of the symbol `glVertexArrayElementBuffer`
+axiom rb_gl::ffi::glEnableVertexArrayAttrib, of the symbol `glEnableVertexArrayAttrib`
+axiom rb_gl::ffi::glVertexArrayAttribFormat, of the symbol `glVertexArrayAttribFormat`
+axiom rb_gl::ffi::glVertexArrayAttribIFormat, of the symbol `glVertexArrayAttribIFormat`
+axiom rb_gl::ffi::glVertexArrayAttribBinding, of the symbol `glVertexArrayAttribBinding`
+axiom rb_gl::ffi::glDeleteVertexArrays, of the symbol `glDeleteVertexArrays`
+axiom rb_gl::ffi::glCreateTextures, of the symbol `glCreateTextures`
+axiom rb_gl::ffi::glTextureStorage2D, of the symbol `glTextureStorage2D`
+axiom rb_gl::ffi::glTextureStorage3D, of the symbol `glTextureStorage3D`
+axiom rb_gl::ffi::glTextureStorage2DMultisample, of the symbol `glTextureStorage2DMultisample`
+axiom rb_gl::ffi::glTextureSubImage2D, of the symbol `glTextureSubImage2D`
+axiom rb_gl::ffi::glGenerateTextureMipmap, of the symbol `glGenerateTextureMipmap`
+axiom rb_gl::ffi::glTextureParameteri, of the symbol `glTextureParameteri`
+axiom rb_gl::ffi::glTextureParameterf, of the symbol `glTextureParameterf`
+axiom rb_gl::ffi::glBindTextureUnit, of the symbol `glBindTextureUnit`
+axiom rb_gl::ffi::glDeleteTextures, of the symbol `glDeleteTextures`
+axiom rb_gl::ffi::glCreateFramebuffers, of the symbol `glCreateFramebuffers`
+axiom rb_gl::ffi::glBindFramebuffer, of the symbol `glBindFramebuffer`
+axiom rb_gl::ffi::glNamedFramebufferTexture, of the symbol `glNamedFramebufferTexture`
+axiom rb_gl::ffi::glNamedFramebufferTextureLayer, of the symbol `glNamedFramebufferTextureLayer`
+axiom rb_gl::ffi::glNamedFramebufferDrawBuffer, of the symbol `glNamedFramebufferDrawBuffer`
+axiom rb_gl::ffi::glNamedFramebufferReadBuffer, of the symbol `glNamedFramebufferReadBuffer`
+axiom rb_gl::ffi::glCheckNamedFramebufferStatus, of the symbol `glCheckNamedFramebufferStatus`
+axiom rb_gl::ffi::glBlitNamedFramebuffer, of the symbol `glBlitNamedFramebuffer`
+axiom rb_gl::ffi::glCopyImageSubData, of the symbol `glCopyImageSubData`
+axiom rb_gl::ffi::glDeleteFramebuffers, of the symbol `glDeleteFramebuffers`
+axiom rb_gl::ffi::glCreateShader, of the symbol `glCreateShader`
+axiom rb_gl::ffi::glShaderSource, of the symbol `glShaderSource`
+axiom rb_gl::ffi::glCompileShader, of the symbol `glCompileShader`
+axiom rb_gl::ffi::glGetShaderiv, of the symbol `glGetShaderiv`
+axiom rb_gl::ffi::glGetShaderInfoLog, of the symbol `glGetShaderInfoLog`
+axiom rb_gl::ffi::glDeleteShader, of the symbol `glDeleteShader`
+axiom rb_gl::ffi::glCreateProgram, of the symbol `glCreateProgram`
+axiom rb_gl::ffi::glAttachShader, of the symbol `glAttachShader`
+axiom rb_gl::ffi::glLinkProgram, of the symbol `glLinkProgram`
+axiom rb_gl::ffi::glGetProgramiv, of the symbol `glGetProgramiv`
+axiom rb_gl::ffi::glGetProgramInfoLog, of the symbol `glGetProgramInfoLog`
+axiom rb_gl::ffi::glUseProgram, of the symbol `glUseProgram`
+axiom rb_gl::ffi::glDeleteProgram, of the symbol `glDeleteProgram`
+axiom rb_gl::ffi::glDrawElementsInstancedBaseInstance, of the symbol `glDrawElementsInstancedBaseInstance`
+axiom rb_gl::ffi::glDrawArraysInstanced, of the symbol `glDrawArraysInstanced`
+axiom rb_gl::ffi::glCreateQueries, of the symbol `glCreateQueries`
+axiom rb_gl::ffi::glQueryCounter, of the symbol `glQueryCounter`
+axiom rb_gl::ffi::glGetQueryObjectui64v, of the symbol `glGetQueryObjectui64v`
+axiom rb_gl::ffi::glReadPixels, of the symbol `glReadPixels`
+axiom rb_gl::ffi::glDispatchCompute, of the symbol `glDispatchCompute`
+axiom rb_gl::ffi::glMemoryBarrier, of the symbol `glMemoryBarrier`
+axiom rb_gl::ffi::glCopyNamedBufferSubData, of the symbol `glCopyNamedBufferSubData`
+axiom rb_gl::ffi::glGetNamedBufferSubData, of the symbol `glGetNamedBufferSubData`
+axiom rb_gl::ffi::glFenceSync, of the symbol `glFenceSync`
+axiom rb_gl::ffi::glClientWaitSync, of the symbol `glClientWaitSync`
+axiom rb_gl::ffi::glDeleteSync, of the symbol `glDeleteSync`
+axiom rb_gl::ffi::glFlush, of the symbol `glFlush`
+axiom rb_gl::ffi::glGetString, of the symbol `glGetString`
+axiom rb_gl::ffi::puts, of the symbol `puts`
+axiom rb_gl::ffi::fflush, of the symbol `fflush`
+
+== //examples/samurai_duel: the verdict action's outputs and the axioms it was given
+  Outputs: [bazel-out/k8-fastbuild/bin/examples/samurai_duel/samurai_duel.verdict, bazel-out/k8-fastbuild/bin/examples/samurai_duel/samurai_duel.verdict.cache (TreeArtifact)]
+  rattle verdict
+  rattle verdict
+976376cb273617e99f39783cdeac3e5b2617db85d2b963e2536347107f7bb2d6  bazel-bin/examples/samurai_duel/samurai_duel
+976376cb273617e99f39783cdeac3e5b2617db85d2b963e2536347107f7bb2d6  bazel-bin/examples/samurai_duel/samurai_duel.verdict
+Full verdict: no --axiom argument and no samurai_duel.verdict.axioms file.

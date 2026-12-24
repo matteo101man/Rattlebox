@@ -1,0 +1,1 @@
+- `wsl.exe` writes over earlier output when stdout is a file: always pipe it (`| cat`).

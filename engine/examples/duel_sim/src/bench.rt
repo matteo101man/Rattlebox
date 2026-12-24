@@ -1,0 +1,160 @@
+//! What a frame of the simulation costs: 2 fighters with their brains and poses, 200 static boxes and
+//! 500 pieces of debris.
+
+use crate::room;
+use rb_anim::animator::{Animator, Motion};
+use rb_anim::pose::{Model, Skeleton, Transform, model_space, palette};
+use rb_combat::{Brain, Duel, DuelCamera, Level};
+use rb_data::{Channel, Clip, Skin, Track};
+use rb_math::scalar::{add, mul, of_u32};
+use rb_math::{Quat, Vec3};
+use rb_physics::geom::Obb;
+use rb_physics::{Body, Debris, World};
+use std::time::Instant;
+
+const JOINTS: u32 = 76;
+
+fn furnished() -> World {
+    let mut world = room();
+    for i in 0..196u32 {
+        let x = add(-4.6, mul(of_u32(i % 14), 0.7));
+        let z = add(-4.6, mul(of_u32(i / 14), 0.7));
+        // Low boards, so that the fighters walk over them and the debris lands on them.
+        world.add(Obb::axis_aligned(Vec3::new(x, 0.02, z), Vec3::new(0.25, 0.02, 0.25)));
+    }
+    world
+}
+
+fn scatter(count: u32) -> Debris {
+    let mut debris = Debris::new(count);
+    for i in 0..count {
+        let x = add(-3.0, mul(of_u32(i % 20), 0.3));
+        let z = add(-1.5, mul(of_u32((i / 20) % 10), 0.3));
+        let y = add(0.2, mul(of_u32(i / 200), 0.35));
+        debris.spawn(Body::new(
+            Vec3::new(x, y, z),
+            Quat::from_yaw(mul(of_u32(i % 7), 0.4)),
+            Vec3::new(0.05, 0.02, 0.08),
+            0,
+        ));
+    }
+    debris
+}
+
+fn skeleton() -> Skeleton {
+    let mut s = Skeleton::new();
+    for i in 0..JOINTS {
+        let parent = if i == 0 { None } else { Some(i.saturating_sub(1) / 2) };
+        let _ = s.add("joint", parent, Transform { translation: Vec3::new(0.0, 0.1, 0.0), ..Transform::identity() });
+    }
+    s
+}
+
+fn clip() -> Clip {
+    let mut tracks: Vec<Track> = Vec::new();
+    for node in 0..JOINTS {
+        let mut times: Vec<f32> = Vec::new();
+        let mut values: Vec<f32> = Vec::new();
+        for k in 0..31u32 {
+            times.push(mul(of_u32(k), 0.033333));
+            let q = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), mul(of_u32(k % 5), 0.05));
+            for &v in q.0.to_array().iter() {
+                values.push(v);
+            }
+        }
+        tracks.push(Track { node, channel: Channel::Rotation, times, values });
+    }
+    Clip { name: Vec::new(), duration: 1.0, tracks }
+}
+
+fn skin() -> Skin {
+    let mut joints: Vec<u32> = Vec::new();
+    let mut inverse_bind: Vec<[f32; 16]> = Vec::new();
+    for i in 0..JOINTS {
+        joints.push(i);
+        inverse_bind.push([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    Skin { joints, inverse_bind }
+}
+
+#[unconfined]
+#[partial]
+fn frames(label: &str, frames: u32, pieces: u32, keep_awake: bool) {
+    let world = furnished();
+    let mut debris = scatter(pieces);
+    let mut duel = Duel::new(3.0);
+    let mut first = Brain::new(Level::Master, 1);
+    let mut second = Brain::new(Level::Adept, 2);
+    let mut camera = DuelCamera::new();
+    let skeleton = skeleton();
+    let mut clips: Vec<Clip> = Vec::new();
+    clips.push(clip());
+    let skin = skin();
+    let mut animators: Vec<Animator> = Vec::new();
+    for _ in 0..2u32 {
+        let mut a = Animator::new();
+        let idle = a.add_state(Motion::Single(0), true, 1.0);
+        let other = a.add_state(Motion::Single(0), true, 1.3);
+        a.play(other, 0.0);
+        a.play(idle, 1000.0);
+        animators.push(a);
+    }
+    let mut pose: Vec<Transform> = Vec::new();
+    let mut models: Vec<Model> = Vec::new();
+    let mut matrices: Vec<[f32; 16]> = Vec::new();
+    let mut fired: Vec<u32> = Vec::new();
+    let mut total: u128 = 0;
+    let mut worst: u128 = 0;
+    let mut debris_total: u128 = 0;
+    let mut checksum: f32 = 0.0;
+    for frame in 0..frames {
+        if keep_awake && frame % 20 == 0 {
+            for body in debris.bodies.iter_mut() {
+                body.wake();
+            }
+        }
+        let start = Instant::now();
+        let a = first.think(duel.one, duel.two);
+        let b = second.think(duel.two, duel.one);
+        duel.step(&world, a, b);
+        if duel.over() {
+            duel = Duel::new(3.0);
+        }
+        camera.update(&world, duel.one.body.position, duel.two.body.position);
+        let physics = Instant::now();
+        debris.step(&world, 1.0 / 60.0);
+        debris_total = debris_total.saturating_add(physics.elapsed().as_nanos());
+        for animator in animators.iter_mut() {
+            animator.advance(1.0 / 60.0, clips.as_slice(), &mut fired);
+            animator.evaluate(&skeleton, clips.as_slice(), &mut pose);
+            model_space(&skeleton, pose.as_slice(), &mut models);
+            palette(models.as_slice(), &skin, &mut matrices);
+        }
+        let spent = start.elapsed().as_nanos();
+        total = total.saturating_add(spent);
+        worst = worst.max(spent);
+        checksum = add(checksum, camera.position.x());
+        match matrices.last() {
+            Some(m) => checksum = add(checksum, m[13]),
+            None => {}
+        }
+    }
+    let n = frames.max(1) as u128;
+    println!(
+        "{label}: mean {} us, worst {} us a frame (debris alone {} us); {} of {} pieces asleep at the end; check {checksum:.1}",
+        total / n / 1000,
+        worst / 1000,
+        debris_total / n / 1000,
+        debris.sleeping(),
+        debris.len()
+    );
+}
+
+#[unconfined]
+#[partial]
+pub fn run() {
+    println!("frame cost: 2 fighters (brain, duel, camera, 76-joint blend and matrices), 200 boxes, debris");
+    frames("500 pieces, falling then resting", 600, 500, false);
+    frames("500 pieces, all woken every 20 frames", 600, 500, true);
+    frames("no debris", 600, 0, false);
+}

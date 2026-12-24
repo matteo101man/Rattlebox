@@ -1,0 +1,6 @@
+-- What `push_children` leaves on the propagation stack: each child with the given parent value.
+from RattleGenerated.Prelude use List, [], ◌∷◌
+
+abbrev pub paired : {A B : Type 0} → B → List A → List (A × B)
+paired value [] = []
+paired value (x ∷ rest) = (x, value) ∷ paired value rest

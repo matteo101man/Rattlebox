@@ -1,0 +1,34 @@
+//! A captured frame as a binary PPM file.
+
+/// `rgba` has the bottom row first, as OpenGL reads it. PPM starts with the top row.
+pub fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut head = String::from("P6\n");
+    head.push_str(width.to_string().as_str());
+    head.push(' ');
+    head.push_str(height.to_string().as_str());
+    head.push_str("\n255\n");
+    let mut out = Vec::new();
+    for &b in head.as_str().as_bytes() {
+        out.push(b);
+    }
+    let row = (width as usize).wrapping_mul(4);
+    let mut y = height;
+    while y > 0 {
+        y = y.saturating_sub(1);
+        let start = (y as usize).wrapping_mul(row);
+        if let Some(line) = rgba.get(start..start.saturating_add(row)) {
+            let mut x: usize = 0;
+            while x < line.len() {
+                if let (Some(&r), Some(&g), Some(&b)) =
+                    (line.get(x), line.get(x.saturating_add(1)), line.get(x.saturating_add(2)))
+                {
+                    out.push(r);
+                    out.push(g);
+                    out.push(b);
+                }
+                x = x.saturating_add(4);
+            }
+        }
+    }
+    out
+}

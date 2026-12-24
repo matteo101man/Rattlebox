@@ -1,0 +1,305 @@
+//! Things that break: sliding doors, screens, props. A breakable is a set of boxes that stand until a
+//! blade or a body takes them off; each piece that leaves becomes rigid debris. Pieces near the cut leave
+//! first, what loses its support falls, and a door's frame stays standing.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod build;
+pub mod durability;
+
+#[cfg(test)]
+mod tests;
+
+pub use durability::Durability;
+
+use rb_math::scalar::{add, div, mul, sub};
+use rb_math::{Quat, Vec3};
+use rb_physics::geom::{Capsule, Obb, sweep_blade_box};
+use rb_physics::{Body, Debris, World};
+
+/// A body that moves faster than this crashes through.
+pub const CRASH_SPEED: f32 = 2.2;
+/// Pieces this close to a cut leave at once.
+const CUT_RADIUS: f32 = 0.28;
+
+#[derive(Clone, Copy)]
+pub enum State {
+    Intact,
+    Damaged,
+    Broken,
+}
+
+#[derive(Clone, Copy)]
+pub struct Piece {
+    /// In the breakable's own space.
+    pub offset: Vec3,
+    pub half: Vec3,
+    /// Part of the frame: it stays when the rest breaks.
+    pub frame: bool,
+    pub attached: bool,
+    /// Which mesh draws it: the caller's mark, carried to its debris.
+    pub id: u32,
+}
+
+#[derive(Drop)]
+pub struct Breakable {
+    /// The middle of the foot of the object.
+    pub position: Vec3,
+    pub yaw: f32,
+    /// The half size of the whole, for quick rejection and for the collider.
+    pub half: Vec3,
+    pub durability: Durability,
+    pub pieces: Vec<Piece>,
+    /// Its box in the static world, once placed.
+    pub collider: Option<u32>,
+    pub state: State,
+    /// Which material or model draws its debris.
+    pub kind: u32,
+}
+
+impl Breakable {
+    pub fn rotation(&self) -> Quat {
+        Quat::from_yaw(self.yaw)
+    }
+
+    pub fn shape(&self) -> Obb {
+        Obb {
+            center: self.position + Vec3::new(0.0, self.half.y(), 0.0),
+            rotation: self.rotation(),
+            half: self.half,
+        }
+    }
+
+    /// Puts its box into the world, so that it is solid until it breaks.
+    pub fn place(&mut self, world: &mut World) {
+        self.collider = Some(world.add(self.shape()));
+    }
+
+    pub fn attached(&self) -> u32 {
+        let mut n: u32 = 0;
+        for piece in self.pieces.as_slice() {
+            if piece.attached {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    fn world_of(&self, offset: Vec3) -> Vec3 {
+        self.position + self.rotation().rotate(offset)
+    }
+
+    /// A blade that moves from `base0 tip0` to `base1 tip1`. It cuts the pieces it passes through, so
+    /// paper tears and lattice splits along its line. `swing` numbers the attack: its damage counts once,
+    /// however many frames it touches. The frame falls to a cut only after the thing is broken. Returns
+    /// whether it did damage or took a piece off.
+    pub fn slash(
+        &mut self,
+        base0: Vec3,
+        tip0: Vec3,
+        base1: Vec3,
+        tip1: Vec3,
+        damage: u32,
+        swing: u32,
+        debris: &mut Debris,
+        world: &mut World,
+    ) -> bool {
+        match sweep_blade_box(base0, tip0, base1, tip1, self.shape(), 0.02) {
+            Some(_hit) => {}
+            None => return false,
+        }
+        let ruined = self.durability.health == 0;
+        let counted = self.durability.take(swing, damage);
+        let broken = self.durability.health == 0;
+        let impulse = (tip1 - tip0).normalize().scale(2.5);
+        let rotation = self.rotation();
+        let position = self.position;
+        let mut released: u32 = 0;
+        for piece in self.pieces.iter_mut() {
+            if !piece.attached || (piece.frame && !ruined) {
+                continue;
+            }
+            let at = position + rotation.rotate(piece.offset);
+            let shape = Obb { center: at, rotation, half: piece.half };
+            let on = match sweep_blade_box(base0, tip0, base1, tip1, shape, 0.03) {
+                Some((_, point)) => point,
+                None => {
+                    if broken && !ruined && !piece.frame {
+                        shape.center
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            piece.attached = false;
+            released = released.saturating_add(1);
+            let mut body = Body::new(at, rotation, piece.half, piece.id);
+            body.push(impulse.scale(body.mass.min(1.0)), on);
+            debris.spawn(body);
+        }
+        if released > 0 {
+            self.drop_unsupported(debris);
+        }
+        if broken && !ruined {
+            self.break_open(world);
+        } else if !broken && (counted || released > 0) {
+            self.state = State::Damaged;
+        }
+        counted || released > 0
+    }
+
+    /// A blow at a point with an impulse (newton seconds).
+    pub fn strike(
+        &mut self,
+        point: Vec3,
+        impulse: Vec3,
+        damage: u32,
+        swing: u32,
+        debris: &mut Debris,
+        world: &mut World,
+    ) -> bool {
+        if !self.durability.take(swing, damage) {
+            return false;
+        }
+        let broken = self.durability.health == 0;
+        self.release(point, impulse, broken, false, debris);
+        self.drop_unsupported(debris);
+        if broken {
+            self.break_open(world);
+        } else {
+            self.state = State::Damaged;
+        }
+        true
+    }
+
+    /// A body that may crash through: a thrown or running fighter. Returns whether it did.
+    pub fn crash(&mut self, body: Capsule, velocity: Vec3, debris: &mut Debris, world: &mut World) -> bool {
+        if self.durability.health == 0 || velocity.length() < CRASH_SPEED {
+            return false;
+        }
+        let shape = self.shape();
+        let ahead = velocity.scale(0.05);
+        let touching = match sweep_blade_box(body.a, body.b, body.a + ahead, body.b + ahead, shape, body.radius) {
+            Some(_hit) => true,
+            None => false,
+        };
+        if !touching {
+            return false;
+        }
+        self.durability.destroy();
+        let middle = (body.a + body.b).scale(0.5);
+        self.release(middle, velocity.scale(0.8), true, true, debris);
+        self.break_open(world);
+        true
+    }
+
+    fn break_open(&mut self, world: &mut World) {
+        self.state = State::Broken;
+        match self.collider {
+            Some(index) => world.set_enabled(index, false),
+            None => {}
+        }
+    }
+
+    /// Takes off the pieces near the point, or all but the frame. A body that goes through takes the
+    /// frame near it too.
+    fn release(&mut self, point: Vec3, impulse: Vec3, all: bool, through: bool, debris: &mut Debris) {
+        let rotation = self.rotation();
+        let position = self.position;
+        for piece in self.pieces.iter_mut() {
+            if !piece.attached || (piece.frame && !through) {
+                continue;
+            }
+            let at = position + rotation.rotate(piece.offset);
+            // Measured to the piece's box, so that a long bar that is cut in the middle counts.
+            let shape = Obb { center: at, rotation, half: piece.half };
+            let distance = (shape.closest(point) - point).length();
+            let near = distance < CUT_RADIUS;
+            if (!near && !all) || (piece.frame && distance >= 0.45) {
+                continue;
+            }
+            piece.attached = false;
+            let share = div(1.0, add(1.0, mul((at - point).length(), 2.0)));
+            let mut body = Body::new(at, rotation, piece.half, piece.id);
+            body.push(impulse.scale(mul(share, body.mass.min(1.0))), shape.closest(point));
+            debris.spawn(body);
+        }
+    }
+
+    /// Pieces with no chain of touching pieces down to the frame, or to the floor, fall.
+    fn drop_unsupported(&mut self, debris: &mut Debris) {
+        let mut held: Vec<bool> = Vec::new();
+        for piece in self.pieces.as_slice() {
+            let root = piece.frame || sub(piece.offset.y(), piece.half.y()) < 0.03;
+            held.push(piece.attached && root);
+        }
+        for _ in 0..16u32 {
+            let mut grew = false;
+            for i in 0..self.pieces.len() {
+                if match held.get(i) {
+                    Some(h) => *h,
+                    None => true,
+                } {
+                    continue;
+                }
+                let piece = match self.pieces.get(i) {
+                    Some(piece) => *piece,
+                    None => continue,
+                };
+                if !piece.attached {
+                    continue;
+                }
+                let mut touches = false;
+                for (other, &h) in self.pieces.iter().zip(held.iter()) {
+                    if h && touching(piece, *other) {
+                        touches = true;
+                    }
+                }
+                if touches {
+                    match held.get_mut(i) {
+                        Some(h) => *h = true,
+                        None => {}
+                    }
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let rotation = self.rotation();
+        let position = self.position;
+        for (piece, &h) in self.pieces.iter_mut().zip(held.iter()) {
+            if piece.attached && !h {
+                piece.attached = false;
+                debris.spawn(Body::new(position + rotation.rotate(piece.offset), rotation, piece.half, piece.id));
+            }
+        }
+    }
+
+    /// The boxes still standing, in the world, for drawing.
+    pub fn standing(&self, out: &mut Vec<Obb>) {
+        out.clear();
+        let rotation = self.rotation();
+        for piece in self.pieces.as_slice() {
+            if piece.attached {
+                out.push(Obb { center: self.world_of(piece.offset), rotation, half: piece.half });
+            }
+        }
+    }
+}
+
+/// Face contact: no gap on any axis, and a real overlap on two of them. An edge or a corner holds nothing.
+fn touching(one: Piece, two: Piece) -> bool {
+    let d = one.offset - two.offset;
+    let x = sub(add(one.half.x(), two.half.x()), d.x().abs());
+    let y = sub(add(one.half.y(), two.half.y()), d.y().abs());
+    let z = sub(add(one.half.z(), two.half.z()), d.z().abs());
+    if x < -0.012 || y < -0.012 || z < -0.012 {
+        return false;
+    }
+    let over: u32 = if x > 0.003 { 1u32 } else { 0 };
+    let over = over.saturating_add(if y > 0.003 { 1 } else { 0 }).saturating_add(if z > 0.003 { 1 } else { 0 });
+    over >= 2
+}

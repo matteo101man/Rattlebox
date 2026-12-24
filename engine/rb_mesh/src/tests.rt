@@ -1,0 +1,88 @@
+use crate::{Builder, capsule, cone, cuboid, cylinder, extrusion, plane, sphere, torus};
+use rb_data::Mesh;
+use rb_math::{Vec2, Vec3};
+
+/// Every index in range, unit normals and tangents at right angles, every triangle wound so that its
+/// face normal agrees with its vertex normals.
+fn sound(mesh: &Mesh) -> bool {
+    let n = mesh.vertices.len();
+    if mesh.indices.len() == 0 || mesh.indices.len() % 3 != 0 {
+        return false;
+    }
+    for v in mesh.vertices.as_slice() {
+        let normal = Vec3::from_array(v.normal);
+        let tangent = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+        let l = normal.length_squared();
+        let t = tangent.length_squared();
+        let d = normal.dot(tangent);
+        if !(l > 0.99 && l < 1.01 && t > 0.99 && t < 1.01 && d > -0.01 && d < 0.01) {
+            return false;
+        }
+    }
+    let mut at: usize = 0;
+    while at < mesh.indices.len() && mesh.indices.len() - at >= 3 {
+        let (a, b, c) = (mesh.indices[at] as usize, mesh.indices[at + 1] as usize, mesh.indices[at + 2] as usize);
+        if a >= n || b >= n || c >= n {
+            return false;
+        }
+        let pa = Vec3::from_array(mesh.vertices[a].position);
+        let face = (Vec3::from_array(mesh.vertices[b].position) - pa).cross(Vec3::from_array(mesh.vertices[c].position) - pa);
+        let normals = Vec3::from_array(mesh.vertices[a].normal) + Vec3::from_array(mesh.vertices[b].normal)
+            + Vec3::from_array(mesh.vertices[c].normal);
+        if !(face.dot(normals) > 0.0) {
+            return false;
+        }
+        at += 3;
+    }
+    true
+}
+
+fn bounds_are(mesh: &Mesh, x: f32, y: f32, z: f32) -> bool {
+    match mesh.parts.as_slice().first() {
+        Some(part) => {
+            let want = Vec3::new(x, y, z);
+            let high = Vec3::from_array(part.bounds.high) - want;
+            let low = Vec3::from_array(part.bounds.low) + want;
+            high.length_squared() < 0.001 && low.length_squared() < 0.001
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn flat_shapes_are_sound() panics_only_if { ⊤ } {
+    let ground = plane(4.0, 2.0, 3, 2);
+    assert!(sound(&ground) && ground.vertices.len() == 12 && ground.indices.len() == 36);
+    assert!(bounds_are(&ground, 2.0, 0.0, 1.0));
+    let tangent = ground.vertices[0].tangent;
+    assert!(tangent[0] > 0.99);
+    let block = cuboid(Vec3::new(2.0, 4.0, 6.0));
+    assert!(sound(&block) && block.vertices.len() == 24 && block.indices.len() == 36);
+    assert!(bounds_are(&block, 1.0, 2.0, 3.0));
+}
+
+#[test]
+fn round_shapes_are_sound() panics_only_if { ⊤ } {
+    let ball = sphere(2.0, 16, 8);
+    assert!(sound(&ball) && bounds_are(&ball, 2.0, 2.0, 2.0));
+    assert!(ball.indices.len() == 16 * 7 * 2 * 3);
+    let pill = capsule(1.0, 2.0, 12, 4);
+    assert!(sound(&pill) && bounds_are(&pill, 1.0, 3.0, 1.0));
+    let can = cylinder(1.0, 0.5, 12);
+    assert!(sound(&can) && bounds_are(&can, 1.0, 0.5, 1.0));
+    let point = cone(1.0, 0.0, 1.0, 12);
+    assert!(sound(&point) && bounds_are(&point, 1.0, 1.0, 1.0));
+    let ring = torus(3.0, 1.0, 24, 12);
+    assert!(sound(&ring) && bounds_are(&ring, 4.0, 1.0, 4.0));
+}
+
+#[test]
+fn extrusions_and_refused_triangles() panics_only_if { ⊤ } {
+    let outline = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)];
+    let slab = extrusion(&outline, 2.0);
+    assert!(sound(&slab) && bounds_are(&slab, 1.0, 1.0, 1.0) && slab.indices.len() == 36);
+    let mut b = Builder::new();
+    let a = b.vertex(Vec3::zero(), Vec3::new(0.0, 1.0, 0.0), Vec2::new(0.0, 0.0));
+    assert!(!b.triangle(a, a, 1));
+    assert!(b.indices.len() == 0);
+}

@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ui_gallery",
+    o3 = True,
+    processor = "x86-64-v3",
+    whole_program = True,
+    deps = [
+        "//rb_codec",
+        "//rb_duel_ui",
+        "//rb_gizmos",
+        "//rb_gpu",
+        "//rb_math",
+        "//rb_pick",
+        "//rb_input",
+        "//rb_platform",
+        "//rb_post",
+        "//rb_render",
+        "//rb_text",
+        "//rb_ui",
+        "@rattle//library/std",
+    ],
+)

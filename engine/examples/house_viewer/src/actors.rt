@@ -1,0 +1,148 @@
+//! The two swordsmen: skinned meshes posed by `rb_anim`, with their katana in the right hand.
+
+use rb_anim::pose::{Model as Joint, Skeleton, Transform, model_space, palette};
+use rb_anim::sample::sample;
+use rb_asset::spawn::node_map;
+use rb_data::Model;
+use rb_math::{Affine, Quat, Vec3};
+use rb_pbr::{DYNAMIC, Kit, Renderer, Scene, materials, open_model};
+use rb_render::Gpu;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Actor {
+    model: Model,
+    skeleton: Skeleton,
+    /// For each node of the model, the node of the animation file with its name.
+    map: Vec<Option<u32>>,
+    kit: Kit,
+    hand: u32,
+    hip: u32,
+}
+
+#[derive(Drop)]
+pub struct Cast {
+    animations: Model,
+    pub player: Actor,
+    pub rival: Actor,
+    katana: Kit,
+    scabbard: Kit,
+}
+
+#[partial]
+#[unconfined]
+fn actor(renderer: &mut Renderer, gpu: &mut Gpu, dir: &str, file: &str, animations: &Model) -> Actor {
+    let model = open_model(dir, file);
+    let map = materials(renderer, gpu, &model, None);
+    let kit = Kit::skinned(renderer, gpu, &model, &map);
+    let skeleton = Skeleton::from_nodes(model.nodes.as_slice());
+    let hand = match skeleton.find("hand_r_weapon") {
+        Some(i) => (i & 0xffff) as u32,
+        None => 0,
+    };
+    let hip = match skeleton.find("hip_scabbard") {
+        Some(i) => (i & 0xffff) as u32,
+        None => 0,
+    };
+    let nodes = node_map(animations, &model);
+    Actor { model, skeleton, map: nodes, kit, hand, hip }
+}
+
+#[partial]
+#[unconfined]
+fn prop(renderer: &mut Renderer, gpu: &mut Gpu, dir: &str, file: &str) -> Kit {
+    let model = open_model(dir, file);
+    let map = materials(renderer, gpu, &model, None);
+    Kit::rigid(renderer, gpu, &model, &map)
+}
+
+#[partial]
+#[unconfined]
+pub fn load(renderer: &mut Renderer, gpu: &mut Gpu, assets: &str) -> Cast {
+    let dir = format!("{}/characters", assets);
+    let animations = open_model(dir.as_str(), "anims.glb");
+    let player = actor(renderer, gpu, dir.as_str(), "player.glb", &animations);
+    let rival = actor(renderer, gpu, dir.as_str(), "rival.glb", &animations);
+    let katana = prop(renderer, gpu, dir.as_str(), "katana.glb");
+    let scabbard = prop(renderer, gpu, dir.as_str(), "scabbard.glb");
+    Cast { animations, player, rival, katana, scabbard }
+}
+
+fn affine(j: Joint) -> Affine {
+    Affine {
+        x: Vec3(j.x.0),
+        y: Vec3(j.y.0),
+        z: Vec3(j.z.0),
+        translation: Vec3(j.position.0),
+    }
+}
+
+/// Where a character stands. A character faces +Z; `yaw` is radians about +Y.
+pub fn standing(position: Vec3, yaw: f32) -> Affine {
+    Affine::from_scale_rotation_translation(
+        Vec3::splat(1.0),
+        Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), yaw),
+        position,
+    )
+}
+
+/// The clip of a name in the animation file.
+fn clip_at(model: &Model, name: &[u8]) -> Option<usize> {
+    for i in 0..model.clips.len() {
+        if let Some(c) = model.clips.as_slice().get(i) {
+            if c.name.as_slice() == name {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+impl Cast {
+    /// Adds an actor playing `clip` at `time` to the scene: the body, the blade and the scabbard. Gives the
+    /// blade's base and tip in the world.
+    pub fn add(&self, scene: &mut Scene, rival: bool, clip: &[u8], time: f32, place: Affine) -> (Vec3, Vec3) {
+        let actor = if rival { &self.rival } else { &self.player };
+        let mut source = Vec::new();
+        let anim_skeleton = Skeleton::from_nodes(self.animations.nodes.as_slice());
+        anim_skeleton.rest_pose(&mut source);
+        if let Some(i) = clip_at(&self.animations, clip) {
+            if let Some(c) = self.animations.clips.as_slice().get(i) {
+                sample(c, time, true, source.as_mut_slice());
+            }
+        }
+        let mut pose = Vec::new();
+        actor.skeleton.rest_pose(&mut pose);
+        for i in 0..pose.len() {
+            let from = match actor.map.as_slice().get(i) {
+                Some(&Some(n)) => source.as_slice().get(n as usize),
+                _ => None,
+            };
+            if let Some(&t) = from {
+                if let Some(into) = pose.as_mut_slice().get_mut(i) {
+                    *into = t;
+                }
+            }
+        }
+        let mut joints = Vec::new();
+        model_space(&actor.skeleton, pose.as_slice(), &mut joints);
+        let mut matrices = Vec::new();
+        if let Some(skin) = actor.model.skins.as_slice().get(0) {
+            palette(joints.as_slice(), skin, &mut matrices);
+        }
+        actor.kit.character(scene, matrices.as_slice(), place);
+
+        let mut tip = Vec3::zero();
+        let mut base = Vec3::zero();
+        if let Some(&hand) = joints.as_slice().get(actor.hand as usize) {
+            let held = place * affine(hand);
+            self.katana.all(scene, held, DYNAMIC);
+            base = held.transform_point(Vec3::new(0.0, 0.063, 0.0));
+            tip = held.transform_point(Vec3::new(0.0, 0.763, -0.022));
+        }
+        if let Some(&hip) = joints.as_slice().get(actor.hip as usize) {
+            self.scabbard.all(scene, place * affine(hip), DYNAMIC);
+        }
+        (base, tip)
+    }
+}

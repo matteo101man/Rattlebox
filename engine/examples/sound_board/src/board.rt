@@ -1,0 +1,181 @@
+//! The board in a window: a button per sound, sliders for the volumes and the battle layer.
+
+use rb_audio::effects::Effects;
+use rb_audio::mixer::{Bus, Command, Mixer, Play};
+use rb_audio_device::Speaker;
+use rb_input::InputState;
+use rb_input::event::from_event;
+use rb_platform::{Clock, Event, Window};
+use rb_render::UiList;
+use rb_text::{Face, Text};
+use rb_text::num::{plain, real, small};
+use rb_ui::soft::{self, Texture};
+use rb_ui::style::{GOLD, PAPER, PAPER_DIM};
+use rb_ui::{Align, Justify, Size, Style, Ui, UiEvent};
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+
+/// The screen, the button of each sound, and the master, music and battle sliders.
+#[derive(Drop)]
+struct Board {
+    ui: Ui,
+    buttons: Vec<(u32, u32)>,
+    sliders: [u32; 3],
+}
+
+fn build(fx: &Effects) -> Board {
+    let mut ui = Ui::new();
+    let page = ui.panel(
+        0,
+        Style::column()
+            .sized(Size::Percent(100), Size::Percent(100))
+            .gradient([30, 25, 23, 255], [14, 12, 12, 255])
+            .pad(44, 30)
+            .flow(Justify::Start, Align::Start, 16),
+    );
+    let _title = ui.label(page, Style::text(Face::Brush, 58, PAPER), "Sounds of the house");
+    let mut hint = Style::text(Face::Regular, 20, PAPER_DIM);
+    hint.spacing = 1;
+    let _hint = ui.label(page, hint, "Click a sound, or move with the arrows and press Enter. Esc leaves.");
+    let body = ui.panel(page, Style::row().flow(Justify::Start, Align::Start, 40));
+    let grid = ui.panel(body, Style::row().flow(Justify::Start, Align::Start, 14));
+    let mut buttons = Vec::new();
+    let named = fx.named();
+    let mut column = 0;
+    let mut n: u32 = 0;
+    for &(name, id) in named.as_slice() {
+        if id == fx.wind || id == fx.insects {
+            continue;
+        }
+        if n % 12 == 0 {
+            column = ui.panel(grid, Style::column().flow(Justify::Start, Align::Start, 5));
+        }
+        let style = Style::text(Face::Regular, 22, PAPER).sized(Size::Px(232), Size::Px(39));
+        let node = ui.button(column, style, name);
+        buttons.push((node, id));
+        n = n.saturating_add(1);
+    }
+    let side = ui.panel(
+        body,
+        Style::column().fill([22, 18, 16, 255]).framed(1, [96, 80, 56, 255], 6).pad(20, 18)
+            .flow(Justify::Start, Align::Start, 8),
+    );
+    let mut head = Style::text(Face::Regular, 20, GOLD);
+    head.spacing = 5;
+    let _h = ui.label(side, head, "MIX");
+    let row = Style::text(Face::Regular, 24, PAPER).sized(Size::Px(330), Size::Px(58));
+    let master = ui.slider(side, row, "Master", 800);
+    let music = ui.slider(side, row, "Music", 600);
+    let battle = ui.slider(side, row, "Battle layer", 300);
+    Board { ui, buttons, sliders: [master, music, battle] }
+}
+
+fn level(value: u32) -> f32 {
+    plain(real(small((value.min(1000)) as i32)) * real(0.001))
+}
+
+#[unconfined]
+#[partial]
+fn frame_of(board: &mut Board, text: &mut Text, list: &mut UiList, frame: &mut soft::Frame, textures: &mut Vec<Texture>) {
+    board.ui.layout(text, frame.width, frame.height);
+    list.clear();
+    board.ui.draw(text, list);
+    if let Some(atlas) = textures.get_mut(0) {
+        atlas.width = text.atlas.width;
+        atlas.height = text.atlas.height;
+        atlas.pixels = rb_ui::atlas_rgba(text);
+    }
+    soft::draw(frame, list, textures.as_slice());
+}
+
+/// Writes a picture of the board, with no window and no sound.
+#[unconfined]
+#[partial]
+pub fn picture(fx: &Effects, path: &str) -> std::io::Result<()> {
+    let mut board = build(fx);
+    let mut text = Text::new(1024, 1024);
+    let mut list = UiList::new();
+    let mut frame = soft::Frame::new(1280, 720);
+    let mut textures = Vec::new();
+    textures.push(Texture { width: 1, height: 1, pixels: vec![0; 4] });
+    if let Some(&(first, _)) = board.buttons.get(2) {
+        board.ui.focus = Some(first);
+    }
+    board.ui.animate(1000);
+    frame_of(&mut board, &mut text, &mut list, &mut frame, &mut textures);
+    let rgba = frame.rgba();
+    match rb_codec::png::encode_rgba8(frame.width, frame.height, rgba.as_slice(), 3) {
+        Ok(png) => std::fs::write(path, png),
+        Err(_) => Ok(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run(mixer: Mixer, fx: &Effects, seconds: u32) -> std::io::Result<()> {
+    let mut window = Window::open(1280, 720, b"Rattlebox sound board")?;
+    let mut speaker = Speaker::start(mixer);
+    speaker.send(Command::Score(true, 0.3));
+    let mut wind = Play::new(fx.wind, Bus::Ambient);
+    wind.looping = true;
+    wind.gain = 0.3;
+    wind.fade_in = 1.0;
+    let _wind = speaker.play(wind);
+    let mut board = build(fx);
+    let mut text = Text::new(1024, 1024);
+    let mut list = UiList::new();
+    let mut frame = soft::Frame::new(1280, 720);
+    let mut textures = Vec::new();
+    textures.push(Texture { width: 1, height: 1, pixels: vec![0; 4] });
+    let mut input = InputState::new();
+    let clock = Clock::start();
+    let mut last: u64 = 0;
+    let mut open = true;
+    while open && clock.micros() / 1_000_000 < seconds as u64 {
+        input.begin_frame();
+        for &e in window.poll().as_slice() {
+            if let Event::Close = e {
+                open = false;
+            }
+            if let Some(i) = from_event(e) {
+                input.feed(i);
+            }
+        }
+        let now = clock.micros();
+        let millis = (now.saturating_sub(last) / 1000).min(100) as u32;
+        last = now;
+        let events = board.ui.update(&input, millis);
+        for &e in events.as_slice() {
+            match e {
+                UiEvent::Back => open = false,
+                UiEvent::Clicked(node) => {
+                    for &(button, clip) in board.buttons.as_slice() {
+                        if button == node {
+                            let mut p = Play::new(clip, Bus::Sfx);
+                            p.reverb = 0.15;
+                            let _voice = speaker.play(p);
+                        }
+                    }
+                }
+                UiEvent::Changed(node, value) => {
+                    if node == board.sliders[0] {
+                        speaker.send(Command::Master(level(value)));
+                    } else if node == board.sliders[1] {
+                        speaker.send(Command::Volume(Bus::Music, level(value)));
+                    } else if node == board.sliders[2] {
+                        speaker.send(Command::Score(true, level(value)));
+                    }
+                }
+                UiEvent::Focused(_) => {}
+            }
+        }
+        frame_of(&mut board, &mut text, &mut list, &mut frame, &mut textures);
+        window.present(frame.pixels.as_slice(), 1280, 720)?;
+        thread::sleep(Duration::from_millis(4));
+    }
+    let s = speaker.stats();
+    println!("playing {} frames {} underflows {}", s.playing, s.frames, s.underflows);
+    speaker.stop();
+    Ok(())
+}

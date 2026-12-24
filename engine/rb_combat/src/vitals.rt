@@ -1,0 +1,130 @@
+//! Health, posture and what one blow does. All whole numbers, and all the promises about damage are made
+//! here: no other code writes health.
+
+pub const MAX_HEALTH: u32 = 100;
+pub const MAX_POSTURE: u32 = 100;
+
+#[derive(Clone, Copy)]
+pub struct Vitals {
+    pub health: u32,
+    /// Strain from blows taken on the blade. At the top the guard breaks.
+    pub posture: u32,
+}
+
+/// What the target is doing when the blow arrives.
+#[derive(Clone, Copy)]
+pub enum Defence {
+    Open,
+    Guarding,
+    /// Inside the parry window.
+    Parrying,
+    /// Inside a dodge's invulnerable time.
+    Evading,
+}
+
+#[derive(Clone, Copy)]
+pub struct Blow {
+    pub damage: u32,
+    pub posture: u32,
+    /// It comes from in front of the target.
+    pub frontal: bool,
+    /// A blade can stop it. A kick is not.
+    pub blockable: bool,
+}
+
+/// One attack's memory of having landed. A new attack gets a new one.
+#[derive(Clone, Copy)]
+pub struct Swing {
+    pub done: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    /// The blow did not count: the swing had landed, the attacker or the target was dead, or a dodge.
+    Nothing,
+    Wounded,
+    Killed,
+    Blocked,
+    Parried,
+    GuardBroken,
+}
+
+impl Vitals {
+    pub fn new() -> Vitals {
+        Vitals { health: MAX_HEALTH, posture: 0 }
+    }
+
+    pub fn alive(self) -> bool
+        ensures { self.health ≡ 0 → result ≡ false }
+    {
+        self.health > 0
+    }
+
+    pub fn recover(&mut self, amount: u32)
+        ensures { self.new.health ≡ self.old.health }
+    {
+        self.posture = self.posture.saturating_sub(amount);
+    }
+
+    /// Adds strain. Returns whether the guard breaks, which empties it.
+    pub fn strain(&mut self, amount: u32) -> bool
+        ensures { self.new.health ≡ self.old.health }
+    {
+        self.posture = self.posture.saturating_add(amount);
+        if self.posture >= MAX_POSTURE {
+            self.posture = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn wound(target: &mut Vitals, damage: u32) -> Outcome
+    ensures { target.new.health ≤ target.old.health }
+{
+    target.health = target.health.saturating_sub(damage);
+    if target.health == 0 { Outcome::Killed } else { Outcome::Wounded }
+}
+
+/// Resolves one blow of one swing.
+pub fn land(attacker: Vitals, swing: &mut Swing, target: &mut Vitals, defence: Defence, blow: Blow) -> Outcome
+    ensures no_gain { target.new.health ≤ target.old.health }
+    ensures once { swing.old.done ≡ true → target.new.health ≡ target.old.health }
+    ensures stays_done { swing.old.done ≡ true → swing.new.done ≡ true }
+    ensures marks { swing.new.done ≡ false → target.new.health ≡ target.old.health }
+    ensures dead_deals_nothing { attacker.health ≡ 0 → target.new.health ≡ target.old.health }
+    ensures guard_holds {
+        defence ≡ types.vitals-Defence.Guarding → blow.frontal ≡ true → blow.blockable ≡ true
+            → target.new.health ≡ target.old.health
+    }
+{
+    if swing.done || attacker.health == 0 || target.health == 0 {
+        return Outcome::Nothing;
+    }
+    match defence {
+        Defence::Evading => Outcome::Nothing,
+        Defence::Parrying => {
+            swing.done = true;
+            if blow.frontal && blow.blockable { Outcome::Parried } else { wound(target, blow.damage) }
+        }
+        Defence::Guarding => {
+            swing.done = true;
+            if blow.frontal && blow.blockable {
+                if target.strain(blow.posture) { Outcome::GuardBroken } else { Outcome::Blocked }
+            } else if blow.frontal {
+                // A kick into the guard: little harm, and the guard is lost.
+                match wound(target, blow.damage) {
+                    Outcome::Killed => Outcome::Killed,
+                    _ => Outcome::GuardBroken,
+                }
+            } else {
+                wound(target, blow.damage)
+            }
+        }
+        Defence::Open => {
+            swing.done = true;
+            wound(target, blow.damage)
+        }
+    }
+}

@@ -1,0 +1,5630 @@
+{
+ "format": 1,
+ "units": "metres",
+ "up": "+Y",
+ "yaw_convention": "degrees about +Y; yaw 0 faces +X",
+ "files": {
+  "static": "house_static.glb",
+  "doors": "doors.glb",
+  "props": "props.glb"
+ },
+ "lightmaps": {
+  "uv_set": "TEXCOORD_1",
+  "content": "indirect (bounced) light from lamps, moon and sky, plus direct sky-dome light. NO direct lamp or moon light: draw those in real time",
+  "files": [
+   "lightmap_interior.png",
+   "lightmap_exterior.png",
+   "lightmap_doors.png",
+   "lightmap_props.png"
+  ],
+  "assignment": "glTF node extras.lightmap (also listed per door/prop)",
+  "static_nodes": {
+   "static_interior": "lightmap_interior.png",
+   "static_exterior": "lightmap_exterior.png",
+   "sky": "lightmap_exterior.png"
+  },
+  "range": 4.0,
+  "gamma": 2.2,
+  "decode": "L = pow(texel_rgb/255, gamma) * range (linear; texture must be sampled as non-sRGB)",
+  "apply": "out_linear = albedo_linear * (1 - metallic) * L + realtime_direct + emissive",
+  "fracture_pieces": "pieces reuse the intact object's region of the same lightmap"
+ },
+ "lighting_model": {
+  "point": "E = intensity_w_per_sr / d^2 (window to 0 at range_m); Lambert out = albedo/pi * E * NdotL",
+  "directional": "E = irradiance_w_per_m2; Lambert out = albedo/pi * E * NdotL",
+  "note": "candela/lux values are the same figures times 683 lm/W (KHR_lights_punctual convention). Previews use exposure 1, no tone mapping."
+ },
+ "materials": {
+  "emissive": [
+   "lamp_paper",
+   "sky"
+  ],
+  "unlit_recommended": [
+   "sky"
+  ],
+  "translucent": {
+   "shoji_paper": "alphaMode BLEND, alpha 0.9, double sided; add back-face light transmission of about 0.3 if supported"
+  },
+  "double_sided": [
+   "bamboo",
+   "foliage",
+   "shoji_paper"
+  ],
+  "no_shadow_casting": [
+   "lamp_paper",
+   "sky"
+  ]
+ },
+ "spawns": {
+  "player": {
+   "position": [
+    -3.0,
+    0.0,
+    0.4
+   ],
+   "yaw_deg": 0,
+   "forward": [
+    1.0,
+    0,
+    -0.0
+   ]
+  },
+  "enemy": {
+   "position": [
+    3.0,
+    0.0,
+    -0.4
+   ],
+   "yaw_deg": 180,
+   "forward": [
+    -1.0,
+    0,
+    -0.0
+   ]
+  },
+  "extra": [
+   {
+    "position": [
+     0.0,
+     0.0,
+     3.0
+    ],
+    "yaw_deg": 90,
+    "forward": [
+     0.0,
+     0,
+     -1.0
+    ]
+   },
+   {
+    "position": [
+     0.0,
+     0.0,
+     -2.8
+    ],
+    "yaw_deg": -90,
+    "forward": [
+     0.0,
+     0,
+     1.0
+    ]
+   },
+   {
+    "position": [
+     -4.0,
+     0.0,
+     -2.6
+    ],
+    "yaw_deg": -30,
+    "forward": [
+     0.866,
+     0,
+     0.5
+    ]
+   },
+   {
+    "position": [
+     4.2,
+     0.0,
+     2.4
+    ],
+    "yaw_deg": 150,
+    "forward": [
+     -0.866,
+     0,
+     -0.5
+    ]
+   }
+  ]
+ },
+ "camera_bounds": {
+  "main": {
+   "min": [
+    -6.75,
+    0.3,
+    -4.75
+   ],
+   "max": [
+    6.75,
+    3.0,
+    4.75
+   ]
+  },
+  "extra": [
+   {
+    "min": [
+     -7.0,
+     0.3,
+     5.1
+    ],
+    "max": [
+     8.8,
+     2.6,
+     6.7
+    ]
+   },
+   {
+    "min": [
+     7.2,
+     0.3,
+     -5.7
+    ],
+    "max": [
+     8.8,
+     2.6,
+     5.1
+    ]
+   },
+   {
+    "min": [
+     -10.95,
+     0.3,
+     -4.75
+    ],
+    "max": [
+     -7.25,
+     3.0,
+     4.75
+    ]
+   },
+   {
+    "min": [
+     -6.75,
+     0.3,
+     -8.35
+    ],
+    "max": [
+     -0.75,
+     3.0,
+     -5.25
+    ]
+   }
+  ]
+ },
+ "arena_floor_y": 0.0,
+ "garden_floor_y": -0.5,
+ "doors": [
+  {
+   "name": "door_s0_0",
+   "type": "shoji",
+   "node": "door_s0_0",
+   "position": [
+    -6.4955,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s0_0__frac_00",
+    "door_s0_0__frac_01",
+    "door_s0_0__frac_02",
+    "door_s0_0__frac_03",
+    "door_s0_0__frac_04",
+    "door_s0_0__frac_05",
+    "door_s0_0__frac_06",
+    "door_s0_0__frac_07",
+    "door_s0_0__frac_08",
+    "door_s0_0__frac_09",
+    "door_s0_0__frac_10",
+    "door_s0_0__frac_11",
+    "door_s0_0__frac_12",
+    "door_s0_0__frac_13",
+    "door_s0_0__frac_14",
+    "door_s0_0__frac_15",
+    "door_s0_0__frac_16",
+    "door_s0_0__frac_17",
+    "door_s0_0__frac_18",
+    "door_s0_0__frac_19",
+    "door_s0_0__frac_20",
+    "door_s0_0__frac_21",
+    "door_s0_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -6.4955,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s0_1",
+   "type": "shoji",
+   "node": "door_s0_1",
+   "position": [
+    -5.6675,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s0_1__frac_00",
+    "door_s0_1__frac_01",
+    "door_s0_1__frac_02",
+    "door_s0_1__frac_03",
+    "door_s0_1__frac_04",
+    "door_s0_1__frac_05",
+    "door_s0_1__frac_06",
+    "door_s0_1__frac_07",
+    "door_s0_1__frac_08",
+    "door_s0_1__frac_09",
+    "door_s0_1__frac_10",
+    "door_s0_1__frac_11",
+    "door_s0_1__frac_12",
+    "door_s0_1__frac_13",
+    "door_s0_1__frac_14",
+    "door_s0_1__frac_15",
+    "door_s0_1__frac_16",
+    "door_s0_1__frac_17",
+    "door_s0_1__frac_18",
+    "door_s0_1__frac_19",
+    "door_s0_1__frac_20",
+    "door_s0_1__frac_21",
+    "door_s0_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -5.6675,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s0_2",
+   "type": "shoji",
+   "node": "door_s0_2",
+   "position": [
+    -4.8325,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s0_2__frac_00",
+    "door_s0_2__frac_01",
+    "door_s0_2__frac_02",
+    "door_s0_2__frac_03",
+    "door_s0_2__frac_04",
+    "door_s0_2__frac_05",
+    "door_s0_2__frac_06",
+    "door_s0_2__frac_07",
+    "door_s0_2__frac_08",
+    "door_s0_2__frac_09",
+    "door_s0_2__frac_10",
+    "door_s0_2__frac_11",
+    "door_s0_2__frac_12",
+    "door_s0_2__frac_13",
+    "door_s0_2__frac_14",
+    "door_s0_2__frac_15",
+    "door_s0_2__frac_16",
+    "door_s0_2__frac_17",
+    "door_s0_2__frac_18",
+    "door_s0_2__frac_19",
+    "door_s0_2__frac_20",
+    "door_s0_2__frac_21",
+    "door_s0_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -4.8325,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s0_3",
+   "type": "shoji",
+   "node": "door_s0_3",
+   "position": [
+    -4.0045,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s0_3__frac_00",
+    "door_s0_3__frac_01",
+    "door_s0_3__frac_02",
+    "door_s0_3__frac_03",
+    "door_s0_3__frac_04",
+    "door_s0_3__frac_05",
+    "door_s0_3__frac_06",
+    "door_s0_3__frac_07",
+    "door_s0_3__frac_08",
+    "door_s0_3__frac_09",
+    "door_s0_3__frac_10",
+    "door_s0_3__frac_11",
+    "door_s0_3__frac_12",
+    "door_s0_3__frac_13",
+    "door_s0_3__frac_14",
+    "door_s0_3__frac_15",
+    "door_s0_3__frac_16",
+    "door_s0_3__frac_17",
+    "door_s0_3__frac_18",
+    "door_s0_3__frac_19",
+    "door_s0_3__frac_20",
+    "door_s0_3__frac_21",
+    "door_s0_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -4.0045,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s1_0",
+   "type": "shoji",
+   "node": "door_s1_0",
+   "position": [
+    -2.9955,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s1_0__frac_00",
+    "door_s1_0__frac_01",
+    "door_s1_0__frac_02",
+    "door_s1_0__frac_03",
+    "door_s1_0__frac_04",
+    "door_s1_0__frac_05",
+    "door_s1_0__frac_06",
+    "door_s1_0__frac_07",
+    "door_s1_0__frac_08",
+    "door_s1_0__frac_09",
+    "door_s1_0__frac_10",
+    "door_s1_0__frac_11",
+    "door_s1_0__frac_12",
+    "door_s1_0__frac_13",
+    "door_s1_0__frac_14",
+    "door_s1_0__frac_15",
+    "door_s1_0__frac_16",
+    "door_s1_0__frac_17",
+    "door_s1_0__frac_18",
+    "door_s1_0__frac_19",
+    "door_s1_0__frac_20",
+    "door_s1_0__frac_21",
+    "door_s1_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -2.9955,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s1_1",
+   "type": "shoji",
+   "node": "door_s1_1",
+   "position": [
+    -3.0025,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s1_1__frac_00",
+    "door_s1_1__frac_01",
+    "door_s1_1__frac_02",
+    "door_s1_1__frac_03",
+    "door_s1_1__frac_04",
+    "door_s1_1__frac_05",
+    "door_s1_1__frac_06",
+    "door_s1_1__frac_07",
+    "door_s1_1__frac_08",
+    "door_s1_1__frac_09",
+    "door_s1_1__frac_10",
+    "door_s1_1__frac_11",
+    "door_s1_1__frac_12",
+    "door_s1_1__frac_13",
+    "door_s1_1__frac_14",
+    "door_s1_1__frac_15",
+    "door_s1_1__frac_16",
+    "door_s1_1__frac_17",
+    "door_s1_1__frac_18",
+    "door_s1_1__frac_19",
+    "door_s1_1__frac_20",
+    "door_s1_1__frac_21",
+    "door_s1_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     -3.0025,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s1_2",
+   "type": "shoji",
+   "node": "door_s1_2",
+   "position": [
+    -0.4975,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s1_2__frac_00",
+    "door_s1_2__frac_01",
+    "door_s1_2__frac_02",
+    "door_s1_2__frac_03",
+    "door_s1_2__frac_04",
+    "door_s1_2__frac_05",
+    "door_s1_2__frac_06",
+    "door_s1_2__frac_07",
+    "door_s1_2__frac_08",
+    "door_s1_2__frac_09",
+    "door_s1_2__frac_10",
+    "door_s1_2__frac_11",
+    "door_s1_2__frac_12",
+    "door_s1_2__frac_13",
+    "door_s1_2__frac_14",
+    "door_s1_2__frac_15",
+    "door_s1_2__frac_16",
+    "door_s1_2__frac_17",
+    "door_s1_2__frac_18",
+    "door_s1_2__frac_19",
+    "door_s1_2__frac_20",
+    "door_s1_2__frac_21",
+    "door_s1_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     -0.4975,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s1_3",
+   "type": "shoji",
+   "node": "door_s1_3",
+   "position": [
+    -0.5045,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s1_3__frac_00",
+    "door_s1_3__frac_01",
+    "door_s1_3__frac_02",
+    "door_s1_3__frac_03",
+    "door_s1_3__frac_04",
+    "door_s1_3__frac_05",
+    "door_s1_3__frac_06",
+    "door_s1_3__frac_07",
+    "door_s1_3__frac_08",
+    "door_s1_3__frac_09",
+    "door_s1_3__frac_10",
+    "door_s1_3__frac_11",
+    "door_s1_3__frac_12",
+    "door_s1_3__frac_13",
+    "door_s1_3__frac_14",
+    "door_s1_3__frac_15",
+    "door_s1_3__frac_16",
+    "door_s1_3__frac_17",
+    "door_s1_3__frac_18",
+    "door_s1_3__frac_19",
+    "door_s1_3__frac_20",
+    "door_s1_3__frac_21",
+    "door_s1_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -0.5045,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s2_0",
+   "type": "shoji",
+   "node": "door_s2_0",
+   "position": [
+    0.5045,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s2_0__frac_00",
+    "door_s2_0__frac_01",
+    "door_s2_0__frac_02",
+    "door_s2_0__frac_03",
+    "door_s2_0__frac_04",
+    "door_s2_0__frac_05",
+    "door_s2_0__frac_06",
+    "door_s2_0__frac_07",
+    "door_s2_0__frac_08",
+    "door_s2_0__frac_09",
+    "door_s2_0__frac_10",
+    "door_s2_0__frac_11",
+    "door_s2_0__frac_12",
+    "door_s2_0__frac_13",
+    "door_s2_0__frac_14",
+    "door_s2_0__frac_15",
+    "door_s2_0__frac_16",
+    "door_s2_0__frac_17",
+    "door_s2_0__frac_18",
+    "door_s2_0__frac_19",
+    "door_s2_0__frac_20",
+    "door_s2_0__frac_21",
+    "door_s2_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     0.5045,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s2_1",
+   "type": "shoji",
+   "node": "door_s2_1",
+   "position": [
+    1.3325,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s2_1__frac_00",
+    "door_s2_1__frac_01",
+    "door_s2_1__frac_02",
+    "door_s2_1__frac_03",
+    "door_s2_1__frac_04",
+    "door_s2_1__frac_05",
+    "door_s2_1__frac_06",
+    "door_s2_1__frac_07",
+    "door_s2_1__frac_08",
+    "door_s2_1__frac_09",
+    "door_s2_1__frac_10",
+    "door_s2_1__frac_11",
+    "door_s2_1__frac_12",
+    "door_s2_1__frac_13",
+    "door_s2_1__frac_14",
+    "door_s2_1__frac_15",
+    "door_s2_1__frac_16",
+    "door_s2_1__frac_17",
+    "door_s2_1__frac_18",
+    "door_s2_1__frac_19",
+    "door_s2_1__frac_20",
+    "door_s2_1__frac_21",
+    "door_s2_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     1.3325,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s2_2",
+   "type": "shoji",
+   "node": "door_s2_2",
+   "position": [
+    3.0025,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s2_2__frac_00",
+    "door_s2_2__frac_01",
+    "door_s2_2__frac_02",
+    "door_s2_2__frac_03",
+    "door_s2_2__frac_04",
+    "door_s2_2__frac_05",
+    "door_s2_2__frac_06",
+    "door_s2_2__frac_07",
+    "door_s2_2__frac_08",
+    "door_s2_2__frac_09",
+    "door_s2_2__frac_10",
+    "door_s2_2__frac_11",
+    "door_s2_2__frac_12",
+    "door_s2_2__frac_13",
+    "door_s2_2__frac_14",
+    "door_s2_2__frac_15",
+    "door_s2_2__frac_16",
+    "door_s2_2__frac_17",
+    "door_s2_2__frac_18",
+    "door_s2_2__frac_19",
+    "door_s2_2__frac_20",
+    "door_s2_2__frac_21",
+    "door_s2_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     3.0025,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s2_3",
+   "type": "shoji",
+   "node": "door_s2_3",
+   "position": [
+    2.9955,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s2_3__frac_00",
+    "door_s2_3__frac_01",
+    "door_s2_3__frac_02",
+    "door_s2_3__frac_03",
+    "door_s2_3__frac_04",
+    "door_s2_3__frac_05",
+    "door_s2_3__frac_06",
+    "door_s2_3__frac_07",
+    "door_s2_3__frac_08",
+    "door_s2_3__frac_09",
+    "door_s2_3__frac_10",
+    "door_s2_3__frac_11",
+    "door_s2_3__frac_12",
+    "door_s2_3__frac_13",
+    "door_s2_3__frac_14",
+    "door_s2_3__frac_15",
+    "door_s2_3__frac_16",
+    "door_s2_3__frac_17",
+    "door_s2_3__frac_18",
+    "door_s2_3__frac_19",
+    "door_s2_3__frac_20",
+    "door_s2_3__frac_21",
+    "door_s2_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     2.9955,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s3_0",
+   "type": "shoji",
+   "node": "door_s3_0",
+   "position": [
+    4.0045,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s3_0__frac_00",
+    "door_s3_0__frac_01",
+    "door_s3_0__frac_02",
+    "door_s3_0__frac_03",
+    "door_s3_0__frac_04",
+    "door_s3_0__frac_05",
+    "door_s3_0__frac_06",
+    "door_s3_0__frac_07",
+    "door_s3_0__frac_08",
+    "door_s3_0__frac_09",
+    "door_s3_0__frac_10",
+    "door_s3_0__frac_11",
+    "door_s3_0__frac_12",
+    "door_s3_0__frac_13",
+    "door_s3_0__frac_14",
+    "door_s3_0__frac_15",
+    "door_s3_0__frac_16",
+    "door_s3_0__frac_17",
+    "door_s3_0__frac_18",
+    "door_s3_0__frac_19",
+    "door_s3_0__frac_20",
+    "door_s3_0__frac_21",
+    "door_s3_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     4.0045,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s3_1",
+   "type": "shoji",
+   "node": "door_s3_1",
+   "position": [
+    4.8325,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s3_1__frac_00",
+    "door_s3_1__frac_01",
+    "door_s3_1__frac_02",
+    "door_s3_1__frac_03",
+    "door_s3_1__frac_04",
+    "door_s3_1__frac_05",
+    "door_s3_1__frac_06",
+    "door_s3_1__frac_07",
+    "door_s3_1__frac_08",
+    "door_s3_1__frac_09",
+    "door_s3_1__frac_10",
+    "door_s3_1__frac_11",
+    "door_s3_1__frac_12",
+    "door_s3_1__frac_13",
+    "door_s3_1__frac_14",
+    "door_s3_1__frac_15",
+    "door_s3_1__frac_16",
+    "door_s3_1__frac_17",
+    "door_s3_1__frac_18",
+    "door_s3_1__frac_19",
+    "door_s3_1__frac_20",
+    "door_s3_1__frac_21",
+    "door_s3_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     4.8325,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s3_2",
+   "type": "shoji",
+   "node": "door_s3_2",
+   "position": [
+    5.6675,
+    0.0,
+    4.978
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.835,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s3_2__frac_00",
+    "door_s3_2__frac_01",
+    "door_s3_2__frac_02",
+    "door_s3_2__frac_03",
+    "door_s3_2__frac_04",
+    "door_s3_2__frac_05",
+    "door_s3_2__frac_06",
+    "door_s3_2__frac_07",
+    "door_s3_2__frac_08",
+    "door_s3_2__frac_09",
+    "door_s3_2__frac_10",
+    "door_s3_2__frac_11",
+    "door_s3_2__frac_12",
+    "door_s3_2__frac_13",
+    "door_s3_2__frac_14",
+    "door_s3_2__frac_15",
+    "door_s3_2__frac_16",
+    "door_s3_2__frac_17",
+    "door_s3_2__frac_18",
+    "door_s3_2__frac_19",
+    "door_s3_2__frac_20",
+    "door_s3_2__frac_21",
+    "door_s3_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     5.6675,
+     1.0,
+     4.978
+    ],
+    "half_extents": [
+     0.4175,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_s3_3",
+   "type": "shoji",
+   "node": "door_s3_3",
+   "position": [
+    6.4955,
+    0.0,
+    5.022
+   ],
+   "yaw_deg": 180.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "size": [
+    0.849,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_s3_3__frac_00",
+    "door_s3_3__frac_01",
+    "door_s3_3__frac_02",
+    "door_s3_3__frac_03",
+    "door_s3_3__frac_04",
+    "door_s3_3__frac_05",
+    "door_s3_3__frac_06",
+    "door_s3_3__frac_07",
+    "door_s3_3__frac_08",
+    "door_s3_3__frac_09",
+    "door_s3_3__frac_10",
+    "door_s3_3__frac_11",
+    "door_s3_3__frac_12",
+    "door_s3_3__frac_13",
+    "door_s3_3__frac_14",
+    "door_s3_3__frac_15",
+    "door_s3_3__frac_16",
+    "door_s3_3__frac_17",
+    "door_s3_3__frac_18",
+    "door_s3_3__frac_19",
+    "door_s3_3__frac_20",
+    "door_s3_3__frac_21",
+    "door_s3_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     6.4955,
+     1.0,
+     5.022
+    ],
+    "half_extents": [
+     0.4245,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": 180.0
+   }
+  },
+  {
+   "name": "door_e0_0",
+   "type": "shoji",
+   "node": "door_e0_0",
+   "position": [
+    7.022,
+    0.0,
+    4.5163
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e0_0__frac_00",
+    "door_e0_0__frac_01",
+    "door_e0_0__frac_02",
+    "door_e0_0__frac_03",
+    "door_e0_0__frac_04",
+    "door_e0_0__frac_05",
+    "door_e0_0__frac_06",
+    "door_e0_0__frac_07",
+    "door_e0_0__frac_08",
+    "door_e0_0__frac_09",
+    "door_e0_0__frac_10",
+    "door_e0_0__frac_11",
+    "door_e0_0__frac_12",
+    "door_e0_0__frac_13",
+    "door_e0_0__frac_14",
+    "door_e0_0__frac_15",
+    "door_e0_0__frac_16",
+    "door_e0_0__frac_17",
+    "door_e0_0__frac_18",
+    "door_e0_0__frac_19",
+    "door_e0_0__frac_20",
+    "door_e0_0__frac_21",
+    "door_e0_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     4.5163
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e0_1",
+   "type": "shoji",
+   "node": "door_e0_1",
+   "position": [
+    6.978,
+    0.0,
+    3.73
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e0_1__frac_00",
+    "door_e0_1__frac_01",
+    "door_e0_1__frac_02",
+    "door_e0_1__frac_03",
+    "door_e0_1__frac_04",
+    "door_e0_1__frac_05",
+    "door_e0_1__frac_06",
+    "door_e0_1__frac_07",
+    "door_e0_1__frac_08",
+    "door_e0_1__frac_09",
+    "door_e0_1__frac_10",
+    "door_e0_1__frac_11",
+    "door_e0_1__frac_12",
+    "door_e0_1__frac_13",
+    "door_e0_1__frac_14",
+    "door_e0_1__frac_15",
+    "door_e0_1__frac_16",
+    "door_e0_1__frac_17",
+    "door_e0_1__frac_18",
+    "door_e0_1__frac_19",
+    "door_e0_1__frac_20",
+    "door_e0_1__frac_21",
+    "door_e0_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     3.73
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e0_2",
+   "type": "shoji",
+   "node": "door_e0_2",
+   "position": [
+    6.978,
+    0.0,
+    2.9367
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e0_2__frac_00",
+    "door_e0_2__frac_01",
+    "door_e0_2__frac_02",
+    "door_e0_2__frac_03",
+    "door_e0_2__frac_04",
+    "door_e0_2__frac_05",
+    "door_e0_2__frac_06",
+    "door_e0_2__frac_07",
+    "door_e0_2__frac_08",
+    "door_e0_2__frac_09",
+    "door_e0_2__frac_10",
+    "door_e0_2__frac_11",
+    "door_e0_2__frac_12",
+    "door_e0_2__frac_13",
+    "door_e0_2__frac_14",
+    "door_e0_2__frac_15",
+    "door_e0_2__frac_16",
+    "door_e0_2__frac_17",
+    "door_e0_2__frac_18",
+    "door_e0_2__frac_19",
+    "door_e0_2__frac_20",
+    "door_e0_2__frac_21",
+    "door_e0_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     2.9367
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e0_3",
+   "type": "shoji",
+   "node": "door_e0_3",
+   "position": [
+    7.022,
+    0.0,
+    2.1503
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e0_3__frac_00",
+    "door_e0_3__frac_01",
+    "door_e0_3__frac_02",
+    "door_e0_3__frac_03",
+    "door_e0_3__frac_04",
+    "door_e0_3__frac_05",
+    "door_e0_3__frac_06",
+    "door_e0_3__frac_07",
+    "door_e0_3__frac_08",
+    "door_e0_3__frac_09",
+    "door_e0_3__frac_10",
+    "door_e0_3__frac_11",
+    "door_e0_3__frac_12",
+    "door_e0_3__frac_13",
+    "door_e0_3__frac_14",
+    "door_e0_3__frac_15",
+    "door_e0_3__frac_16",
+    "door_e0_3__frac_17",
+    "door_e0_3__frac_18",
+    "door_e0_3__frac_19",
+    "door_e0_3__frac_20",
+    "door_e0_3__frac_21",
+    "door_e0_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     2.1503
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e1_0",
+   "type": "shoji",
+   "node": "door_e1_0",
+   "position": [
+    7.022,
+    0.0,
+    1.183
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e1_0__frac_00",
+    "door_e1_0__frac_01",
+    "door_e1_0__frac_02",
+    "door_e1_0__frac_03",
+    "door_e1_0__frac_04",
+    "door_e1_0__frac_05",
+    "door_e1_0__frac_06",
+    "door_e1_0__frac_07",
+    "door_e1_0__frac_08",
+    "door_e1_0__frac_09",
+    "door_e1_0__frac_10",
+    "door_e1_0__frac_11",
+    "door_e1_0__frac_12",
+    "door_e1_0__frac_13",
+    "door_e1_0__frac_14",
+    "door_e1_0__frac_15",
+    "door_e1_0__frac_16",
+    "door_e1_0__frac_17",
+    "door_e1_0__frac_18",
+    "door_e1_0__frac_19",
+    "door_e1_0__frac_20",
+    "door_e1_0__frac_21",
+    "door_e1_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     1.183
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e1_1",
+   "type": "shoji",
+   "node": "door_e1_1",
+   "position": [
+    6.978,
+    0.0,
+    1.19
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e1_1__frac_00",
+    "door_e1_1__frac_01",
+    "door_e1_1__frac_02",
+    "door_e1_1__frac_03",
+    "door_e1_1__frac_04",
+    "door_e1_1__frac_05",
+    "door_e1_1__frac_06",
+    "door_e1_1__frac_07",
+    "door_e1_1__frac_08",
+    "door_e1_1__frac_09",
+    "door_e1_1__frac_10",
+    "door_e1_1__frac_11",
+    "door_e1_1__frac_12",
+    "door_e1_1__frac_13",
+    "door_e1_1__frac_14",
+    "door_e1_1__frac_15",
+    "door_e1_1__frac_16",
+    "door_e1_1__frac_17",
+    "door_e1_1__frac_18",
+    "door_e1_1__frac_19",
+    "door_e1_1__frac_20",
+    "door_e1_1__frac_21",
+    "door_e1_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     1.19
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e1_2",
+   "type": "shoji",
+   "node": "door_e1_2",
+   "position": [
+    6.978,
+    0.0,
+    -1.19
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e1_2__frac_00",
+    "door_e1_2__frac_01",
+    "door_e1_2__frac_02",
+    "door_e1_2__frac_03",
+    "door_e1_2__frac_04",
+    "door_e1_2__frac_05",
+    "door_e1_2__frac_06",
+    "door_e1_2__frac_07",
+    "door_e1_2__frac_08",
+    "door_e1_2__frac_09",
+    "door_e1_2__frac_10",
+    "door_e1_2__frac_11",
+    "door_e1_2__frac_12",
+    "door_e1_2__frac_13",
+    "door_e1_2__frac_14",
+    "door_e1_2__frac_15",
+    "door_e1_2__frac_16",
+    "door_e1_2__frac_17",
+    "door_e1_2__frac_18",
+    "door_e1_2__frac_19",
+    "door_e1_2__frac_20",
+    "door_e1_2__frac_21",
+    "door_e1_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     -1.19
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e1_3",
+   "type": "shoji",
+   "node": "door_e1_3",
+   "position": [
+    7.022,
+    0.0,
+    -1.183
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e1_3__frac_00",
+    "door_e1_3__frac_01",
+    "door_e1_3__frac_02",
+    "door_e1_3__frac_03",
+    "door_e1_3__frac_04",
+    "door_e1_3__frac_05",
+    "door_e1_3__frac_06",
+    "door_e1_3__frac_07",
+    "door_e1_3__frac_08",
+    "door_e1_3__frac_09",
+    "door_e1_3__frac_10",
+    "door_e1_3__frac_11",
+    "door_e1_3__frac_12",
+    "door_e1_3__frac_13",
+    "door_e1_3__frac_14",
+    "door_e1_3__frac_15",
+    "door_e1_3__frac_16",
+    "door_e1_3__frac_17",
+    "door_e1_3__frac_18",
+    "door_e1_3__frac_19",
+    "door_e1_3__frac_20",
+    "door_e1_3__frac_21",
+    "door_e1_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     -1.183
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e2_0",
+   "type": "shoji",
+   "node": "door_e2_0",
+   "position": [
+    7.022,
+    0.0,
+    -2.1503
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e2_0__frac_00",
+    "door_e2_0__frac_01",
+    "door_e2_0__frac_02",
+    "door_e2_0__frac_03",
+    "door_e2_0__frac_04",
+    "door_e2_0__frac_05",
+    "door_e2_0__frac_06",
+    "door_e2_0__frac_07",
+    "door_e2_0__frac_08",
+    "door_e2_0__frac_09",
+    "door_e2_0__frac_10",
+    "door_e2_0__frac_11",
+    "door_e2_0__frac_12",
+    "door_e2_0__frac_13",
+    "door_e2_0__frac_14",
+    "door_e2_0__frac_15",
+    "door_e2_0__frac_16",
+    "door_e2_0__frac_17",
+    "door_e2_0__frac_18",
+    "door_e2_0__frac_19",
+    "door_e2_0__frac_20",
+    "door_e2_0__frac_21",
+    "door_e2_0__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     -2.1503
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e2_1",
+   "type": "shoji",
+   "node": "door_e2_1",
+   "position": [
+    6.978,
+    0.0,
+    -2.9367
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e2_1__frac_00",
+    "door_e2_1__frac_01",
+    "door_e2_1__frac_02",
+    "door_e2_1__frac_03",
+    "door_e2_1__frac_04",
+    "door_e2_1__frac_05",
+    "door_e2_1__frac_06",
+    "door_e2_1__frac_07",
+    "door_e2_1__frac_08",
+    "door_e2_1__frac_09",
+    "door_e2_1__frac_10",
+    "door_e2_1__frac_11",
+    "door_e2_1__frac_12",
+    "door_e2_1__frac_13",
+    "door_e2_1__frac_14",
+    "door_e2_1__frac_15",
+    "door_e2_1__frac_16",
+    "door_e2_1__frac_17",
+    "door_e2_1__frac_18",
+    "door_e2_1__frac_19",
+    "door_e2_1__frac_20",
+    "door_e2_1__frac_21",
+    "door_e2_1__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     -2.9367
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e2_2",
+   "type": "shoji",
+   "node": "door_e2_2",
+   "position": [
+    6.978,
+    0.0,
+    -3.73
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.793,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e2_2__frac_00",
+    "door_e2_2__frac_01",
+    "door_e2_2__frac_02",
+    "door_e2_2__frac_03",
+    "door_e2_2__frac_04",
+    "door_e2_2__frac_05",
+    "door_e2_2__frac_06",
+    "door_e2_2__frac_07",
+    "door_e2_2__frac_08",
+    "door_e2_2__frac_09",
+    "door_e2_2__frac_10",
+    "door_e2_2__frac_11",
+    "door_e2_2__frac_12",
+    "door_e2_2__frac_13",
+    "door_e2_2__frac_14",
+    "door_e2_2__frac_15",
+    "door_e2_2__frac_16",
+    "door_e2_2__frac_17",
+    "door_e2_2__frac_18",
+    "door_e2_2__frac_19",
+    "door_e2_2__frac_20",
+    "door_e2_2__frac_21",
+    "door_e2_2__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     6.978,
+     1.0,
+     -3.73
+    ],
+    "half_extents": [
+     0.3967,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_e2_3",
+   "type": "shoji",
+   "node": "door_e2_3",
+   "position": [
+    7.022,
+    0.0,
+    -4.5163
+   ],
+   "yaw_deg": -90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.807,
+    2.0,
+    0.034
+   ],
+   "fracture_nodes": [
+    "door_e2_3__frac_00",
+    "door_e2_3__frac_01",
+    "door_e2_3__frac_02",
+    "door_e2_3__frac_03",
+    "door_e2_3__frac_04",
+    "door_e2_3__frac_05",
+    "door_e2_3__frac_06",
+    "door_e2_3__frac_07",
+    "door_e2_3__frac_08",
+    "door_e2_3__frac_09",
+    "door_e2_3__frac_10",
+    "door_e2_3__frac_11",
+    "door_e2_3__frac_12",
+    "door_e2_3__frac_13",
+    "door_e2_3__frac_14",
+    "door_e2_3__frac_15",
+    "door_e2_3__frac_16",
+    "door_e2_3__frac_17",
+    "door_e2_3__frac_18",
+    "door_e2_3__frac_19",
+    "door_e2_3__frac_20",
+    "door_e2_3__frac_21",
+    "door_e2_3__frac_22"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     7.022,
+     1.0,
+     -4.5163
+    ],
+    "half_extents": [
+     0.4037,
+     1.0,
+     0.017
+    ],
+    "yaw_deg": -90.0
+   }
+  },
+  {
+   "name": "door_w1_0",
+   "type": "fusuma",
+   "node": "door_w1_0",
+   "position": [
+    -6.978,
+    0.0,
+    3.383
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.874,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w1_0__frac_00",
+    "door_w1_0__frac_01",
+    "door_w1_0__frac_02",
+    "door_w1_0__frac_03",
+    "door_w1_0__frac_04",
+    "door_w1_0__frac_05",
+    "door_w1_0__frac_06",
+    "door_w1_0__frac_07",
+    "door_w1_0__frac_08",
+    "door_w1_0__frac_09",
+    "door_w1_0__frac_10",
+    "door_w1_0__frac_11",
+    "door_w1_0__frac_12",
+    "door_w1_0__frac_13",
+    "door_w1_0__frac_14",
+    "door_w1_0__frac_15",
+    "door_w1_0__frac_16",
+    "door_w1_0__frac_17",
+    "door_w1_0__frac_18",
+    "door_w1_0__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -6.978,
+     1.0,
+     3.383
+    ],
+    "half_extents": [
+     0.437,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w1_1",
+   "type": "fusuma",
+   "node": "door_w1_1",
+   "position": [
+    -7.022,
+    0.0,
+    2.53
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.86,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w1_1__frac_00",
+    "door_w1_1__frac_01",
+    "door_w1_1__frac_02",
+    "door_w1_1__frac_03",
+    "door_w1_1__frac_04",
+    "door_w1_1__frac_05",
+    "door_w1_1__frac_06",
+    "door_w1_1__frac_07",
+    "door_w1_1__frac_08",
+    "door_w1_1__frac_09",
+    "door_w1_1__frac_10",
+    "door_w1_1__frac_11",
+    "door_w1_1__frac_12",
+    "door_w1_1__frac_13",
+    "door_w1_1__frac_14",
+    "door_w1_1__frac_15",
+    "door_w1_1__frac_16",
+    "door_w1_1__frac_17",
+    "door_w1_1__frac_18",
+    "door_w1_1__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -7.022,
+     1.0,
+     2.53
+    ],
+    "half_extents": [
+     0.43,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w1_2",
+   "type": "fusuma",
+   "node": "door_w1_2",
+   "position": [
+    -7.022,
+    0.0,
+    1.67
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.86,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w1_2__frac_00",
+    "door_w1_2__frac_01",
+    "door_w1_2__frac_02",
+    "door_w1_2__frac_03",
+    "door_w1_2__frac_04",
+    "door_w1_2__frac_05",
+    "door_w1_2__frac_06",
+    "door_w1_2__frac_07",
+    "door_w1_2__frac_08",
+    "door_w1_2__frac_09",
+    "door_w1_2__frac_10",
+    "door_w1_2__frac_11",
+    "door_w1_2__frac_12",
+    "door_w1_2__frac_13",
+    "door_w1_2__frac_14",
+    "door_w1_2__frac_15",
+    "door_w1_2__frac_16",
+    "door_w1_2__frac_17",
+    "door_w1_2__frac_18",
+    "door_w1_2__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -7.022,
+     1.0,
+     1.67
+    ],
+    "half_extents": [
+     0.43,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w1_3",
+   "type": "fusuma",
+   "node": "door_w1_3",
+   "position": [
+    -6.978,
+    0.0,
+    0.817
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.874,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w1_3__frac_00",
+    "door_w1_3__frac_01",
+    "door_w1_3__frac_02",
+    "door_w1_3__frac_03",
+    "door_w1_3__frac_04",
+    "door_w1_3__frac_05",
+    "door_w1_3__frac_06",
+    "door_w1_3__frac_07",
+    "door_w1_3__frac_08",
+    "door_w1_3__frac_09",
+    "door_w1_3__frac_10",
+    "door_w1_3__frac_11",
+    "door_w1_3__frac_12",
+    "door_w1_3__frac_13",
+    "door_w1_3__frac_14",
+    "door_w1_3__frac_15",
+    "door_w1_3__frac_16",
+    "door_w1_3__frac_17",
+    "door_w1_3__frac_18",
+    "door_w1_3__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -6.978,
+     1.0,
+     0.817
+    ],
+    "half_extents": [
+     0.437,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w3_0",
+   "type": "fusuma",
+   "node": "door_w3_0",
+   "position": [
+    -6.978,
+    0.0,
+    -1.517
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.874,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w3_0__frac_00",
+    "door_w3_0__frac_01",
+    "door_w3_0__frac_02",
+    "door_w3_0__frac_03",
+    "door_w3_0__frac_04",
+    "door_w3_0__frac_05",
+    "door_w3_0__frac_06",
+    "door_w3_0__frac_07",
+    "door_w3_0__frac_08",
+    "door_w3_0__frac_09",
+    "door_w3_0__frac_10",
+    "door_w3_0__frac_11",
+    "door_w3_0__frac_12",
+    "door_w3_0__frac_13",
+    "door_w3_0__frac_14",
+    "door_w3_0__frac_15",
+    "door_w3_0__frac_16",
+    "door_w3_0__frac_17",
+    "door_w3_0__frac_18",
+    "door_w3_0__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -6.978,
+     1.0,
+     -1.517
+    ],
+    "half_extents": [
+     0.437,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w3_1",
+   "type": "fusuma",
+   "node": "door_w3_1",
+   "position": [
+    -7.022,
+    0.0,
+    -1.51
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.86,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w3_1__frac_00",
+    "door_w3_1__frac_01",
+    "door_w3_1__frac_02",
+    "door_w3_1__frac_03",
+    "door_w3_1__frac_04",
+    "door_w3_1__frac_05",
+    "door_w3_1__frac_06",
+    "door_w3_1__frac_07",
+    "door_w3_1__frac_08",
+    "door_w3_1__frac_09",
+    "door_w3_1__frac_10",
+    "door_w3_1__frac_11",
+    "door_w3_1__frac_12",
+    "door_w3_1__frac_13",
+    "door_w3_1__frac_14",
+    "door_w3_1__frac_15",
+    "door_w3_1__frac_16",
+    "door_w3_1__frac_17",
+    "door_w3_1__frac_18",
+    "door_w3_1__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     -7.022,
+     1.0,
+     -1.51
+    ],
+    "half_extents": [
+     0.43,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w3_2",
+   "type": "fusuma",
+   "node": "door_w3_2",
+   "position": [
+    -7.022,
+    0.0,
+    -4.09
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.86,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w3_2__frac_00",
+    "door_w3_2__frac_01",
+    "door_w3_2__frac_02",
+    "door_w3_2__frac_03",
+    "door_w3_2__frac_04",
+    "door_w3_2__frac_05",
+    "door_w3_2__frac_06",
+    "door_w3_2__frac_07",
+    "door_w3_2__frac_08",
+    "door_w3_2__frac_09",
+    "door_w3_2__frac_10",
+    "door_w3_2__frac_11",
+    "door_w3_2__frac_12",
+    "door_w3_2__frac_13",
+    "door_w3_2__frac_14",
+    "door_w3_2__frac_15",
+    "door_w3_2__frac_16",
+    "door_w3_2__frac_17",
+    "door_w3_2__frac_18",
+    "door_w3_2__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     -7.022,
+     1.0,
+     -4.09
+    ],
+    "half_extents": [
+     0.43,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_w3_3",
+   "type": "fusuma",
+   "node": "door_w3_3",
+   "position": [
+    -6.978,
+    0.0,
+    -4.083
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    0.874,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_w3_3__frac_00",
+    "door_w3_3__frac_01",
+    "door_w3_3__frac_02",
+    "door_w3_3__frac_03",
+    "door_w3_3__frac_04",
+    "door_w3_3__frac_05",
+    "door_w3_3__frac_06",
+    "door_w3_3__frac_07",
+    "door_w3_3__frac_08",
+    "door_w3_3__frac_09",
+    "door_w3_3__frac_10",
+    "door_w3_3__frac_11",
+    "door_w3_3__frac_12",
+    "door_w3_3__frac_13",
+    "door_w3_3__frac_14",
+    "door_w3_3__frac_15",
+    "door_w3_3__frac_16",
+    "door_w3_3__frac_17",
+    "door_w3_3__frac_18",
+    "door_w3_3__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -6.978,
+     1.0,
+     -4.083
+    ],
+    "half_extents": [
+     0.437,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 90.0
+   }
+  },
+  {
+   "name": "door_n1_0",
+   "type": "fusuma",
+   "node": "door_n1_0",
+   "position": [
+    -5.1955,
+    0.0,
+    -4.978
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.949,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_n1_0__frac_00",
+    "door_n1_0__frac_01",
+    "door_n1_0__frac_02",
+    "door_n1_0__frac_03",
+    "door_n1_0__frac_04",
+    "door_n1_0__frac_05",
+    "door_n1_0__frac_06",
+    "door_n1_0__frac_07",
+    "door_n1_0__frac_08",
+    "door_n1_0__frac_09",
+    "door_n1_0__frac_10",
+    "door_n1_0__frac_11",
+    "door_n1_0__frac_12",
+    "door_n1_0__frac_13",
+    "door_n1_0__frac_14",
+    "door_n1_0__frac_15",
+    "door_n1_0__frac_16",
+    "door_n1_0__frac_17",
+    "door_n1_0__frac_18",
+    "door_n1_0__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -5.1955,
+     1.0,
+     -4.978
+    ],
+    "half_extents": [
+     0.4745,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 0.0
+   }
+  },
+  {
+   "name": "door_n1_1",
+   "type": "fusuma",
+   "node": "door_n1_1",
+   "position": [
+    -4.2675,
+    0.0,
+    -5.022
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.935,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_n1_1__frac_00",
+    "door_n1_1__frac_01",
+    "door_n1_1__frac_02",
+    "door_n1_1__frac_03",
+    "door_n1_1__frac_04",
+    "door_n1_1__frac_05",
+    "door_n1_1__frac_06",
+    "door_n1_1__frac_07",
+    "door_n1_1__frac_08",
+    "door_n1_1__frac_09",
+    "door_n1_1__frac_10",
+    "door_n1_1__frac_11",
+    "door_n1_1__frac_12",
+    "door_n1_1__frac_13",
+    "door_n1_1__frac_14",
+    "door_n1_1__frac_15",
+    "door_n1_1__frac_16",
+    "door_n1_1__frac_17",
+    "door_n1_1__frac_18",
+    "door_n1_1__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -4.2675,
+     1.0,
+     -5.022
+    ],
+    "half_extents": [
+     0.4675,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 0.0
+   }
+  },
+  {
+   "name": "door_n1_2",
+   "type": "fusuma",
+   "node": "door_n1_2",
+   "position": [
+    -2.3975,
+    0.0,
+    -5.022
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.935,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_n1_2__frac_00",
+    "door_n1_2__frac_01",
+    "door_n1_2__frac_02",
+    "door_n1_2__frac_03",
+    "door_n1_2__frac_04",
+    "door_n1_2__frac_05",
+    "door_n1_2__frac_06",
+    "door_n1_2__frac_07",
+    "door_n1_2__frac_08",
+    "door_n1_2__frac_09",
+    "door_n1_2__frac_10",
+    "door_n1_2__frac_11",
+    "door_n1_2__frac_12",
+    "door_n1_2__frac_13",
+    "door_n1_2__frac_14",
+    "door_n1_2__frac_15",
+    "door_n1_2__frac_16",
+    "door_n1_2__frac_17",
+    "door_n1_2__frac_18",
+    "door_n1_2__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": true,
+   "collision": {
+    "center": [
+     -2.3975,
+     1.0,
+     -5.022
+    ],
+    "half_extents": [
+     0.4675,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 0.0
+   }
+  },
+  {
+   "name": "door_n1_3",
+   "type": "fusuma",
+   "node": "door_n1_3",
+   "position": [
+    -2.4045,
+    0.0,
+    -4.978
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.949,
+    2.0,
+    0.04
+   ],
+   "fracture_nodes": [
+    "door_n1_3__frac_00",
+    "door_n1_3__frac_01",
+    "door_n1_3__frac_02",
+    "door_n1_3__frac_03",
+    "door_n1_3__frac_04",
+    "door_n1_3__frac_05",
+    "door_n1_3__frac_06",
+    "door_n1_3__frac_07",
+    "door_n1_3__frac_08",
+    "door_n1_3__frac_09",
+    "door_n1_3__frac_10",
+    "door_n1_3__frac_11",
+    "door_n1_3__frac_12",
+    "door_n1_3__frac_13",
+    "door_n1_3__frac_14",
+    "door_n1_3__frac_15",
+    "door_n1_3__frac_16",
+    "door_n1_3__frac_17",
+    "door_n1_3__frac_18",
+    "door_n1_3__frac_19"
+   ],
+   "lightmap": "lightmap_doors.png",
+   "initially_slid_open": false,
+   "collision": {
+    "center": [
+     -2.4045,
+     1.0,
+     -4.978
+    ],
+    "half_extents": [
+     0.4745,
+     1.0,
+     0.02
+    ],
+    "yaw_deg": 0.0
+   }
+  }
+ ],
+ "props": [
+  {
+   "name": "andon_0",
+   "type": "andon",
+   "node": "andon_0",
+   "position": [
+    -6.45,
+    0.0,
+    4.45
+   ],
+   "yaw_deg": -8.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.069756,
+    0.0,
+    0.997564
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_0__frac_00",
+    "andon_0__frac_01",
+    "andon_0__frac_02",
+    "andon_0__frac_03",
+    "andon_0__frac_04",
+    "andon_0__frac_05",
+    "andon_0__frac_06",
+    "andon_0__frac_07",
+    "andon_0__frac_08",
+    "andon_0__frac_09",
+    "andon_0__frac_10",
+    "andon_0__frac_11",
+    "andon_0__frac_12",
+    "andon_0__frac_13",
+    "andon_0__frac_14",
+    "andon_0__frac_15",
+    "andon_0__frac_16",
+    "andon_0__frac_17",
+    "andon_0__frac_18",
+    "andon_0__frac_19",
+    "andon_0__frac_20",
+    "andon_0__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -6.45,
+     0.39,
+     4.45
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": -8.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_1",
+   "type": "andon",
+   "node": "andon_1",
+   "position": [
+    6.45,
+    0.0,
+    4.45
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_1__frac_00",
+    "andon_1__frac_01",
+    "andon_1__frac_02",
+    "andon_1__frac_03",
+    "andon_1__frac_04",
+    "andon_1__frac_05",
+    "andon_1__frac_06",
+    "andon_1__frac_07",
+    "andon_1__frac_08",
+    "andon_1__frac_09",
+    "andon_1__frac_10",
+    "andon_1__frac_11",
+    "andon_1__frac_12",
+    "andon_1__frac_13",
+    "andon_1__frac_14",
+    "andon_1__frac_15",
+    "andon_1__frac_16",
+    "andon_1__frac_17",
+    "andon_1__frac_18",
+    "andon_1__frac_19",
+    "andon_1__frac_20",
+    "andon_1__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     6.45,
+     0.39,
+     4.45
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_2",
+   "type": "andon",
+   "node": "andon_2",
+   "position": [
+    6.45,
+    0.0,
+    -4.35
+   ],
+   "yaw_deg": 8.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.069756,
+    0.0,
+    0.997564
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_2__frac_00",
+    "andon_2__frac_01",
+    "andon_2__frac_02",
+    "andon_2__frac_03",
+    "andon_2__frac_04",
+    "andon_2__frac_05",
+    "andon_2__frac_06",
+    "andon_2__frac_07",
+    "andon_2__frac_08",
+    "andon_2__frac_09",
+    "andon_2__frac_10",
+    "andon_2__frac_11",
+    "andon_2__frac_12",
+    "andon_2__frac_13",
+    "andon_2__frac_14",
+    "andon_2__frac_15",
+    "andon_2__frac_16",
+    "andon_2__frac_17",
+    "andon_2__frac_18",
+    "andon_2__frac_19",
+    "andon_2__frac_20",
+    "andon_2__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     6.45,
+     0.39,
+     -4.35
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": 8.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_3",
+   "type": "andon",
+   "node": "andon_3",
+   "position": [
+    -1.3,
+    0.0,
+    -4.55
+   ],
+   "yaw_deg": -8.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.069756,
+    0.0,
+    0.997564
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_3__frac_00",
+    "andon_3__frac_01",
+    "andon_3__frac_02",
+    "andon_3__frac_03",
+    "andon_3__frac_04",
+    "andon_3__frac_05",
+    "andon_3__frac_06",
+    "andon_3__frac_07",
+    "andon_3__frac_08",
+    "andon_3__frac_09",
+    "andon_3__frac_10",
+    "andon_3__frac_11",
+    "andon_3__frac_12",
+    "andon_3__frac_13",
+    "andon_3__frac_14",
+    "andon_3__frac_15",
+    "andon_3__frac_16",
+    "andon_3__frac_17",
+    "andon_3__frac_18",
+    "andon_3__frac_19",
+    "andon_3__frac_20",
+    "andon_3__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -1.3,
+     0.39,
+     -4.55
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": -8.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_4",
+   "type": "andon",
+   "node": "andon_4",
+   "position": [
+    -10.6,
+    0.0,
+    -4.4
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_4__frac_00",
+    "andon_4__frac_01",
+    "andon_4__frac_02",
+    "andon_4__frac_03",
+    "andon_4__frac_04",
+    "andon_4__frac_05",
+    "andon_4__frac_06",
+    "andon_4__frac_07",
+    "andon_4__frac_08",
+    "andon_4__frac_09",
+    "andon_4__frac_10",
+    "andon_4__frac_11",
+    "andon_4__frac_12",
+    "andon_4__frac_13",
+    "andon_4__frac_14",
+    "andon_4__frac_15",
+    "andon_4__frac_16",
+    "andon_4__frac_17",
+    "andon_4__frac_18",
+    "andon_4__frac_19",
+    "andon_4__frac_20",
+    "andon_4__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -10.6,
+     0.39,
+     -4.4
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_5",
+   "type": "andon",
+   "node": "andon_5",
+   "position": [
+    -10.6,
+    0.0,
+    4.4
+   ],
+   "yaw_deg": 8.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.069756,
+    0.0,
+    0.997564
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_5__frac_00",
+    "andon_5__frac_01",
+    "andon_5__frac_02",
+    "andon_5__frac_03",
+    "andon_5__frac_04",
+    "andon_5__frac_05",
+    "andon_5__frac_06",
+    "andon_5__frac_07",
+    "andon_5__frac_08",
+    "andon_5__frac_09",
+    "andon_5__frac_10",
+    "andon_5__frac_11",
+    "andon_5__frac_12",
+    "andon_5__frac_13",
+    "andon_5__frac_14",
+    "andon_5__frac_15",
+    "andon_5__frac_16",
+    "andon_5__frac_17",
+    "andon_5__frac_18",
+    "andon_5__frac_19",
+    "andon_5__frac_20",
+    "andon_5__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -10.6,
+     0.39,
+     4.4
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": 8.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_6",
+   "type": "andon",
+   "node": "andon_6",
+   "position": [
+    -1.05,
+    0.0,
+    -8.05
+   ],
+   "yaw_deg": -8.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.069756,
+    0.0,
+    0.997564
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_6__frac_00",
+    "andon_6__frac_01",
+    "andon_6__frac_02",
+    "andon_6__frac_03",
+    "andon_6__frac_04",
+    "andon_6__frac_05",
+    "andon_6__frac_06",
+    "andon_6__frac_07",
+    "andon_6__frac_08",
+    "andon_6__frac_09",
+    "andon_6__frac_10",
+    "andon_6__frac_11",
+    "andon_6__frac_12",
+    "andon_6__frac_13",
+    "andon_6__frac_14",
+    "andon_6__frac_15",
+    "andon_6__frac_16",
+    "andon_6__frac_17",
+    "andon_6__frac_18",
+    "andon_6__frac_19",
+    "andon_6__frac_20",
+    "andon_6__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -1.05,
+     0.39,
+     -8.05
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": -8.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "andon_7",
+   "type": "andon",
+   "node": "andon_7",
+   "position": [
+    -6.4,
+    0.0,
+    -5.55
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.3,
+    0.78,
+    0.3
+   ],
+   "fracture_nodes": [
+    "andon_7__frac_00",
+    "andon_7__frac_01",
+    "andon_7__frac_02",
+    "andon_7__frac_03",
+    "andon_7__frac_04",
+    "andon_7__frac_05",
+    "andon_7__frac_06",
+    "andon_7__frac_07",
+    "andon_7__frac_08",
+    "andon_7__frac_09",
+    "andon_7__frac_10",
+    "andon_7__frac_11",
+    "andon_7__frac_12",
+    "andon_7__frac_13",
+    "andon_7__frac_14",
+    "andon_7__frac_15",
+    "andon_7__frac_16",
+    "andon_7__frac_17",
+    "andon_7__frac_18",
+    "andon_7__frac_19",
+    "andon_7__frac_20",
+    "andon_7__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -6.4,
+     0.39,
+     -5.55
+    ],
+    "half_extents": [
+     0.15,
+     0.39,
+     0.15
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "screen_nw",
+   "type": "screen",
+   "node": "screen_nw",
+   "position": [
+    -5.85,
+    0.0,
+    -4.22
+   ],
+   "yaw_deg": 30.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.258819,
+    0.0,
+    0.965926
+   ],
+   "size": [
+    2.412,
+    1.55,
+    0.209
+   ],
+   "fracture_nodes": [
+    "screen_nw__frac_00",
+    "screen_nw__frac_01",
+    "screen_nw__frac_02",
+    "screen_nw__frac_03",
+    "screen_nw__frac_04",
+    "screen_nw__frac_05",
+    "screen_nw__frac_06",
+    "screen_nw__frac_07",
+    "screen_nw__frac_08",
+    "screen_nw__frac_09",
+    "screen_nw__frac_10",
+    "screen_nw__frac_11",
+    "screen_nw__frac_12",
+    "screen_nw__frac_13",
+    "screen_nw__frac_14",
+    "screen_nw__frac_15",
+    "screen_nw__frac_16",
+    "screen_nw__frac_17"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -5.85,
+     0.775,
+     -4.22
+    ],
+    "half_extents": [
+     1.2059,
+     0.775,
+     0.1045
+    ],
+    "yaw_deg": 30.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "screen_e",
+   "type": "screen",
+   "node": "screen_e",
+   "position": [
+    6.5,
+    0.0,
+    -0.2
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    2.412,
+    1.55,
+    0.209
+   ],
+   "fracture_nodes": [
+    "screen_e__frac_00",
+    "screen_e__frac_01",
+    "screen_e__frac_02",
+    "screen_e__frac_03",
+    "screen_e__frac_04",
+    "screen_e__frac_05",
+    "screen_e__frac_06",
+    "screen_e__frac_07",
+    "screen_e__frac_08",
+    "screen_e__frac_09",
+    "screen_e__frac_10",
+    "screen_e__frac_11",
+    "screen_e__frac_12",
+    "screen_e__frac_13",
+    "screen_e__frac_14",
+    "screen_e__frac_15",
+    "screen_e__frac_16",
+    "screen_e__frac_17"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     6.5,
+     0.775,
+     -0.2
+    ],
+    "half_extents": [
+     1.2059,
+     0.775,
+     0.1045
+    ],
+    "yaw_deg": 90.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "screen_tea",
+   "type": "screen",
+   "node": "screen_tea",
+   "position": [
+    -5.1,
+    0.0,
+    -8.2
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    2.412,
+    1.55,
+    0.209
+   ],
+   "fracture_nodes": [
+    "screen_tea__frac_00",
+    "screen_tea__frac_01",
+    "screen_tea__frac_02",
+    "screen_tea__frac_03",
+    "screen_tea__frac_04",
+    "screen_tea__frac_05",
+    "screen_tea__frac_06",
+    "screen_tea__frac_07",
+    "screen_tea__frac_08",
+    "screen_tea__frac_09",
+    "screen_tea__frac_10",
+    "screen_tea__frac_11",
+    "screen_tea__frac_12",
+    "screen_tea__frac_13",
+    "screen_tea__frac_14",
+    "screen_tea__frac_15",
+    "screen_tea__frac_16",
+    "screen_tea__frac_17"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -5.1,
+     0.775,
+     -8.2
+    ],
+    "half_extents": [
+     1.2059,
+     0.775,
+     0.1045
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "table_w",
+   "type": "table",
+   "node": "table_w",
+   "position": [
+    -5.85,
+    0.0,
+    -1.95
+   ],
+   "yaw_deg": 90.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.707107,
+    0.0,
+    0.707107
+   ],
+   "size": [
+    1.1,
+    0.34,
+    0.66
+   ],
+   "fracture_nodes": [
+    "table_w__frac_00",
+    "table_w__frac_01",
+    "table_w__frac_02",
+    "table_w__frac_03",
+    "table_w__frac_04",
+    "table_w__frac_05",
+    "table_w__frac_06",
+    "table_w__frac_07",
+    "table_w__frac_08",
+    "table_w__frac_09",
+    "table_w__frac_10",
+    "table_w__frac_11",
+    "table_w__frac_12",
+    "table_w__frac_13",
+    "table_w__frac_14",
+    "table_w__frac_15",
+    "table_w__frac_16",
+    "table_w__frac_17",
+    "table_w__frac_18",
+    "table_w__frac_19",
+    "table_w__frac_20",
+    "table_w__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -5.85,
+     0.17,
+     -1.95
+    ],
+    "half_extents": [
+     0.55,
+     0.17,
+     0.33
+    ],
+    "yaw_deg": 90.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "table_ne",
+   "type": "table",
+   "node": "table_ne",
+   "position": [
+    4.75,
+    0.0,
+    -3.45
+   ],
+   "yaw_deg": -5.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    -0.043619,
+    0.0,
+    0.999048
+   ],
+   "size": [
+    1.1,
+    0.34,
+    0.66
+   ],
+   "fracture_nodes": [
+    "table_ne__frac_00",
+    "table_ne__frac_01",
+    "table_ne__frac_02",
+    "table_ne__frac_03",
+    "table_ne__frac_04",
+    "table_ne__frac_05",
+    "table_ne__frac_06",
+    "table_ne__frac_07",
+    "table_ne__frac_08",
+    "table_ne__frac_09",
+    "table_ne__frac_10",
+    "table_ne__frac_11",
+    "table_ne__frac_12",
+    "table_ne__frac_13",
+    "table_ne__frac_14",
+    "table_ne__frac_15",
+    "table_ne__frac_16",
+    "table_ne__frac_17",
+    "table_ne__frac_18",
+    "table_ne__frac_19",
+    "table_ne__frac_20",
+    "table_ne__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     4.75,
+     0.17,
+     -3.45
+    ],
+    "half_extents": [
+     0.55,
+     0.17,
+     0.33
+    ],
+    "yaw_deg": -5.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "table_tea",
+   "type": "table",
+   "node": "table_tea",
+   "position": [
+    -3.5,
+    0.0,
+    -7.02
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    1.1,
+    0.34,
+    0.66
+   ],
+   "fracture_nodes": [
+    "table_tea__frac_00",
+    "table_tea__frac_01",
+    "table_tea__frac_02",
+    "table_tea__frac_03",
+    "table_tea__frac_04",
+    "table_tea__frac_05",
+    "table_tea__frac_06",
+    "table_tea__frac_07",
+    "table_tea__frac_08",
+    "table_tea__frac_09",
+    "table_tea__frac_10",
+    "table_tea__frac_11",
+    "table_tea__frac_12",
+    "table_tea__frac_13",
+    "table_tea__frac_14",
+    "table_tea__frac_15",
+    "table_tea__frac_16",
+    "table_tea__frac_17",
+    "table_tea__frac_18",
+    "table_tea__frac_19",
+    "table_tea__frac_20",
+    "table_tea__frac_21"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -3.5,
+     0.17,
+     -7.02
+    ],
+    "half_extents": [
+     0.55,
+     0.17,
+     0.33
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "vase_toko",
+   "type": "vase",
+   "node": "vase_toko",
+   "position": [
+    1.65,
+    0.14,
+    -5.48
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.3,
+    0.47,
+    0.3
+   ],
+   "fracture_nodes": [
+    "vase_toko__frac_00",
+    "vase_toko__frac_01",
+    "vase_toko__frac_02",
+    "vase_toko__frac_03",
+    "vase_toko__frac_04",
+    "vase_toko__frac_05",
+    "vase_toko__frac_06",
+    "vase_toko__frac_07",
+    "vase_toko__frac_08",
+    "vase_toko__frac_09",
+    "vase_toko__frac_10",
+    "vase_toko__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     1.65,
+     0.375,
+     -5.48
+    ],
+    "half_extents": [
+     0.15,
+     0.235,
+     0.15
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "vase_shelf",
+   "type": "bottle",
+   "node": "vase_shelf",
+   "position": [
+    4.75,
+    1.265,
+    -5.68
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.16,
+    0.3,
+    0.16
+   ],
+   "fracture_nodes": [
+    "vase_shelf__frac_00",
+    "vase_shelf__frac_01",
+    "vase_shelf__frac_02",
+    "vase_shelf__frac_03",
+    "vase_shelf__frac_04",
+    "vase_shelf__frac_05",
+    "vase_shelf__frac_06",
+    "vase_shelf__frac_07",
+    "vase_shelf__frac_08",
+    "vase_shelf__frac_09",
+    "vase_shelf__frac_10",
+    "vase_shelf__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     4.75,
+     1.415,
+     -5.68
+    ],
+    "half_extents": [
+     0.08,
+     0.15,
+     0.08
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": false
+  },
+  {
+   "name": "jar_se",
+   "type": "jar",
+   "node": "jar_se",
+   "position": [
+    6.45,
+    0.0,
+    3.0
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.5,
+    0.56,
+    0.5
+   ],
+   "fracture_nodes": [
+    "jar_se__frac_00",
+    "jar_se__frac_01",
+    "jar_se__frac_02",
+    "jar_se__frac_03",
+    "jar_se__frac_04",
+    "jar_se__frac_05",
+    "jar_se__frac_06",
+    "jar_se__frac_07",
+    "jar_se__frac_08",
+    "jar_se__frac_09",
+    "jar_se__frac_10",
+    "jar_se__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     6.45,
+     0.28,
+     3.0
+    ],
+    "half_extents": [
+     0.25,
+     0.28,
+     0.25
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "jar_engawa",
+   "type": "jar",
+   "node": "jar_engawa",
+   "position": [
+    8.45,
+    -0.004,
+    6.35
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.5,
+    0.56,
+    0.5
+   ],
+   "fracture_nodes": [
+    "jar_engawa__frac_00",
+    "jar_engawa__frac_01",
+    "jar_engawa__frac_02",
+    "jar_engawa__frac_03",
+    "jar_engawa__frac_04",
+    "jar_engawa__frac_05",
+    "jar_engawa__frac_06",
+    "jar_engawa__frac_07",
+    "jar_engawa__frac_08",
+    "jar_engawa__frac_09",
+    "jar_engawa__frac_10",
+    "jar_engawa__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     8.45,
+     0.276,
+     6.35
+    ],
+    "half_extents": [
+     0.25,
+     0.28,
+     0.25
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": true
+  },
+  {
+   "name": "bottle_table",
+   "type": "bottle",
+   "node": "bottle_table",
+   "position": [
+    -5.85,
+    0.34,
+    -2.2
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.16,
+    0.3,
+    0.16
+   ],
+   "fracture_nodes": [
+    "bottle_table__frac_00",
+    "bottle_table__frac_01",
+    "bottle_table__frac_02",
+    "bottle_table__frac_03",
+    "bottle_table__frac_04",
+    "bottle_table__frac_05",
+    "bottle_table__frac_06",
+    "bottle_table__frac_07",
+    "bottle_table__frac_08",
+    "bottle_table__frac_09",
+    "bottle_table__frac_10",
+    "bottle_table__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -5.85,
+     0.49,
+     -2.2
+    ],
+    "half_extents": [
+     0.08,
+     0.15,
+     0.08
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": false
+  },
+  {
+   "name": "bottle_tea",
+   "type": "bottle",
+   "node": "bottle_tea",
+   "position": [
+    -3.2,
+    0.34,
+    -7.05
+   ],
+   "yaw_deg": 0.0,
+   "rotation_quat_xyzw": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "size": [
+    0.16,
+    0.3,
+    0.16
+   ],
+   "fracture_nodes": [
+    "bottle_tea__frac_00",
+    "bottle_tea__frac_01",
+    "bottle_tea__frac_02",
+    "bottle_tea__frac_03",
+    "bottle_tea__frac_04",
+    "bottle_tea__frac_05",
+    "bottle_tea__frac_06",
+    "bottle_tea__frac_07",
+    "bottle_tea__frac_08",
+    "bottle_tea__frac_09",
+    "bottle_tea__frac_10",
+    "bottle_tea__frac_11"
+   ],
+   "lightmap": "lightmap_props.png",
+   "collision": {
+    "center": [
+     -3.2,
+     0.49,
+     -7.05
+    ],
+    "half_extents": [
+     0.08,
+     0.15,
+     0.08
+    ],
+    "yaw_deg": 0.0
+   },
+   "blocks_movement": false
+  }
+ ],
+ "collision": [
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -3.5,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    0.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    3.5,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    1.6667
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    -1.6667
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    3.9
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    0.3
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -1.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -4.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "w",
+   "center": [
+    -7.0,
+    1.6,
+    4.45
+   ],
+   "half_extents": [
+    0.47,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "w",
+   "center": [
+    -7.0,
+    1.6,
+    -0.35
+   ],
+   "half_extents": [
+    0.57,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "post",
+   "center": [
+    -7,
+    1.5,
+    0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -5.75,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -1.85,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -0.5,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    1.2,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "n",
+   "center": [
+    -6.375,
+    1.6,
+    -5.0
+   ],
+   "half_extents": [
+    0.545,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "n",
+   "center": [
+    -1.175,
+    1.6,
+    -5.0
+   ],
+   "half_extents": [
+    0.595,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "n",
+   "center": [
+    0.35,
+    1.6,
+    -5.0
+   ],
+   "half_extents": [
+    0.77,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -9.1,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "ws",
+   "center": [
+    -10.15,
+    1.6,
+    5.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "ws",
+   "center": [
+    -8.05,
+    1.6,
+    5.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    2.5
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    -0.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    -2.5
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "ww",
+   "center": [
+    -11.2,
+    1.6,
+    3.75
+   ],
+   "half_extents": [
+    1.17,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "ww",
+   "center": [
+    -11.2,
+    1.6,
+    1.25
+   ],
+   "half_extents": [
+    1.17,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "ww",
+   "center": [
+    -11.2,
+    1.6,
+    -1.25
+   ],
+   "half_extents": [
+    1.17,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "ww",
+   "center": [
+    -11.2,
+    1.6,
+    -3.75
+   ],
+   "half_extents": [
+    1.17,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    -0.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -9.1,
+    1.5,
+    -0.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -0.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "wm",
+   "center": [
+    -10.15,
+    1.6,
+    -0.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "wm",
+   "center": [
+    -8.05,
+    1.6,
+    -0.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "post",
+   "center": [
+    -11.2,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -9.1,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "wn",
+   "center": [
+    -10.15,
+    1.6,
+    -5.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "wn",
+   "center": [
+    -8.05,
+    1.6,
+    -5.0
+   ],
+   "half_extents": [
+    0.97,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -6.8
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tw",
+   "center": [
+    -7.0,
+    1.6,
+    -5.9
+   ],
+   "half_extents": [
+    0.82,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "tw",
+   "center": [
+    -7.0,
+    1.6,
+    -7.7
+   ],
+   "half_extents": [
+    0.82,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "post",
+   "center": [
+    -7.0,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -4.83,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -2.66,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -0.5,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tn",
+   "center": [
+    -5.915,
+    1.6,
+    -8.6
+   ],
+   "half_extents": [
+    1.005,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "tn",
+   "center": [
+    -3.745,
+    1.6,
+    -8.6
+   ],
+   "half_extents": [
+    1.005,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "tn",
+   "center": [
+    -1.58,
+    1.6,
+    -8.6
+   ],
+   "half_extents": [
+    1.0,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "post",
+   "center": [
+    -0.5,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -0.5,
+    1.5,
+    -6.8
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    -0.5,
+    1.5,
+    -8.6
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "te",
+   "center": [
+    -0.5,
+    1.6,
+    -5.9
+   ],
+   "half_extents": [
+    0.82,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "te",
+   "center": [
+    -0.5,
+    1.6,
+    -7.7
+   ],
+   "half_extents": [
+    0.82,
+    1.6,
+    0.07
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "post",
+   "center": [
+    1.2,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "post",
+   "center": [
+    7.0,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.08,
+    1.5,
+    0.08
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tokobashira",
+   "center": [
+    4.48,
+    1.5,
+    -5.0
+   ],
+   "half_extents": [
+    0.09,
+    1.5,
+    0.09
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "armour_stand",
+   "center": [
+    0.35,
+    0.8,
+    -4.55
+   ],
+   "half_extents": [
+    0.38,
+    0.8,
+    0.32
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tansu",
+   "center": [
+    -6.68,
+    0.45,
+    -0.33
+   ],
+   "half_extents": [
+    0.495,
+    0.45,
+    0.23
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "desk",
+   "center": [
+    -9.6,
+    0.2,
+    -2.6
+   ],
+   "half_extents": [
+    0.57,
+    0.2,
+    0.3
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "shelf",
+   "center": [
+    -10.93,
+    0.8,
+    -1.6
+   ],
+   "half_extents": [
+    0.72,
+    0.8,
+    0.19
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "tansu",
+   "center": [
+    -9.2,
+    0.4,
+    -4.7
+   ],
+   "half_extents": [
+    0.62,
+    0.4,
+    0.23
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "spear_rack",
+   "center": [
+    -11.0,
+    1.2,
+    2.5
+   ],
+   "half_extents": [
+    0.14,
+    1.2,
+    0.68
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tansu",
+   "center": [
+    -9.4,
+    0.5,
+    4.7
+   ],
+   "half_extents": [
+    0.57,
+    0.5,
+    0.23
+   ],
+   "yaw_deg": 180
+  },
+  {
+   "name": "armour_chest",
+   "center": [
+    -9.3,
+    0.235,
+    0.39
+   ],
+   "half_extents": [
+    0.32,
+    0.235,
+    0.27
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "armour_chest",
+   "center": [
+    -8.5,
+    0.235,
+    0.39
+   ],
+   "half_extents": [
+    0.32,
+    0.235,
+    0.27
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "hibachi",
+   "center": [
+    -2.4,
+    0.3,
+    -7.0
+   ],
+   "half_extents": [
+    0.31,
+    0.3,
+    0.31
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "tansu",
+   "center": [
+    -6.2,
+    0.375,
+    -6.3
+   ],
+   "half_extents": [
+    0.52,
+    0.375,
+    0.23
+   ],
+   "yaw_deg": 90
+  },
+  {
+   "name": "tansu",
+   "center": [
+    -1.9,
+    0.35,
+    -8.3
+   ],
+   "half_extents": [
+    0.57,
+    0.35,
+    0.23
+   ],
+   "yaw_deg": 0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    -7.0,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    -3.5,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    0,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    3.5,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    7.0,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    8.93,
+    1.4,
+    6.9
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    8.93,
+    1.4,
+    5
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    8.93,
+    1.4,
+    1.6667
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    8.93,
+    1.4,
+    -1.6667
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "eave_post",
+   "center": [
+    8.93,
+    1.4,
+    -5
+   ],
+   "half_extents": [
+    0.065,
+    1.4,
+    0.065
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "engawa_rail_s",
+   "center": [
+    0.95,
+    0.35,
+    6.99
+   ],
+   "half_extents": [
+    8.15,
+    0.85,
+    0.06
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "engawa_rail_e",
+   "center": [
+    9.09,
+    0.35,
+    0.515
+   ],
+   "half_extents": [
+    0.06,
+    0.85,
+    6.415
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "engawa_end_w",
+   "center": [
+    -7.225,
+    0.35,
+    5.975
+   ],
+   "half_extents": [
+    0.075,
+    0.85,
+    0.975
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "engawa_end_n",
+   "center": [
+    8.0,
+    1.25,
+    -5.93
+   ],
+   "half_extents": [
+    1.0,
+    1.75,
+    0.07
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "garden_wall",
+   "center": [
+    2.85,
+    0.75,
+    12.0
+   ],
+   "half_extents": [
+    10.15,
+    1.25,
+    0.13
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "garden_wall",
+   "center": [
+    13.0,
+    0.75,
+    2.0
+   ],
+   "half_extents": [
+    10.0,
+    1.25,
+    0.13
+   ],
+   "yaw_deg": 90.0
+  },
+  {
+   "name": "garden_wall",
+   "center": [
+    -7.3,
+    0.75,
+    9.475
+   ],
+   "half_extents": [
+    2.525,
+    1.25,
+    0.13
+   ],
+   "yaw_deg": -90.0
+  },
+  {
+   "name": "garden_wall",
+   "center": [
+    10.995,
+    0.75,
+    -8.0
+   ],
+   "half_extents": [
+    2.005,
+    1.25,
+    0.13
+   ],
+   "yaw_deg": 180.0
+  },
+  {
+   "name": "lantern",
+   "center": [
+    9.95,
+    0.5,
+    9.6
+   ],
+   "half_extents": [
+    0.36,
+    1.0,
+    0.36
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "lantern",
+   "center": [
+    -4.6,
+    0.5,
+    9.0
+   ],
+   "half_extents": [
+    0.36,
+    1.0,
+    0.36
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "pine",
+   "center": [
+    11.2,
+    0.8,
+    10.3
+   ],
+   "half_extents": [
+    0.25,
+    1.3,
+    0.25
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "bamboo",
+   "center": [
+    11.95,
+    1.0,
+    -2.6
+   ],
+   "half_extents": [
+    0.55,
+    1.5,
+    0.55
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "bamboo",
+   "center": [
+    -6.2,
+    1.0,
+    11.0
+   ],
+   "half_extents": [
+    0.55,
+    1.5,
+    0.55
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "bamboo",
+   "center": [
+    11.9,
+    1.0,
+    2.4
+   ],
+   "half_extents": [
+    0.4,
+    1.5,
+    0.4
+   ],
+   "yaw_deg": 0.0
+  },
+  {
+   "name": "bamboo",
+   "center": [
+    2.4,
+    1.0,
+    11.45
+   ],
+   "half_extents": [
+    0.35,
+    1.5,
+    0.35
+   ],
+   "yaw_deg": 0.0
+  }
+ ],
+ "lights": [
+  {
+   "name": "lamp_andon_0",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -6.45,
+    0.46,
+    4.45
+   ],
+   "power_w": 70,
+   "intensity_w_per_sr": 5.57,
+   "intensity_candela": 3804.6,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_0"
+  },
+  {
+   "name": "lamp_andon_1",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    6.45,
+    0.46,
+    4.45
+   ],
+   "power_w": 70,
+   "intensity_w_per_sr": 5.57,
+   "intensity_candela": 3804.6,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_1"
+  },
+  {
+   "name": "lamp_andon_2",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    6.45,
+    0.46,
+    -4.35
+   ],
+   "power_w": 70,
+   "intensity_w_per_sr": 5.57,
+   "intensity_candela": 3804.6,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_2"
+  },
+  {
+   "name": "lamp_andon_3",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -1.3,
+    0.46,
+    -4.55
+   ],
+   "power_w": 48,
+   "intensity_w_per_sr": 3.82,
+   "intensity_candela": 2608.9,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_3"
+  },
+  {
+   "name": "lamp_andon_4",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -10.6,
+    0.46,
+    -4.4
+   ],
+   "power_w": 48,
+   "intensity_w_per_sr": 3.82,
+   "intensity_candela": 2608.9,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_4"
+  },
+  {
+   "name": "lamp_andon_5",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -10.6,
+    0.46,
+    4.4
+   ],
+   "power_w": 48,
+   "intensity_w_per_sr": 3.82,
+   "intensity_candela": 2608.9,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_5"
+  },
+  {
+   "name": "lamp_andon_6",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -1.05,
+    0.46,
+    -8.05
+   ],
+   "power_w": 48,
+   "intensity_w_per_sr": 3.82,
+   "intensity_candela": 2608.9,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_6"
+  },
+  {
+   "name": "lamp_andon_7",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -6.4,
+    0.46,
+    -5.55
+   ],
+   "power_w": 48,
+   "intensity_w_per_sr": 3.82,
+   "intensity_candela": 2608.9,
+   "source_radius_m": 0.07,
+   "range_m": 8.0,
+   "attached_prop": "andon_7"
+  },
+  {
+   "name": "lamp_hanging_w",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.66,
+    0.36
+   ],
+   "position": [
+    -3.5,
+    2.58,
+    -0.0
+   ],
+   "power_w": 240,
+   "intensity_w_per_sr": 19.099,
+   "intensity_candela": 13044.3,
+   "source_radius_m": 0.05,
+   "range_m": 11.0
+  },
+  {
+   "name": "lamp_hanging_e",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.66,
+    0.36
+   ],
+   "position": [
+    3.5,
+    2.58,
+    -0.0
+   ],
+   "power_w": 240,
+   "intensity_w_per_sr": 19.099,
+   "intensity_candela": 13044.3,
+   "source_radius_m": 0.05,
+   "range_m": 11.0
+  },
+  {
+   "name": "lamp_desk_oil",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.66,
+    0.36
+   ],
+   "position": [
+    -9.77,
+    0.66,
+    -2.72
+   ],
+   "power_w": 30,
+   "intensity_w_per_sr": 2.387,
+   "intensity_candela": 1630.5,
+   "source_radius_m": 0.025,
+   "range_m": 6.0
+  },
+  {
+   "name": "lamp_tokonoma_candle",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    3.42,
+    0.74,
+    -5.22
+   ],
+   "power_w": 13,
+   "intensity_w_per_sr": 1.035,
+   "intensity_candela": 706.6,
+   "source_radius_m": 0.015,
+   "range_m": 3.5
+  },
+  {
+   "name": "lamp_hibachi",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.3,
+    0.08
+   ],
+   "position": [
+    -2.4,
+    0.42,
+    -7.0
+   ],
+   "power_w": 3,
+   "intensity_w_per_sr": 0.239,
+   "intensity_candela": 163.1,
+   "source_radius_m": 0.1,
+   "range_m": 2.0
+  },
+  {
+   "name": "lantern_garden_se",
+   "type": "point",
+   "casts_shadow": true,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    9.95,
+    0.58,
+    9.6
+   ],
+   "power_w": 60,
+   "intensity_w_per_sr": 4.775,
+   "intensity_candela": 3261.1,
+   "source_radius_m": 0.09,
+   "range_m": 7.0
+  },
+  {
+   "name": "lantern_garden_sw",
+   "type": "point",
+   "casts_shadow": false,
+   "color_linear": [
+    1.0,
+    0.56,
+    0.26
+   ],
+   "position": [
+    -4.6,
+    0.58,
+    9.0
+   ],
+   "power_w": 60,
+   "intensity_w_per_sr": 4.775,
+   "intensity_candela": 3261.1,
+   "source_radius_m": 0.09,
+   "range_m": 7.0
+  },
+  {
+   "name": "moon",
+   "type": "directional",
+   "casts_shadow": true,
+   "color_linear": [
+    0.5,
+    0.65,
+    1.0
+   ],
+   "direction": [
+    -0.4208,
+    -0.6211,
+    -0.6612
+   ],
+   "irradiance_w_per_m2": 1.6,
+   "illuminance_lux": 1092.8,
+   "source_angle_deg": 0.6
+  }
+ ]
+}

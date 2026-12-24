@@ -1,0 +1,129 @@
+//! Double-buffered messages with reader cursors.
+//!
+//! Every message has an id: its place in the order of all messages ever sent. `update` drops the older
+//! buffer, so a message lives through two updates. A reader keeps a `Cursor`, the first id it has not
+//! seen. `next` returns the oldest retained message at or after it and moves the cursor past that id,
+//! so one cursor gets each message at most once, in order, and skips none that is still retained.
+
+const LAST_ID: u64 = 0xffff_ffff_ffff_ffff;
+
+/// Where one reader has got to. `Cursor::new()` sees every message that is still retained.
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub next: u64,
+}
+
+impl Cursor {
+    pub fn new() -> Cursor {
+        Cursor { next: 0 }
+    }
+}
+
+#[derive(Drop)]
+pub struct Messages<M: Drop> {
+    older: Vec<M>,
+    newer: Vec<M>,
+    /// The id of `older`'s first message.
+    start: u64,
+}
+
+impl<M: Drop> Messages<M> {
+    pub fn new() -> Messages<M> {
+        Messages { older: Vec::new(), newer: Vec::new(), start: 0 }
+    }
+
+    pub fn send(&mut self, message: M)
+        ensures kept { self.new.older ≡ self.old.older }
+        ensures appended { self.new.newer ≡ self.old.newer ++ [ message ] }
+        ensures same_ids { self.new.start ≡ self.old.start }
+    {
+        self.newer.push(message);
+    }
+
+    /// The id that the next message sent will get.
+    pub fn end(&self) -> u64 {
+        self.start.saturating_add(self.older.len() as u64).saturating_add(self.newer.len() as u64)
+    }
+
+    /// A cursor that sees only what is sent from now on.
+    pub fn cursor_at_end(&self) -> Cursor {
+        Cursor { next: self.end() }
+    }
+
+    /// How many messages are retained.
+    pub fn len(&self) -> usize {
+        self.older.len().saturating_add(self.newer.len())
+    }
+
+    /// The retained message `offset` places after the oldest one.
+    fn at_offset(&self, offset: u64) -> Option<&M>
+        ensures got {
+            (m : _) → result ≡ Some m → get_elem? (self.now.older ++ self.now.newer) offset ≡ Some m.now
+        }
+        ensures past { result ≡ None → length self.now.older + length self.now.newer ≤ offset }
+    {
+        let older = self.older.as_slice();
+        if offset < older.len() as u64 {
+            Some(&older[offset as usize])
+        } else {
+            let rest = offset - older.len() as u64;
+            let newer = self.newer.as_slice();
+            if rest < newer.len() as u64 { Some(&newer[rest as usize]) } else { None }
+        }
+    }
+
+    /// The next message for this cursor, if there is one.
+    pub fn next(&self, cursor: &mut Cursor) -> Option<&M>
+        ensures forward { cursor.old.next ≤ cursor.new.next }
+        ensures once {
+            (m : _) → result ≡ Some m
+                → (cursor.new.next ≡ max cursor.old.next self.now.start + 1)
+                  × (get_elem? (self.now.older ++ self.now.newer) (max cursor.old.next self.now.start - self.now.start)
+                      ≡ Some m.now)
+        }
+        ensures drained {
+            result ≡ None → cursor.new.next < 18446744073709551615
+                → self.now.start + length self.now.older + length self.now.newer ≤ cursor.new.next
+        }
+    {
+        if cursor.next < self.start {
+            cursor.next = self.start;
+        }
+        let found = self.at_offset(cursor.next - self.start);
+        match found {
+            Some(message) => {
+                if cursor.next < LAST_ID {
+                    cursor.next += 1;
+                    Some(message)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Ends a frame: what `update` before last let in is dropped.
+    pub fn update(&mut self)
+        ensures rotated {
+            ((self.new.start ≡ self.old.start + length self.old.older) × (self.new.older ≡ self.old.newer)
+                × (self.new.newer ≡ []))
+            ⊎ ((self.new.start ≡ self.old.start) × (self.new.older ≡ self.old.older) × (self.new.newer ≡ self.old.newer))
+        }
+    {
+        let dropped = self.older.len() as u64;
+        if let Some(start) = self.start.checked_add(dropped) {
+            self.start = start;
+            self.older.clear();
+            self.older.append(&mut self.newer);
+        }
+    }
+
+    /// Drops everything, without giving any id again.
+    pub fn clear(&mut self) {
+        self.update();
+        self.update();
+    }
+}
+
+ghost { from native.List use get_elem? };

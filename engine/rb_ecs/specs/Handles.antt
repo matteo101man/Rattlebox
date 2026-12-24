@@ -1,0 +1,10 @@
+-- A handle (index, generation) is stale when the slot's generation has passed it.
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.List use get_elem?
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Stale : List ℕ → (index generation : ℕ) → Type 0
+Stale generations index generation =
+    (now : ℕ) × (get_elem? generations index ≡ some now) × (generation < now)

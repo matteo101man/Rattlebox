@@ -1,0 +1,199 @@
+//! What is held, what changed in this frame, and where the mouse is.
+
+use crate::event::Input;
+use std::vec::Vec;
+
+/// A set of codes, in the order in which they came. It holds no code twice.
+#[derive(Drop)]
+pub struct Codes {
+    list: Vec<u32>,
+}
+
+impl Codes {
+    pub fn new() -> Codes {
+        Codes { list: Vec::new() }
+    }
+
+    pub fn contains(&self, code: u32) -> bool {
+        let mut i: usize = 0;
+        while i < self.list.len() {
+            if let Some(&c) = self.list.get(i) {
+                if c == code {
+                    return true;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
+
+    pub fn insert(&mut self, code: u32) {
+        if !self.contains(code) && self.list.len() < 256 {
+            self.list.push(code);
+        }
+    }
+
+    pub fn remove(&mut self, code: u32) {
+        let mut kept: usize = 0;
+        let mut i: usize = 0;
+        while i < self.list.len() {
+            let c = match self.list.get(i) {
+                Some(&c) => c,
+                None => break,
+            };
+            if c != code {
+                if let Some(slot) = self.list.get_mut(kept) {
+                    *slot = c;
+                }
+                kept = kept.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        self.list.truncate(kept);
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        self.list.as_slice()
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+}
+
+#[derive(Drop)]
+pub struct InputState {
+    held: Codes,
+    pressed: Codes,
+    released: Codes,
+    /// Characters typed in this frame.
+    pub typed: Vec<u32>,
+    pub mouse: (i32, i32),
+    /// Captured movement and wheel steps of this frame.
+    pub look: (i32, i32),
+    pub wheel: (i32, i32),
+    pub focused: bool,
+    pub frame: u32,
+}
+
+impl InputState {
+    pub fn new() -> InputState {
+        InputState {
+            held: Codes::new(),
+            pressed: Codes::new(),
+            released: Codes::new(),
+            typed: Vec::new(),
+            mouse: (0, 0),
+            look: (0, 0),
+            wheel: (0, 0),
+            focused: true,
+            frame: 0,
+        }
+    }
+
+    /// Forgets what belonged to the last frame. Call it before the frame's inputs.
+    pub fn begin_frame(&mut self) {
+        self.pressed.clear();
+        self.released.clear();
+        self.typed.clear();
+        self.look = (0, 0);
+        self.wheel = (0, 0);
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    pub fn feed(&mut self, input: Input) {
+        match input {
+            Input::Down(c) => {
+                if !self.held.contains(c) {
+                    self.held.insert(c);
+                    self.pressed.insert(c);
+                }
+            }
+            Input::Up(c) => {
+                if self.held.contains(c) {
+                    self.held.remove(c);
+                    self.released.insert(c);
+                }
+            }
+            Input::Move(x, y) => self.mouse = (x, y),
+            Input::Look(x, y) => {
+                self.look = (self.look.0.saturating_add(x), self.look.1.saturating_add(y));
+            }
+            Input::Wheel(x, y) => {
+                self.wheel = (self.wheel.0.saturating_add(x), self.wheel.1.saturating_add(y));
+            }
+            Input::Char(c) => {
+                if self.typed.len() < 64 {
+                    self.typed.push(c);
+                }
+            }
+            Input::Focus(f) => {
+                self.focused = f;
+                if !f {
+                    // No releases come to a window without focus, so give them all now.
+                    let mut i: usize = 0;
+                    while i < self.held.list.len() {
+                        if let Some(&c) = self.held.list.get(i) {
+                            self.released.insert(c);
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    self.held.clear();
+                }
+            }
+        }
+    }
+
+    pub fn down(&self, code: u32) -> bool {
+        self.held.contains(code)
+    }
+
+    /// Went down in this frame.
+    pub fn pressed(&self, code: u32) -> bool {
+        self.pressed.contains(code)
+    }
+
+    pub fn released(&self, code: u32) -> bool {
+        self.released.contains(code)
+    }
+
+    /// The first code that went down in this frame: what a rebinding screen waits for.
+    pub fn first_pressed(&self) -> Option<u32> {
+        match self.pressed.as_slice().get(0) {
+            Some(&c) => Some(c),
+            None => None,
+        }
+    }
+
+    /// A hash of the whole state, to compare two runs.
+    pub fn hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = mix_codes(h, self.held.as_slice());
+        h = mix_codes(h, self.pressed.as_slice());
+        h = mix_codes(h, self.released.as_slice());
+        h = mix_codes(h, self.typed.as_slice());
+        h = mix(h, bits(self.mouse.0));
+        h = mix(h, bits(self.mouse.1));
+        h = mix(h, bits(self.look.0));
+        h = mix(h, bits(self.look.1));
+        h = mix(h, bits(self.wheel.0));
+        h = mix(h, bits(self.wheel.1));
+        mix(h, self.frame as u64)
+    }
+}
+
+fn bits(v: i32) -> u64 {
+    u32::from_le_bytes(v.to_le_bytes()) as u64
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+fn mix_codes(mut h: u64, codes: &[u32]) -> u64 {
+    h = mix(h, codes.len() as u64);
+    for &c in codes {
+        h = mix(h, c as u64);
+    }
+    h
+}

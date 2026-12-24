@@ -1,0 +1,613 @@
+//! PNG. Reads greyscale, RGB, palette and alpha kinds, 1 to 16 bits, all five filters, with CRC checks.
+//! Reads interlaced (Adam7) images too. Writes 8-bit RGB and RGBA and 16-bit RGBA.
+
+use std::vec::Vec;
+
+use crate::Error;
+use crate::crc::Crc;
+use crate::zlib;
+
+/// An image as RGBA8, row by row from the top.
+#[derive(Drop)]
+pub struct Png {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// An image as RGBA with 16 bits a channel.
+#[derive(Drop)]
+pub struct Png16 {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u16>,
+}
+
+/// The largest width or height.
+pub const MAX_SIDE: u32 = 32768;
+/// The most pixels: 8192 by 8192.
+pub const MAX_PIXELS: usize = 1 << 26;
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// The unfiltered rows of a file, and what is needed to read them.
+#[derive(Drop)]
+struct Raw {
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    /// Bytes of a row, without its filter byte.
+    stride: usize,
+    /// `height` rows of `1 + stride` bytes.
+    rows: Vec<u8>,
+    /// RGBA for each of 256 indices.
+    palette: Vec<u8>,
+    /// The colour that tRNS makes clear, for greyscale and RGB.
+    key: Option<[u16; 3]>,
+}
+
+fn be32(data: &[u8], at: usize) -> Option<u32> {
+    let s = data.get(at..)?;
+    let w = s.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*w))
+}
+
+fn be16(data: &[u8], at: usize) -> Option<u16> {
+    let s = data.get(at..)?;
+    let w = s.first_chunk::<2>()?;
+    Some(u16::from_be_bytes(*w))
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    interlaced: bool,
+}
+
+fn channels(color: u8) -> usize
+    ensures { (1 ≤ result) × (result ≤ 4) }
+{
+    match color {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    }
+}
+
+fn header(body: &[u8]) -> Result<Header, Error> {
+    let Some(width) = be32(body, 0) else { return Err(Error::Invalid) };
+    let Some(height) = be32(body, 4) else { return Err(Error::Invalid) };
+    let Some(&[depth, color, compression, filter, interlace]) = body.get(8..) else { return Err(Error::Invalid) };
+    if width == 0 || height == 0 || compression != 0 || filter != 0 || interlace > 1 {
+        return Err(Error::Invalid);
+    }
+    let ok = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    };
+    if !ok {
+        return Err(Error::Invalid);
+    }
+    if width > MAX_SIDE || height > MAX_SIDE || (width as usize).saturating_mul(height as usize) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    Ok(Header { width, height, depth, color, interlaced: interlace == 1 })
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (a as i32, b as i32, c as i32);
+    let pa = y.wrapping_sub(z).wrapping_abs();
+    let pb = x.wrapping_sub(z).wrapping_abs();
+    let pc = x.wrapping_sub(z).wrapping_add(y.wrapping_sub(z)).wrapping_abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Undoes one row's filter; `prev` is the row above, already undone. One function for each size of pixel, so
+/// that the size is known where the chunks are made.
+macro_rules! unfilter_for {
+($name:ident, $n:literal) => {
+fn $name(filter: u8, row: &mut [u8], prev: &[u8]) -> Result<(), Error> {
+    match filter {
+        0 => {}
+        2 => {
+            for (x, &b) in row.iter_mut().zip(prev) {
+                *x = x.wrapping_add(b);
+            }
+        }
+        1 => {
+            let (row, _) = row.as_chunks_mut::<$n>();
+            let mut left = [0u8; $n];
+            for px in row {
+                for k in 0..$n {
+                    left[k] = px[k].wrapping_add(left[k]);
+                }
+                *px = left;
+            }
+        }
+        3 => {
+            let (row, _) = row.as_chunks_mut::<$n>();
+            let (prev, _) = prev.as_chunks::<$n>();
+            let mut left = [0u8; $n];
+            for (px, up) in row.iter_mut().zip(prev) {
+                for k in 0..$n {
+                    let mean = ((left[k] as u32).wrapping_add(up[k] as u32) >> 1) & 0xff;
+                    left[k] = px[k].wrapping_add(mean as u8);
+                }
+                *px = left;
+            }
+        }
+        4 => {
+            let (row, _) = row.as_chunks_mut::<$n>();
+            let (prev, _) = prev.as_chunks::<$n>();
+            let mut left = [0u8; $n];
+            let mut corner = [0u8; $n];
+            for (px, up) in row.iter_mut().zip(prev) {
+                for k in 0..$n {
+                    left[k] = px[k].wrapping_add(paeth(left[k], up[k], corner[k]));
+                }
+                corner = *up;
+                *px = left;
+            }
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
+}
+};
+}
+
+unfilter_for!(unfilter_1, 1);
+unfilter_for!(unfilter_2, 2);
+unfilter_for!(unfilter_3, 3);
+unfilter_for!(unfilter_4, 4);
+unfilter_for!(unfilter_6, 6);
+unfilter_for!(unfilter_8, 8);
+
+/// Undoes the filters in place. `bytes_a_pixel` is 1 for depths below 8.
+fn unfilter(rows: &mut [u8], stride: usize, bytes_a_pixel: usize) -> Result<(), Error> {
+    let zeros = Vec::zeroed(stride.min(rows.len()));
+    let mut prev: &[u8] = &zeros;
+    for line in rows.chunks_exact_mut(stride.saturating_add(1)) {
+        let Some((&mut filter, row)) = line.split_first_mut() else { return Err(Error::Invalid) };
+        match bytes_a_pixel {
+            1 => unfilter_1(filter, row, prev)?,
+            2 => unfilter_2(filter, row, prev)?,
+            3 => unfilter_3(filter, row, prev)?,
+            4 => unfilter_4(filter, row, prev)?,
+            6 => unfilter_6(filter, row, prev)?,
+            8 => unfilter_8(filter, row, prev)?,
+            _ => return Err(Error::Invalid),
+        }
+        prev = row;
+    }
+    Ok(())
+}
+
+/// The seven passes of Adam7: first column and row, and the steps between them.
+const PASSES: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// Copies pixel `from` of `src` to pixel `to` of `dst`, both rows of `bits` bits a pixel.
+fn copy_pixel(src: &[u8], from: usize, dst: &mut [u8], to: usize, bits: usize) {
+    if bits >= 8 {
+        let n = bits / 8;
+        let (a, b) = (from.saturating_mul(n), to.saturating_mul(n));
+        for k in 0..n {
+            if let (Some(&v), Some(slot)) = (src.get(a.saturating_add(k)), dst.get_mut(b.saturating_add(k))) {
+                *slot = v;
+            }
+        }
+    } else {
+        // 1, 2 or 4 bits: the pixel lies within one byte, the first one highest.
+        let a = from.saturating_mul(bits);
+        let b = to.saturating_mul(bits);
+        let width = (bits & 7) as u32;
+        let mask = (1u32 << width).wrapping_sub(1);
+        let down = 8u32.wrapping_sub(width).wrapping_sub((a % 8) as u32 & 7) & 7;
+        let up = 8u32.wrapping_sub(width).wrapping_sub((b % 8) as u32 & 7) & 7;
+        if let (Some(&v), Some(slot)) = (src.get(a / 8), dst.get_mut(b / 8)) {
+            let value = ((v as u32) >> down) & mask;
+            *slot |= ((value << up) & 0xff) as u8;
+        }
+    }
+}
+
+/// Inflates, unfilters and merges the seven passes into rows like those of a plain image (filter byte 0).
+fn interlaced(idat: &[u8], width: usize, height: usize, bits: usize, stride: usize, total: usize)
+    -> Result<Vec<u8>, Error>
+{
+    let mut sizes = 0usize;
+    for &(x0, y0, dx, dy) in PASSES.iter() {
+        let w = width.saturating_sub(x0).saturating_add(dx.saturating_sub(1)) / dx.max(1);
+        let h = height.saturating_sub(y0).saturating_add(dy.saturating_sub(1)) / dy.max(1);
+        if w > 0 {
+            sizes = sizes.saturating_add((w.saturating_mul(bits).saturating_add(7) / 8).saturating_add(1).saturating_mul(h));
+        }
+    }
+    let mut stream = zlib::inflate_exact(idat, sizes)?;
+    let mut rows = Vec::zeroed(total);
+    let step = stride.saturating_add(1);
+    let mut at = 0usize;
+    for &(x0, y0, dx, dy) in PASSES.iter() {
+        let w = width.saturating_sub(x0).saturating_add(dx.saturating_sub(1)) / dx.max(1);
+        let h = height.saturating_sub(y0).saturating_add(dy.saturating_sub(1)) / dy.max(1);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let small = w.saturating_mul(bits).saturating_add(7) / 8;
+        let line = small.saturating_add(1);
+        let end = at.saturating_add(line.saturating_mul(h));
+        let Some(pass) = stream.get_mut(at..end) else { return Err(Error::Invalid) };
+        unfilter(pass, small, (bits / 8).max(1))?;
+        at = end;
+        let mut j = 0usize;
+        for src in pass.chunks_exact(line) {
+            let y = j.saturating_mul(dy).saturating_add(y0);
+            let start = y.saturating_mul(step).saturating_add(1);
+            if let (Some((_, src)), Some(dst)) = (src.split_first(), rows.get_mut(start..start.saturating_add(stride))) {
+                for i in 0..w {
+                    copy_pixel(src, i, dst, i.saturating_mul(dx).saturating_add(x0), bits);
+                }
+            }
+            j = j.saturating_add(1);
+        }
+    }
+    Ok(rows)
+}
+
+/// Walks the chunks and gives the unfiltered rows.
+fn read(data: &[u8]) -> Result<Raw, Error> {
+    if !data.starts_with(&SIGNATURE) {
+        return Err(Error::Invalid);
+    }
+    let crc = Crc::new();
+    let mut pos = 8usize;
+    let mut head: Option<Header> = None;
+    let mut idat: Vec<u8> = Vec::new();
+    let mut palette = Vec::zeroed(1024);
+    let mut entries = 0usize;
+    let mut key = None;
+    let mut ended = false;
+    while !ended && pos < data.len() {
+        let Some(len) = be32(data, pos) else { return Err(Error::Truncated) };
+        let start = pos.saturating_add(4);
+        let end = start.saturating_add(4).saturating_add(len as usize);
+        let Some(checked) = data.get(start..end) else { return Err(Error::Truncated) };
+        let Some(sum) = be32(data, end) else { return Err(Error::Truncated) };
+        if crc.sum(checked) != sum {
+            return Err(Error::Checksum);
+        }
+        pos = end.saturating_add(4);
+        let Some((&kind, body)) = checked.split_first_chunk::<4>() else { return Err(Error::Truncated) };
+        match &kind {
+            b"IHDR" => {
+                if head.is_some() || body.len() != 13 {
+                    return Err(Error::Invalid);
+                }
+                head = Some(header(body)?);
+            }
+            b"PLTE" => {
+                let (colors, rest) = body.as_chunks::<3>();
+                if !rest.is_empty() || colors.len() > 256 {
+                    return Err(Error::Invalid);
+                }
+                let (slots, _) = palette.as_chunks_mut::<4>();
+                for (slot, c) in slots.iter_mut().zip(colors) {
+                    *slot = [c[0], c[1], c[2], 255];
+                }
+                entries = colors.len();
+            }
+            b"tRNS" => {
+                let Some(h) = &head else { return Err(Error::Invalid) };
+                if h.color == 3 {
+                    let (slots, _) = palette.as_chunks_mut::<4>();
+                    for (slot, &alpha) in slots.iter_mut().zip(body) {
+                        slot[3] = alpha;
+                    }
+                } else if h.color == 0 {
+                    let Some(g) = be16(body, 0) else { return Err(Error::Invalid) };
+                    key = Some([g, g, g]);
+                } else if h.color == 2 {
+                    let (Some(r), Some(g), Some(b)) = (be16(body, 0), be16(body, 2), be16(body, 4)) else {
+                        return Err(Error::Invalid)
+                    };
+                    key = Some([r, g, b]);
+                }
+            }
+            b"IDAT" => {
+                if head.is_none() {
+                    return Err(Error::Invalid);
+                }
+                idat.extend_from_slice(body);
+            }
+            b"IEND" => ended = true,
+            _ => {
+                // An unknown critical chunk (upper case first letter) cannot be skipped.
+                if kind[0] & 0x20 == 0 {
+                    return Err(Error::Unsupported);
+                }
+            }
+        }
+    }
+    let Some(h) = head else { return Err(Error::Invalid) };
+    if !ended {
+        return Err(Error::Truncated);
+    }
+    if h.color == 3 && entries == 0 {
+        return Err(Error::Invalid);
+    }
+    let bits = channels(h.color).saturating_mul(h.depth as usize);
+    let stride = (h.width as usize).saturating_mul(bits).saturating_add(7) / 8;
+    let total = stride.saturating_add(1).saturating_mul(h.height as usize);
+    let rows = if h.interlaced {
+        interlaced(&idat, h.width as usize, h.height as usize, bits, stride, total)?
+    } else {
+        let mut rows = zlib::inflate_exact(&idat, total)?;
+        unfilter(&mut rows, stride, (bits / 8).max(1))?;
+        rows
+    };
+    Ok(Raw { width: h.width, height: h.height, depth: h.depth, color: h.color, stride, rows, palette, key })
+}
+
+/// Sample number `i` of a row, at its own depth.
+fn sample(row: &[u8], i: usize, depth: u8) -> u16 {
+    match depth {
+        8 => match row.get(i) {
+            Some(&b) => b as u16,
+            None => 0,
+        },
+        16 => match be16(row, i.saturating_mul(2)) {
+            Some(v) => v,
+            None => 0,
+        },
+        _ => {
+            let per = match depth {
+                1 => 8usize,
+                2 => 4,
+                _ => 2,
+            };
+            let byte = match row.get(i / per) {
+                Some(&b) => b as u32,
+                None => 0,
+            };
+            let width = (depth & 7) as u32;
+            let shift = 8u32.wrapping_sub(width.wrapping_mul(((i % per) & 7) as u32 + 1)) & 7;
+            let mask = (1u32 << (width & 7)).wrapping_sub(1);
+            (((byte >> shift) & mask) & 0xff) as u16
+        }
+    }
+}
+
+/// A sample stretched to the full 16 bits.
+fn widen(v: u16, depth: u8) -> u16 {
+    let factor: u32 = match depth {
+        1 => 0xffff,
+        2 => 0x5555,
+        4 => 0x1111,
+        8 => 0x101,
+        _ => 1,
+    };
+    ((v as u32).wrapping_mul(factor) & 0xffff) as u16
+}
+
+impl Raw {
+    /// Pixel `x` of a row as RGBA with 16 bits a channel.
+    fn pixel(&self, row: &[u8], x: usize) -> [u16; 4] {
+        let d = self.depth;
+        let clear = |c: [u16; 3]| -> u16 {
+            match self.key {
+                Some(k) => if k[0] == c[0] && k[1] == c[1] && k[2] == c[2] { 0 } else { 0xffff },
+                None => 0xffff,
+            }
+        };
+        match self.color {
+            0 => {
+                let g = sample(row, x, d);
+                let w = widen(g, d);
+                [w, w, w, clear([g, g, g])]
+            }
+            2 => {
+                let at = x.saturating_mul(3);
+                let r = sample(row, at, d);
+                let g = sample(row, at.saturating_add(1), d);
+                let b = sample(row, at.saturating_add(2), d);
+                [widen(r, d), widen(g, d), widen(b, d), clear([r, g, b])]
+            }
+            3 => {
+                let at = (sample(row, x, d) as usize & 0xff).wrapping_mul(4);
+                match self.palette.get(at..) {
+                    Some(s) => match s.first_chunk::<4>() {
+                        Some(p) => [
+                            widen(p[0] as u16, 8),
+                            widen(p[1] as u16, 8),
+                            widen(p[2] as u16, 8),
+                            widen(p[3] as u16, 8),
+                        ],
+                        None => [0; 4],
+                    },
+                    None => [0; 4],
+                }
+            }
+            4 => {
+                let at = x.saturating_mul(2);
+                let w = widen(sample(row, at, d), d);
+                [w, w, w, widen(sample(row, at.saturating_add(1), d), d)]
+            }
+            _ => {
+                let at = x.saturating_mul(4);
+                [
+                    widen(sample(row, at, d), d),
+                    widen(sample(row, at.saturating_add(1), d), d),
+                    widen(sample(row, at.saturating_add(2), d), d),
+                    widen(sample(row, at.saturating_add(3), d), d),
+                ]
+            }
+        }
+    }
+
+    /// One row into RGBA8. The two common kinds of texture have their own loops.
+    fn row8(&self, row: &[u8], out: &mut [u8]) {
+        let (out, _) = out.as_chunks_mut::<4>();
+        if self.depth == 8 && self.color == 2 && self.key.is_none() {
+            let (src, _) = row.as_chunks::<3>();
+            for (o, s) in out.iter_mut().zip(src) {
+                *o = [s[0], s[1], s[2], 255];
+            }
+        } else if self.depth == 8 && self.color == 6 {
+            let (src, _) = row.as_chunks::<4>();
+            for (o, s) in out.iter_mut().zip(src) {
+                *o = *s;
+            }
+        } else {
+            let mut x = 0usize;
+            for o in out {
+                let p = self.pixel(row, x);
+                *o = [
+                    ((p[0] >> 8) & 0xff) as u8,
+                    ((p[1] >> 8) & 0xff) as u8,
+                    ((p[2] >> 8) & 0xff) as u8,
+                    ((p[3] >> 8) & 0xff) as u8,
+                ];
+                x = x.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Decodes to RGBA8. 16-bit channels keep their high byte.
+pub fn decode(data: &[u8]) -> Result<Png, Error>
+    ensures sized {
+        (png : _) → result ≡ Ok png → length png.pixels ≡ png.width * png.height * 4
+    }
+{
+    let raw = read(data)?;
+    let (width, height) = (raw.width, raw.height);
+    let Some(area) = (width as usize).checked_mul(height as usize) else { return Err(Error::TooLarge) };
+    let Some(size) = area.checked_mul(4) else { return Err(Error::TooLarge) };
+    if area > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let mut pixels = Vec::zeroed(size);
+    let line = (width as usize).saturating_mul(4).max(1);
+    for (src, out) in raw.rows.chunks_exact(raw.stride.saturating_add(1)).zip(pixels.chunks_exact_mut(line)) {
+        if let Some((_, row)) = src.split_first() {
+            raw.row8(row, out);
+        }
+    }
+    if pixels.len() != size {
+        return Err(Error::Invalid);
+    }
+    Ok(Png { width, height, pixels })
+}
+
+/// Decodes to RGBA with 16 bits a channel.
+pub fn decode16(data: &[u8]) -> Result<Png16, Error>
+    ensures sized {
+        (png : _) → result ≡ Ok png → length png.pixels ≡ png.width * png.height * 4
+    }
+{
+    let raw = read(data)?;
+    let (width, height) = (raw.width, raw.height);
+    let Some(area) = (width as usize).checked_mul(height as usize) else { return Err(Error::TooLarge) };
+    let Some(size) = area.checked_mul(4) else { return Err(Error::TooLarge) };
+    if area > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let mut pixels: Vec<u16> = Vec::with_capacity(size);
+    for src in raw.rows.chunks_exact(raw.stride.saturating_add(1)) {
+        if let Some((_, row)) = src.split_first() {
+            for x in 0..width as usize {
+                let p = raw.pixel(row, x);
+                for k in 0..4 {
+                    pixels.push(p[k]);
+                }
+            }
+        }
+    }
+    if pixels.len() != size {
+        return Err(Error::Invalid);
+    }
+    Ok(Png16 { width, height, pixels })
+}
+
+fn chunk(out: &mut Vec<u8>, crc: &Crc, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&((body.len() & 0x7fff_ffff) as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let sum = match out.get(start..) {
+        Some(s) => crc.sum(s),
+        None => 0,
+    };
+    out.extend_from_slice(&sum.to_be_bytes());
+}
+
+/// Writes rows of `stride` bytes, filtered with "up", which suits rendered pictures and is cheap.
+fn encode(width: u32, height: u32, depth: u8, color: u8, data: &[u8], level: u8) -> Result<Vec<u8>, Error> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(Error::TooLarge);
+    }
+    let bytes = channels(color).saturating_mul(depth as usize / 8);
+    let stride = (width as usize).saturating_mul(bytes).max(1);
+    if data.len() != stride.saturating_mul(height as usize) || data.len() > zlib::LIMIT / 2 {
+        return Err(Error::Invalid);
+    }
+    let mut filtered: Vec<u8> = Vec::with_capacity(data.len().saturating_add(height as usize));
+    let zeros = Vec::zeroed(stride.min(data.len()));
+    let mut prev: &[u8] = &zeros;
+    for row in data.chunks_exact(stride) {
+        filtered.push(2);
+        for (&x, &b) in row.iter().zip(prev) {
+            filtered.push(x.wrapping_sub(b));
+        }
+        prev = row;
+    }
+    let packed = zlib::deflate(&filtered, level)?;
+    let crc = Crc::new();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&SIGNATURE);
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(&width.to_be_bytes());
+    head.extend_from_slice(&height.to_be_bytes());
+    head.extend_from_slice(&[depth, color, 0, 0, 0]);
+    chunk(&mut out, &crc, b"IHDR", &head);
+    chunk(&mut out, &crc, b"IDAT", &packed);
+    let empty: [u8; 0] = [];
+    chunk(&mut out, &crc, b"IEND", &empty);
+    Ok(out)
+}
+
+/// Writes an 8-bit RGB image: `pixels` is `width * height * 3` bytes. Level 1 is fast, 6 is usual.
+pub fn encode_rgb8(width: u32, height: u32, pixels: &[u8], level: u8) -> Result<Vec<u8>, Error> {
+    encode(width, height, 8, 2, pixels, level)
+}
+
+/// Writes an 8-bit RGBA image: `pixels` is `width * height * 4` bytes.
+pub fn encode_rgba8(width: u32, height: u32, pixels: &[u8], level: u8) -> Result<Vec<u8>, Error> {
+    encode(width, height, 8, 6, pixels, level)
+}
+
+/// Writes a 16-bit RGBA image: `pixels` is `width * height * 4` values.
+pub fn encode_rgba16(width: u32, height: u32, pixels: &[u16], level: u8) -> Result<Vec<u8>, Error> {
+    if pixels.len() > zlib::LIMIT / 4 {
+        return Err(Error::TooLarge);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    for &v in pixels {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    encode(width, height, 16, 6, &bytes, level)
+}

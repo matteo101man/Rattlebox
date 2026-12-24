@@ -1,0 +1,13 @@
+//! GLX and OpenGL 4.6, behind wrappers that take slices and pass their true lengths.
+//!
+//! The only foreign code of Rattlebox. No proof checks what these imports do: a program that uses this
+//! crate takes them as axioms, and no theorem covers its executable. One thread makes and uses a `Context`.
+
+#![targets("x86_64-linux")]
+
+mod ffi;
+mod gl;
+mod resource;
+
+pub use gl::{Context, Log, State};
+pub use resource::{Image, Mesh, Sampling};

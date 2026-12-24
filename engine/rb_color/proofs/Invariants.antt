@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rb_color.crate.given use lut-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌*◌, ◌≡◌, ◌≤◌
+
+abbrev pub lut {𝓁} : lut-given {𝓁, _}
+lut = record {
+  loop-i = λ now. (length now.out ≡ now.i * 4) × (now.i ≤ 32768);
+}

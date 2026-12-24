@@ -1,0 +1,127 @@
+//! Fuzzy search for menus, consoles and pickers: the letters of the query appear in the text in order,
+//! not necessarily next to each other. Upper and lower case of ASCII letters are the same.
+//!
+//! A higher score is a better match: letters at the start of a word and letters next to each other
+//! count more, and a short text beats a long one. The choice of places is greedy (the first that
+//! fits), so the score is not always the best one that the text allows.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[derive(Drop)]
+pub struct Hit {
+    /// The number of the candidate in the given list.
+    pub index: usize,
+    pub score: u32,
+    /// The places of the query's letters, counted in characters.
+    pub places: Vec<usize>,
+}
+
+fn lower(c: char) -> char {
+    c.to_ascii_lowercase()
+}
+
+fn chars(text: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    for c in text.chars() {
+        out.push(lower(c));
+    }
+    out
+}
+
+/// The places of the letters of `query` in `text`, or `None` if they are not all there in order.
+pub fn places(query: &[char], text: &[char]) -> Option<Vec<usize>>
+    ensures complete { (p : _) → result ≡ Some p → length p ≡ length query.now }
+{
+    let mut out = Vec::new();
+    let mut at: usize = 0;
+    for &wanted in query {
+        while at < text.len() {
+            let here = text.get(at);
+            at = at.saturating_add(1);
+            if let Some(&c) = here {
+                if c == wanted {
+                    out.push(at.saturating_sub(1));
+                    break;
+                }
+            }
+        }
+    }
+    if out.len() == query.len() { Some(out) } else { None }
+}
+
+fn word_start(text: &[char], at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    match text.get(at.saturating_sub(1)) {
+        Some(&c) => c == ' ' || c == '_' || c == '-' || c == '/' || c == '.',
+        None => false,
+    }
+}
+
+fn score_of(text: &[char], places: &[usize]) -> u32 {
+    let mut score: u32 = 1000;
+    let mut previous: Option<usize> = None;
+    for &at in places {
+        score = score.saturating_add(10);
+        if word_start(text, at) {
+            score = score.saturating_add(30);
+        }
+        if let Some(previous) = previous {
+            if previous.saturating_add(1) == at {
+                score = score.saturating_add(20);
+            }
+        }
+        previous = Some(at);
+    }
+    let extra = text.len().saturating_sub(places.len());
+    score.saturating_sub((extra & 0x1ff) as u32)
+}
+
+/// The match of one candidate. An empty query matches everything.
+pub fn matching(query: &str, candidate: &str) -> Option<Hit> {
+    let query = chars(query);
+    let text = chars(candidate);
+    let found = places(query.as_slice(), text.as_slice())?;
+    let score = score_of(text.as_slice(), found.as_slice());
+    Some(Hit { index: 0, score, places: found })
+}
+
+/// The candidates that match, best first; equal scores keep their order. At most `limit` hits.
+pub fn search(query: &str, candidates: &[&str], limit: usize) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut index: usize = 0;
+    while index < candidates.len() {
+        if let Some(&candidate) = candidates.get(index) {
+            if let Some(mut hit) = matching(query, candidate) {
+                hit.index = index;
+                let mut place: usize = 0;
+                while place < hits.len() {
+                    match hits.get(place) {
+                        Some(other) => {
+                            if other.score < hit.score {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                    place = place.saturating_add(1);
+                }
+                if place < limit {
+                    if place <= hits.len() {
+                        hits.insert(place, hit);
+                    }
+                    if hits.len() > limit {
+                        let _ = hits.pop();
+                    }
+                }
+            }
+        }
+        index = index.saturating_add(1);
+    }
+    hits
+}
+
+#[cfg(test)]
+mod tests;

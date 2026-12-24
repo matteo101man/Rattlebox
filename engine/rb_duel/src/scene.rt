@@ -1,0 +1,623 @@
+//! A match: rounds in the house, from the first step to the winner.
+
+use crate::character::{Actor, Rig};
+use crate::director::{Tactic, guide};
+use crate::house::HouseData;
+use crate::nav::Nav;
+use rb_combat::{Action, Brain, Duel, DuelCamera, EventKind, Intent, Level, Move};
+use rb_destruct::Breakable;
+use rb_math::scalar::{add, mul, sub};
+use rb_math::{Quat, Vec3};
+use rb_physics::{Debris, World};
+
+const INTRO_TICKS: u32 = 150;
+/// Half the distance the two start apart.
+const APART: f32 = 1.35;
+/// Real ticks of slow motion after the last blow.
+const FINAL_TICKS: u32 = 150;
+/// In slow motion, one step of the duel for this many ticks.
+const SLOW: u32 = 4;
+const OVER_TICKS: u32 = 180;
+const DEBRIS: u32 = 600;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Intro,
+    Fight,
+    /// Slow motion on the last blow.
+    FinalBlow,
+    RoundOver,
+    MatchOver,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SceneKind {
+    RoundStart,
+    Draw,
+    Swing,
+    /// The computer draws breath before an attack.
+    Tell,
+    Hit,
+    Death,
+    Block,
+    Parry,
+    GuardBreak,
+    Lock,
+    LockBroken,
+    /// Steel on a wall or a post.
+    WallStrike,
+    /// A blade went into a door or a prop.
+    Cut,
+    /// A door or a prop broke open; `item` says which, and a prop's lamp goes out.
+    Break,
+    /// A body went through a door or a prop.
+    Crash,
+    BodyFall,
+    FinalBlow,
+    RoundEnd,
+    MatchEnd,
+}
+
+#[derive(Clone, Copy)]
+pub struct SceneEvent {
+    pub kind: SceneKind,
+    /// 1 or 2, or 0 for neither.
+    pub who: u32,
+    /// An index into `Scene::items`, where the event is about one.
+    pub item: u32,
+    pub point: Vec3,
+    /// The way sparks and splinters fly.
+    pub direction: Vec3,
+}
+
+#[derive(Drop)]
+pub struct Scene {
+    pub data: HouseData,
+    pub world: World,
+    pub items: Vec<Breakable>,
+    pub debris: Debris,
+    pub duel: Duel,
+    pub camera: DuelCamera,
+    /// The character sets of player one and two; without, blades follow built-in arcs.
+    pub rig_one: Option<Rig>,
+    pub rig_two: Option<Rig>,
+    pub one: Actor,
+    pub two: Actor,
+    brain_one: Brain,
+    brain_two: Brain,
+    nav: Nav,
+    pub phase: Phase,
+    pub phase_ticks: u32,
+    pub wins_one: u32,
+    pub wins_two: u32,
+    pub round: u32,
+    pub rounds_to_win: u32,
+    pub events: Vec<SceneEvent>,
+    /// How hard the camera shakes now, 0 to 1.
+    pub shake: f32,
+    seed: u32,
+    tactic_one: Tactic,
+    tactic_two: Tactic,
+    spark_one: u32,
+    spark_two: u32,
+}
+
+/// The tally after a round that `winner` won; 0 is a round that neither did.
+pub fn score(one: u32, two: u32, winner: u32) -> (u32, u32)
+    ensures one_never_falls { one ≤ result.0 }
+    ensures two_never_falls { two ≤ result.1 }
+    ensures first_wins_alone { winner ≡ 1 → result.1 ≡ two }
+    ensures second_wins_alone { winner ≡ 2 → result.0 ≡ one }
+    ensures a_draw_counts_for_neither { winner ≡ 0 → result.0 ≡ one }
+{
+    if winner == 1 {
+        (one.saturating_add(1), two)
+    } else if winner == 2 {
+        (one, two.saturating_add(1))
+    } else {
+        (one, two)
+    }
+}
+
+fn fresh(data: &HouseData) -> (World, Vec<Breakable>) {
+    let mut world = data.world();
+    let mut items: Vec<Breakable> = Vec::new();
+    for info in data.items.iter() {
+        let mut thing = info.build();
+        if info.solid {
+            thing.place(&mut world);
+        }
+        items.push(thing);
+    }
+    (world, items)
+}
+
+/// What a blade or a foot does to wood and paper.
+fn harm(attack: Move) -> u32 {
+    match attack {
+        Move::Heavy => 45,
+        Move::Kick => 50,
+        _ => 22,
+    }
+}
+
+impl Scene {
+    pub fn new(data: HouseData, rig_one: Option<Rig>, rig_two: Option<Rig>, one: Level, two: Level, seed: u32) -> Scene {
+        let (world, items) = fresh(&data);
+        let nav = Nav::new(&data, items.as_slice());
+        let mut scene = Scene {
+            data,
+            world,
+            items,
+            debris: Debris::new(DEBRIS),
+            duel: Duel::new(6.0),
+            camera: DuelCamera::new(),
+            rig_one,
+            rig_two,
+            one: Actor::new(),
+            two: Actor::new(),
+            brain_one: Brain::new(one, seed.wrapping_mul(2)),
+            brain_two: Brain::new(two, seed.wrapping_mul(2).wrapping_add(1)),
+            nav,
+            phase: Phase::Intro,
+            phase_ticks: 0,
+            wins_one: 0,
+            wins_two: 0,
+            round: 0,
+            rounds_to_win: 2,
+            events: Vec::new(),
+            shake: 0.0,
+            seed,
+            tactic_one: Tactic::new(seed.wrapping_mul(7)),
+            tactic_two: Tactic::new(seed.wrapping_mul(7).wrapping_add(3)),
+            spark_one: 0,
+            spark_two: 0,
+        };
+        scene.start_round();
+        scene
+    }
+
+    /// The computer's skill for each side, from the next round.
+    pub fn set_levels(&mut self, one: Level, two: Level) {
+        self.brain_one.level = one;
+        self.brain_two.level = two;
+    }
+
+    /// A new match from the first round, with a new seed.
+    pub fn restart(&mut self, seed: u32) {
+        self.seed = seed;
+        self.wins_one = 0;
+        self.wins_two = 0;
+        self.round = 0;
+        self.start_round();
+    }
+
+    fn start_round(&mut self) {
+        let (world, items) = fresh(&self.data);
+        self.nav.reset();
+        self.world = world;
+        self.items = items;
+        self.debris = Debris::new(DEBRIS);
+        self.round = self.round.saturating_add(1);
+        let mut duel = Duel::new(6.0);
+        duel.one.body.position = self.data.first.position;
+        duel.one.yaw = self.data.first.yaw;
+        duel.two.body.position = self.data.second.position;
+        duel.two.yaw = self.data.second.yaw;
+        if let Some(rig) = &self.rig_one {
+            duel.one.table = rig.table;
+        }
+        if let Some(rig) = &self.rig_two {
+            duel.two.table = rig.table;
+        }
+        self.duel = duel;
+        self.one = Actor::new();
+        self.two = Actor::new();
+        let mix = self.seed.wrapping_mul(31).wrapping_add(self.round);
+        self.brain_one = Brain::new(self.brain_one.level, mix.wrapping_mul(2));
+        self.brain_two = Brain::new(self.brain_two.level, mix.wrapping_mul(2).wrapping_add(1));
+        self.camera = DuelCamera::new();
+        self.phase = Phase::Intro;
+        self.phase_ticks = 0;
+        self.tactic_one = Tactic::new(mix.wrapping_mul(7));
+        self.tactic_two = Tactic::new(mix.wrapping_mul(7).wrapping_add(3));
+        self.stage();
+        self.spark_one = 0;
+        self.spark_two = 0;
+        self.shake = 0.0;
+        self.events.clear();
+        self.note(SceneKind::RoundStart, 0, 0, Vec3::zero(), Vec3::zero());
+    }
+
+    /// Where this round starts: face to face in one room, at bowing distance, with nothing between. Most
+    /// rounds start along a paper door, so that the room takes part from the first blow.
+    fn stage(&mut self) {
+        if self.data.rooms.len() == 0 {
+            return;
+        }
+        let mixed = self.seed.wrapping_mul(2654435761).wrapping_add(self.round.wrapping_mul(7919)) >> 8;
+        if mixed % 8 != 0 && self.along_a_screen(mixed) {
+            return;
+        }
+        let count = match u32::try_from(self.data.rooms.len()) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        // Otherwise in open floor; the first round in the middle of the house.
+        let first = if self.round <= 1 { 0 } else { mixed };
+        for k in 0..count {
+            let index = first.wrapping_add(k) % count.max(1);
+            let centre = match self.data.rooms.get(index as usize) {
+                Some(&c) => c,
+                None => continue,
+            };
+            for turn in 0..4u32 {
+                let pick = turn.wrapping_add(if self.round <= 1 { 0 } else { mixed >> 4 }) % 4;
+                let axis = if pick == 0 {
+                    Vec3::new(1.0, 0.0, 0.0)
+                } else if pick == 1 {
+                    Vec3::new(0.0, 0.0, 1.0)
+                } else if pick == 2 {
+                    Vec3::new(-1.0, 0.0, 0.0)
+                } else {
+                    Vec3::new(0.0, 0.0, -1.0)
+                };
+                if self.begin_at(centre, axis) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Both a step from a closed door and along it. False if no door has the room for that.
+    fn along_a_screen(&mut self, mixed: u32) -> bool {
+        let doors = match u32::try_from(self.data.items.len()) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        for k in 0..doors {
+            let index = mixed.wrapping_add(k.wrapping_mul(7)) % doors.max(1);
+            let (door, yaw) = match self.data.items.get(index as usize) {
+                Some(d) => {
+                    if d.prop || !d.solid {
+                        continue;
+                    }
+                    (d.position, d.yaw)
+                }
+                None => continue,
+            };
+            let turned = Quat::from_yaw(yaw);
+            let out = turned.rotate(Vec3::new(0.0, 0.0, 1.0));
+            let along = turned.rotate(Vec3::new(1.0, 0.0, 0.0));
+            let side = if mixed & 64 == 0 { out } else { out.scale(-1.0) };
+            let axis = if mixed & 128 == 0 { along } else { along.scale(-1.0) };
+            let level = Vec3::new(door.x(), 0.0, door.z());
+            if self.begin_at(level + side.scale(1.15), axis) || self.begin_at(level - side.scale(1.15), axis) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Puts the two on either side of `centre` along `axis`, if both and the camera behind each have room
+    /// and nothing is between them.
+    fn begin_at(&mut self, centre: Vec3, axis: Vec3) -> bool {
+        let a = centre - axis.scale(APART);
+        let b = centre + axis.scale(APART);
+        if !self.free(a) || !self.free(b) || !self.clear(a, b)
+            || !self.clear(a, a - axis.scale(1.4)) || !self.clear(b, b + axis.scale(1.4))
+        {
+            return false;
+        }
+        // Room on one side for the eye that shows the two meeting.
+        let across = Vec3::new(-axis.z(), 0.0, axis.x()).scale(2.6);
+        if !self.clear(centre, centre + across) && !self.clear(centre, centre - across) {
+            return false;
+        }
+        self.duel.one.body.position = a;
+        self.duel.two.body.position = b;
+        let d = b - a;
+        self.duel.one.yaw = rb_math::yaw_of(d.x(), d.z());
+        let back = a - b;
+        self.duel.two.yaw = rb_math::yaw_of(back.x(), back.z());
+        true
+    }
+
+    /// Whether nothing is in the way at chest height.
+    fn clear(&self, from: Vec3, to: Vec3) -> bool {
+        let chest = Vec3::new(0.0, 1.1, 0.0);
+        let d = to - from;
+        match self.world.sphere_cast(from + chest, d.normalize(), d.length(), 0.3) {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// Whether a fighter can stand there: on a floor and in nothing.
+    pub fn free(&self, at: Vec3) -> bool {
+        let mut on_floor = false;
+        for &f in self.data.floors.iter() {
+            let d = at - f.center;
+            if d.x().abs() <= f.half.x() && d.z().abs() <= f.half.z() {
+                on_floor = true;
+            }
+        }
+        let chest = at + Vec3::new(0.0, 0.9, 0.0);
+        let mut near: Vec<u32> = Vec::new();
+        let reach: f32 = 0.45;
+        self.world.query(sub(at.x(), reach), sub(at.z(), reach), add(at.x(), reach), add(at.z(), reach), &mut near);
+        for &index in near.iter() {
+            if let Some(shape) = self.world.get(index) {
+                if let Some(_hit) = shape.sphere_overlap(chest, reach) {
+                    return false;
+                }
+            }
+        }
+        on_floor
+    }
+
+    fn note(&mut self, kind: SceneKind, who: u32, item: u32, point: Vec3, direction: Vec3) {
+        let kick: f32 = match kind {
+            SceneKind::Hit => 0.5,
+            SceneKind::Death => 0.9,
+            SceneKind::Block => 0.25,
+            SceneKind::Parry => 0.45,
+            SceneKind::GuardBreak => 0.6,
+            SceneKind::Lock => 0.35,
+            SceneKind::Break => 0.4,
+            SceneKind::Crash => 0.7,
+            SceneKind::WallStrike => 0.2,
+            _ => 0.0,
+        };
+        self.shake = add(self.shake, kick).min(1.0);
+        self.events.push(SceneEvent { kind, who, item, point, direction });
+    }
+
+    /// One tick of 1/60 s of real time. `None` lets the computer play that fighter.
+    pub fn update(&mut self, one: Option<Intent>, two: Option<Intent>) {
+        self.events.clear();
+        self.shake = mul(self.shake, 0.88);
+        self.phase_ticks = self.phase_ticks.saturating_add(1);
+        match self.phase {
+            Phase::Intro => {
+                self.simulate(Some(Intent::none()), Some(Intent::none()));
+                if self.phase_ticks >= INTRO_TICKS {
+                    self.enter(Phase::Fight);
+                }
+            }
+            Phase::Fight => {
+                self.simulate(one, two);
+                if self.duel.over() {
+                    self.enter(Phase::FinalBlow);
+                    let winner = self.duel.winner();
+                    let at = if winner == 1 { self.duel.two.body.position } else { self.duel.one.body.position };
+                    self.note(SceneKind::FinalBlow, winner, 0, at, Vec3::zero());
+                }
+            }
+            Phase::FinalBlow => {
+                if self.phase_ticks % SLOW == 0 {
+                    self.simulate(Some(Intent::none()), Some(Intent::none()));
+                }
+                if self.phase_ticks >= FINAL_TICKS {
+                    let winner = self.duel.winner();
+                    let (one, two) = score(self.wins_one, self.wins_two, winner);
+                    self.wins_one = one;
+                    self.wins_two = two;
+                    self.enter(Phase::RoundOver);
+                    self.note(SceneKind::RoundEnd, winner, 0, Vec3::zero(), Vec3::zero());
+                }
+            }
+            Phase::RoundOver => {
+                self.simulate(Some(Intent::none()), Some(Intent::none()));
+                if self.phase_ticks >= OVER_TICKS {
+                    if self.wins_one >= self.rounds_to_win || self.wins_two >= self.rounds_to_win {
+                        let winner = if self.wins_one > self.wins_two { 1 } else { 2 };
+                        self.enter(Phase::MatchOver);
+                        self.note(SceneKind::MatchEnd, winner, 0, Vec3::zero(), Vec3::zero());
+                    } else {
+                        self.start_round();
+                    }
+                }
+            }
+            Phase::MatchOver => {
+                self.simulate(Some(Intent::none()), Some(Intent::none()));
+            }
+        }
+    }
+
+    fn enter(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.phase_ticks = 0;
+    }
+
+    /// How fast the world runs for the renderer: 1, or slower on the last blow.
+    pub fn time_scale(&self) -> f32 {
+        match self.phase {
+            Phase::FinalBlow => 0.25,
+            _ => 1.0,
+        }
+    }
+
+    /// Poses both skeletons and gives the duel their blades and bodies.
+    fn pose(&mut self) {
+        let moving = self.duel.hit_stop == 0;
+        if let Some(rig) = &self.rig_one {
+            let fighter = self.duel.one;
+            self.one.animate(rig, fighter, moving);
+            self.duel.blade_one = if fighter.sword_in_hand() { Some(self.one.blade(rig)) } else { None };
+            self.one.capsules(rig, &mut self.duel.hurt_one);
+        }
+        if let Some(rig) = &self.rig_two {
+            let fighter = self.duel.two;
+            self.two.animate(rig, fighter, moving);
+            self.duel.blade_two = if fighter.sword_in_hand() { Some(self.two.blade(rig)) } else { None };
+            self.two.capsules(rig, &mut self.duel.hurt_two);
+        }
+    }
+
+    fn think(&mut self, who: u32) -> Intent {
+        let (me, them) = if who == 1 { (self.duel.one, self.duel.two) } else { (self.duel.two, self.duel.one) };
+        let brain = if who == 1 { &mut self.brain_one } else { &mut self.brain_two };
+        let before = brain.telling();
+        let intent = brain.think(me, them);
+        let began = brain.telling() && !before;
+        if began {
+            self.note(SceneKind::Tell, who, 0, me.body.position + Vec3::new(0.0, 1.5, 0.0), me.forward());
+        }
+        let tactic = if who == 1 { &mut self.tactic_one } else { &mut self.tactic_two };
+        let doors = self.data.items.as_slice();
+        guide(intent, me, them, &self.world, &mut self.nav, self.items.as_slice(), doors, tactic)
+    }
+
+    fn simulate(&mut self, one: Option<Intent>, two: Option<Intent>) {
+        let first = match one {
+            Some(intent) => intent,
+            None => self.think(1),
+        };
+        let second = match two {
+            Some(intent) => intent,
+            None => self.think(2),
+        };
+        self.pose();
+        self.duel.step(&self.world, first, second);
+        self.pass_on();
+        if self.duel.hit_stop == 0 {
+            self.blades(1);
+            self.blades(2);
+            self.bodies(1);
+            self.bodies(2);
+        }
+        self.debris.step(&self.world, 1.0 / 60.0);
+        if let Some(rig) = &self.rig_one {
+            if self.one.fall(rig, self.duel.one, &self.world) {
+                let at = self.duel.one.body.position;
+                self.note(SceneKind::BodyFall, 1, 0, at, Vec3::zero());
+            }
+        }
+        if let Some(rig) = &self.rig_two {
+            if self.two.fall(rig, self.duel.two, &self.world) {
+                let at = self.duel.two.body.position;
+                self.note(SceneKind::BodyFall, 2, 0, at, Vec3::zero());
+            }
+        }
+        self.camera.update(&self.world, self.duel.one.body.position, self.duel.two.body.position);
+    }
+
+    fn pass_on(&mut self) {
+        let mut list: Vec<(EventKind, u32, Vec3)> = Vec::new();
+        for e in self.duel.events.iter() {
+            list.push((e.kind, e.who, e.point));
+        }
+        for &(kind, who, point) in list.as_slice() {
+            let kind = match kind {
+                EventKind::Swing => SceneKind::Swing,
+                EventKind::Wound => SceneKind::Hit,
+                EventKind::Death => SceneKind::Death,
+                EventKind::Block => SceneKind::Block,
+                EventKind::Parry => SceneKind::Parry,
+                EventKind::GuardBreak => SceneKind::GuardBreak,
+                EventKind::Lock => SceneKind::Lock,
+                EventKind::LockBroken => SceneKind::LockBroken,
+                EventKind::Draw => SceneKind::Draw,
+            };
+            let other = if who == 1 { self.duel.one.forward() } else { self.duel.two.forward() };
+            self.note(kind, who, 0, point, other);
+        }
+    }
+
+    /// A live blade against the doors, the props, the paper and the walls.
+    fn blades(&mut self, who: u32) {
+        let (from, to, swing) = match self.duel.sweep(who) {
+            Some(sweep) => sweep,
+            None => return,
+        };
+        let fighter = if who == 1 { self.duel.one } else { self.duel.two };
+        let attack = match fighter.action {
+            Action::Attack(attack) => attack,
+            _ => return,
+        };
+        let way = (to.tip - from.tip).normalize();
+        let mut notes: Vec<(SceneKind, u32)> = Vec::new();
+        let mut struck = false;
+        let mut next: u32 = 0;
+        for thing in self.items.iter_mut() {
+            let i = next;
+            next = next.saturating_add(1);
+            let d = thing.position - to.base;
+            if d.x().abs() > 2.0 || d.z().abs() > 2.0 {
+                continue;
+            }
+            let whole = thing.durability.health > 0;
+            if thing.slash(from.base, from.tip, to.base, to.tip, harm(attack), swing, &mut self.debris, &mut self.world) {
+                struck = true;
+                if whole && thing.durability.health == 0 {
+                    notes.push((SceneKind::Break, i));
+                } else {
+                    notes.push((SceneKind::Cut, i));
+                }
+            }
+        }
+        for &(kind, i) in notes.as_slice() {
+            if kind == SceneKind::Break {
+                self.nav.open(i);
+            }
+            self.note(kind, who, i, to.tip, way);
+        }
+        let last = if who == 1 { self.spark_one } else { self.spark_two };
+        if !struck && swing != last {
+            let blade = to.tip - to.base;
+            let length = blade.length();
+            if let Some(hit) = self.world.ray_cast(to.base, blade.normalize(), length) {
+                if who == 1 {
+                    self.spark_one = swing;
+                } else {
+                    self.spark_two = swing;
+                }
+                self.note(SceneKind::WallStrike, who, 0, hit.point, hit.normal);
+            }
+        }
+    }
+
+    /// A fighter's body against debris, and through doors when it is fast.
+    fn bodies(&mut self, who: u32) {
+        let fighter = if who == 1 { self.duel.one } else { self.duel.two };
+        let capsule = fighter.body.capsule();
+        let velocity = fighter.drive;
+        if fighter.vitals.alive() {
+            let _ = self.debris.shove(capsule, velocity);
+        }
+        let mut broke: Vec<u32> = Vec::new();
+        let mut next: u32 = 0;
+        for thing in self.items.iter_mut() {
+            let i = next;
+            next = next.saturating_add(1);
+            let d = thing.position - fighter.body.position;
+            if d.x().abs() > 2.0 || d.z().abs() > 2.0 || thing.collider == None {
+                continue;
+            }
+            if thing.crash(capsule, velocity, &mut self.debris, &mut self.world) {
+                broke.push(i);
+            }
+        }
+        for &i in broke.as_slice() {
+            self.nav.open(i);
+            self.note(SceneKind::Crash, who, i, fighter.body.position + Vec3::new(0.0, 1.0, 0.0), velocity.normalize());
+            self.note(SceneKind::Break, who, i, fighter.body.position + Vec3::new(0.0, 1.0, 0.0), velocity.normalize());
+        }
+    }
+
+    /// A hash of what decides the future.
+    pub fn hash(&self, seed: u64) -> u64 {
+        let mut h = self.duel.hash(seed);
+        for thing in self.items.iter() {
+            h = rb_combat::duel::fold(h, thing.durability.health);
+            h = rb_combat::duel::fold(h, thing.attached());
+        }
+        for body in self.debris.bodies.iter() {
+            h = rb_combat::duel::fold(h, body.position.x().to_bits());
+            h = rb_combat::duel::fold(h, body.position.y().to_bits());
+            h = rb_combat::duel::fold(h, body.position.z().to_bits());
+        }
+        rb_combat::duel::fold(h, self.round)
+    }
+}

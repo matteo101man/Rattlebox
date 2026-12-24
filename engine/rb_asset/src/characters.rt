@@ -1,0 +1,224 @@
+//! `assets/characters/characters.json`: files, attachments, hit capsules and the numbers of every clip.
+
+use std::vec::Vec;
+
+use rb_codec::json::{self, Value};
+
+use crate::Error;
+use crate::fields::{flag, float, float_or, floats, list, maybe_float, member, text, window};
+
+#[derive(Drop)]
+pub struct Attachment {
+    /// "drawn", "sheathed", "scabbard", "left_hand".
+    pub name: Vec<u8>,
+    /// Empty when nothing is attached (a grip frame only).
+    pub model: Vec<u8>,
+    pub joint: Vec<u8>,
+}
+
+/// Which joint of this set plays a part the game asks for ("hand_r_weapon", "hips", "head", "foot_l").
+#[derive(Drop)]
+pub struct Role {
+    pub role: Vec<u8>,
+    pub joint: Vec<u8>,
+}
+
+/// The sword in its own space.
+#[derive(Clone, Copy)]
+pub struct Weapon {
+    pub blade_base: [f32; 3],
+    pub blade_tip: [f32; 3],
+    pub left_grip: [f32; 3],
+}
+
+/// A capsule fixed to a bone.
+#[derive(Drop)]
+pub struct Capsule {
+    pub bone: Vec<u8>,
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub radius: f32,
+}
+
+/// A move in code that goes with a clip (a dodge).
+#[derive(Clone, Copy)]
+pub struct Motion {
+    pub distance: f32,
+    pub from_time: f32,
+    pub to_time: f32,
+    /// x and z in the character's space.
+    pub direction: [f32; 2],
+}
+
+/// A named instant of a clip.
+#[derive(Drop)]
+pub struct Event {
+    pub name: Vec<u8>,
+    pub time: f32,
+}
+
+#[derive(Drop)]
+pub struct ClipInfo {
+    pub name: Vec<u8>,
+    pub duration: f32,
+    pub frames: u32,
+    pub looping: bool,
+    /// Metres a second for a loop that walks.
+    pub ground_speed: f32,
+    pub hit_window: Option<[f32; 2]>,
+    pub combo_window: Option<[f32; 2]>,
+    pub parry_window: Option<[f32; 2]>,
+    pub invulnerable: Option<[f32; 2]>,
+    pub cancel: Option<f32>,
+    pub block_from: Option<f32>,
+    pub chain_time: Option<f32>,
+    /// The clip that a combo goes on to; empty for none.
+    pub next: Vec<u8>,
+    pub motion: Option<Motion>,
+    pub events: Vec<Event>,
+    pub hold_last_frame: bool,
+}
+
+#[derive(Drop)]
+pub struct Characters {
+    pub player_file: Vec<u8>,
+    pub rival_file: Vec<u8>,
+    pub animations_file: Vec<u8>,
+    pub katana_file: Vec<u8>,
+    pub scabbard_file: Vec<u8>,
+    pub fps: f32,
+    pub joints: u32,
+    pub attachments: Vec<Attachment>,
+    pub weapon: Weapon,
+    pub capsules: Vec<Capsule>,
+    pub clips: Vec<ClipInfo>,
+    /// Optional in the file. A role that is not listed is a joint of the same name.
+    pub roles: Vec<Role>,
+}
+
+impl Characters {
+    /// The joint that plays `role`: what `roles` says, else the role's own name.
+    pub fn joint<'a>(&'a self, role: &'a [u8]) -> &'a [u8] {
+        for r in self.roles.as_slice() {
+            if r.role.as_slice() == role {
+                return r.joint.as_slice();
+            }
+        }
+        role
+    }
+
+    pub fn clip(&self, name: &[u8]) -> Option<&ClipInfo> {
+        for c in self.clips.as_slice() {
+            if c.name.as_slice() == name {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
+fn motion(v: &Value) -> Option<Motion> {
+    let m = v.get("move")?;
+    Some(Motion {
+        distance: float_or(m, "distance", 0.0),
+        from_time: float_or(m, "from_time", 0.0),
+        to_time: float_or(m, "to_time", 0.0),
+        direction: match window(m, "direction_gltf_xz") {
+            Some(d) => d,
+            None => [0.0, 0.0],
+        },
+    })
+}
+
+fn clip(name: &[u8], v: &Value) -> Result<ClipInfo, Error> {
+    let mut events: Vec<Event> = Vec::new();
+    if let Some(e) = v.get("events") {
+        for m in e.members() {
+            if let Some(time) = m.value.as_f32() {
+                events.push(Event { name: crate::fields::copy(&m.key), time });
+            }
+        }
+    }
+    let frames = match v.get("frames") {
+        Some(f) => match f.as_u32() {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    };
+    Ok(ClipInfo {
+        name: crate::fields::copy(name),
+        duration: float(v, "duration")?,
+        frames,
+        looping: flag(v, "loop"),
+        ground_speed: float_or(v, "ground_speed", 0.0),
+        hit_window: window(v, "hit_window"),
+        combo_window: window(v, "combo_window"),
+        parry_window: window(v, "parry_window"),
+        invulnerable: window(v, "invulnerable"),
+        cancel: maybe_float(v, "cancel"),
+        block_from: maybe_float(v, "block_from"),
+        chain_time: maybe_float(v, "chain_time"),
+        next: text(v, "next"),
+        motion: motion(v),
+        events,
+        hold_last_frame: flag(v, "hold_last_frame"),
+    })
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Characters, Error> {
+    let root = json::parse(bytes)?;
+    let files = member(&root, "files")?;
+    let space = member(&root, "weapon_space")?;
+    let mut attachments: Vec<Attachment> = Vec::new();
+    for m in member(&root, "attachments")?.members() {
+        attachments.push(Attachment {
+            name: crate::fields::copy(&m.key),
+            model: text(&m.value, "model"),
+            joint: text(&m.value, "joint"),
+        });
+    }
+    let mut capsules: Vec<Capsule> = Vec::new();
+    for c in list(&root, "capsules") {
+        capsules.push(Capsule {
+            bone: text(c, "bone"),
+            a: floats::<3>(c, "a")?,
+            b: floats::<3>(c, "b")?,
+            radius: float(c, "radius")?,
+        });
+    }
+    let mut clips: Vec<ClipInfo> = Vec::new();
+    for m in member(&root, "clips")?.members() {
+        clips.push(clip(&m.key, &m.value)?);
+    }
+    let mut roles: Vec<Role> = Vec::new();
+    if let Some(table) = root.get("roles") {
+        for m in table.members() {
+            if let Some(joint) = m.value.as_bytes() {
+                roles.push(Role { role: crate::fields::copy(&m.key), joint: crate::fields::copy(joint) });
+            }
+        }
+    }
+    let joints = match member(&root, "joints")?.as_u32() {
+        Some(n) => n,
+        None => return Err(Error::Invalid("joint count")),
+    };
+    Ok(Characters {
+        player_file: text(files, "player"),
+        rival_file: text(files, "rival"),
+        animations_file: text(files, "animations"),
+        katana_file: text(files, "katana"),
+        scabbard_file: text(files, "scabbard"),
+        fps: float(&root, "fps")?,
+        joints,
+        attachments,
+        weapon: Weapon {
+            blade_base: floats::<3>(space, "blade_base")?,
+            blade_tip: floats::<3>(space, "blade_tip")?,
+            left_grip: floats::<3>(space, "left_grip")?,
+        },
+        capsules,
+        clips,
+        roles,
+    })
+}

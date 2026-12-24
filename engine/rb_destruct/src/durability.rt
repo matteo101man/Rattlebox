@@ -1,0 +1,37 @@
+//! The health of a thing. It only falls, and one swing counts once.
+
+#[derive(Clone, Copy)]
+pub struct Durability {
+    pub health: u32,
+    /// The number of the last swing that counted. Swing numbers start at 1.
+    pub last_swing: u32,
+}
+
+impl Durability {
+    pub fn new(health: u32) -> Durability {
+        Durability { health, last_swing: 0 }
+    }
+
+    /// Returns whether the swing counted.
+    pub fn take(&mut self, swing: u32, damage: u32) -> bool
+        ensures { self.new.health ≤ self.old.health }
+        ensures { swing ≡ self.old.last_swing → self.new.health ≡ self.old.health }
+        ensures { self.new.last_swing ≡ swing }
+    {
+        if swing == self.last_swing {
+            return false;
+        }
+        self.last_swing = swing;
+        if self.health == 0 {
+            return false;
+        }
+        self.health = self.health.saturating_sub(damage);
+        true
+    }
+
+    pub fn destroy(&mut self)
+        ensures { self.new.health ≤ self.old.health }
+    {
+        self.health = 0;
+    }
+}

@@ -1,0 +1,79 @@
+//! Flat shapes, made of the quads that the UI pass can draw: there are no triangle meshes.
+
+use crate::canvas::{Canvas, Sprite};
+use crate::num::{add, div, floor, max, min, mul, sub};
+
+pub fn rect(canvas: &mut Canvas, center: [f32; 2], size: [f32; 2], rotation: f32, color: [u8; 4], z: i32) {
+    let mut s = Sprite::new(center, size, color);
+    s.rotation = rotation;
+    s.z = z;
+    canvas.push(s);
+}
+
+/// A filled circle.
+pub fn disc(canvas: &mut Canvas, center: [f32; 2], radius: f32, color: [u8; 4], z: i32) {
+    let mut s = Sprite::new(center, [mul(radius, 2.0), mul(radius, 2.0)], color);
+    s.radius = radius;
+    s.z = z;
+    canvas.push(s);
+}
+
+/// A circle's outline, `width` wide inside the radius.
+pub fn ring(canvas: &mut Canvas, center: [f32; 2], radius: f32, width: f32, color: [u8; 4], z: i32) {
+    let mut s = Sprite::new(center, [mul(radius, 2.0), mul(radius, 2.0)], [color[0], color[1], color[2], 0]);
+    s.radius = radius;
+    s.border = width;
+    s.border_color = color;
+    s.z = z;
+    canvas.push(s);
+}
+
+/// A straight line from `a` to `b`.
+pub fn line(canvas: &mut Canvas, a: [f32; 2], b: [f32; 2], width: f32, color: [u8; 4], z: i32) {
+    let dx = sub(b[0], a[0]);
+    let dy = sub(b[1], a[1]);
+    let length_of = add(mul(dx, dx), mul(dy, dy)).sqrt();
+    let angle = rb_math::yaw_of(dy, dx);
+    let middle = [mul(add(a[0], b[0]), 0.5), mul(add(a[1], b[1]), 0.5)];
+    rect(canvas, middle, [length_of, width], angle, color, z);
+}
+
+/// The most strips of one polygon.
+const MAX_STRIPS: u32 = 1024;
+
+/// A filled convex polygon, as level strips `strip` world units high. Use a strip of one screen pixel
+/// (1 / zoom) for smooth slopes.
+pub fn polygon(canvas: &mut Canvas, points: &[[f32; 2]], strip: f32, color: [u8; 4], z: i32) {
+    let Some(first) = points.first() else { return };
+    let mut low = first[1];
+    let mut high = first[1];
+    for p in points {
+        low = min(low, p[1]);
+        high = max(high, p[1]);
+    }
+    if !(strip > 0.0 && high > low) {
+        return;
+    }
+    let strips = rb_math::scalar::to_u32(floor(add(div(sub(high, low), strip), 0.999))).min(MAX_STRIPS);
+    for k in 0..strips {
+        let bottom = add(low, mul(crate::num::of_u32(k), strip));
+        let top = min(add(bottom, strip), high);
+        let y = mul(add(bottom, top), 0.5);
+        // A level line crosses a convex outline twice.
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let n = points.len();
+        for i in 0..n {
+            let next = if i.saturating_add(1) < n { i.saturating_add(1) } else { 0 };
+            let (Some(a), Some(b)) = (points.get(i), points.get(next)) else { continue };
+            if (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y) {
+                let x = add(a[0], mul(sub(b[0], a[0]), div(sub(y, a[1]), sub(b[1], a[1]))));
+                left = min(left, x);
+                right = max(right, x);
+            }
+        }
+        if right > left {
+            rect(canvas, [mul(add(left, right), 0.5), y], [sub(right, left), sub(top, bottom)], 0.0, color, z);
+        }
+    }
+}

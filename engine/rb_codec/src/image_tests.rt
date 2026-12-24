@@ -1,0 +1,95 @@
+//! JPEG against libjpeg, interlaced PNG and Radiance pictures, and damaged files.
+
+use std::vec::Vec;
+
+use crate::image_cases::{ADAM7, HDR_FLAT, HDR_OLD, HDR_RLE, HDR_VALUES, JPEGS};
+use crate::{Error, hdr, jpeg, png};
+
+#[test]
+fn jpeg_matches_libjpeg()
+    panics_only_if { ⊤ }
+{
+    for (file, want, width, height) in JPEGS {
+        let Ok(image) = jpeg::decode(file) else { panic!("decode") };
+        assert!(image.width == width && image.height == height && image.pixels.len() == want.len());
+        let mut sum = 0u64;
+        for (&a, &b) in image.pixels.iter().zip(want) {
+            let d = a.abs_diff(b);
+            // libjpeg rounds its transform and its chroma filter a little differently.
+            assert!(d <= 3);
+            sum = sum.saturating_add(d as u64);
+        }
+        assert!(sum < image.pixels.len() as u64);
+    }
+}
+
+#[test]
+fn jpeg_refuses()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(jpeg::decode(b"not a picture"), Err(Error::Invalid)));
+    assert!(matches!(jpeg::decode(&[0xff, 0xd8]), Err(Error::Truncated)));
+    assert!(matches!(jpeg::decode(&[0xff, 0xd8, 0xff, 0xd9]), Err(Error::Invalid)));
+    // Arithmetic coding.
+    assert!(matches!(jpeg::decode(&[0xff, 0xd8, 0xff, 0xc9, 0, 2]), Err(Error::Unsupported)));
+}
+
+/// Every cut and many changed bytes of every picture: a result or an error, never a panic.
+#[test]
+fn jpeg_damaged()
+    panics_only_if { ⊤ }
+{
+    let mut state = 1u32;
+    for (file, _, _, _) in JPEGS {
+        for cut in 0..file.len() {
+            let Some(head) = file.get(..cut) else { panic!("cut") };
+            let _ = jpeg::decode(head);
+        }
+        for _ in 0..600u32 {
+            let mut bad: Vec<u8> = Vec::new();
+            bad.extend_from_slice(file);
+            for _ in 0..3u32 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let at = (state >> 8) as usize % bad.len().max(1);
+                if let Some(b) = bad.get_mut(at) {
+                    *b = (state & 255) as u8;
+                }
+            }
+            if let Ok(image) = jpeg::decode(&bad) {
+                assert!(image.pixels.len() == (image.width as usize).saturating_mul(image.height as usize).saturating_mul(4));
+            }
+        }
+    }
+}
+
+#[test]
+fn interlaced_png()
+    panics_only_if { ⊤ }
+{
+    for (file, want, width, height) in ADAM7 {
+        let Ok(image) = png::decode16(file) else { panic!("decode") };
+        assert!(image.width == width && image.height == height && image.pixels.as_slice() == want);
+        for cut in 0..file.len() {
+            let Some(head) = file.get(..cut) else { panic!("cut") };
+            assert!(png::decode(head).is_err());
+        }
+    }
+}
+
+#[test]
+fn radiance_pictures()
+    panics_only_if { ⊤ }
+{
+    let files: [&[u8]; 3] = [&HDR_FLAT, &HDR_RLE, &HDR_OLD];
+    for file in files {
+        let Ok(image) = hdr::decode(file) else { panic!("decode") };
+        assert!(image.width == 12 && image.height == 3 && image.pixels.len() == HDR_VALUES.len());
+        for (a, b) in image.pixels.iter().zip(HDR_VALUES.iter()) {
+            assert!(a.to_bits() == b.to_bits());
+        }
+        for cut in 0..file.len() {
+            let Some(head) = file.get(..cut) else { panic!("cut") };
+            assert!(hdr::decode(head).is_err());
+        }
+    }
+}

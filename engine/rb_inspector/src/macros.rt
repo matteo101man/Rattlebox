@@ -1,0 +1,46 @@
+/// Implements `Inspect` for an `rb_ecs` world, for the listed components.
+#[macro_export]
+macro_rules! inspect_world {
+    ($World:ident { $($comp:ident : $ty:ty),* $(,)? }) => {
+        impl $crate::Inspect for $World {
+            fn entities(&self) -> Vec<u32> {
+                let mut out = Vec::new();
+                let mut at: usize = 0;
+                while at < self.entities.slots() {
+                    let Some((entity, next)) = self.entities.next_live(at) else { break };
+                    out.push(entity.index);
+                    if next <= at {
+                        break;
+                    }
+                    at = next;
+                }
+                out
+            }
+
+            fn parts(&self, entity: u32) -> Vec<$crate::Part> {
+                let mut out = Vec::new();
+                if let Some(entity) = self.entities.at_index(entity) {
+                    $(
+                        if let Some(value) = self.$comp.get(entity) {
+                            out.push($crate::Part { kind: String::from(stringify!($comp)), fields: rb_reflect::to_fields(value) });
+                        }
+                    )*
+                }
+                out
+            }
+
+            fn store(&mut self, entity: u32, kind: &str, fields: &rb_reflect::Fields) -> bool {
+                let Some(entity) = self.entities.at_index(entity) else { return false };
+                $(
+                    if kind == stringify!($comp) {
+                        return match rb_reflect::from_fields::<$ty>(fields) {
+                            Some(value) => self.insert(entity, value),
+                            None => false,
+                        };
+                    }
+                )*
+                false
+            }
+        }
+    };
+}

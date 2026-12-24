@@ -1,0 +1,126 @@
+//! Quaternions, with the lanes x, y, z, w.
+
+use crate::trig::sin_cos;
+use crate::vec::Vec3;
+use core::ops::Mul;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use crate::scalar::add;
+use rb_lanes::{plain, real};
+
+#[derive(Clone, Copy)]
+pub struct Quat(pub f32x4);
+
+impl Quat {
+    #[inline]
+    pub fn identity() -> Quat {
+        Quat(f32x4::from_array([0.0, 0.0, 0.0, 1.0]))
+    }
+
+    #[inline]
+    pub fn from_array(a: [f32; 4]) -> Quat {
+        Quat(f32x4::from_array(a))
+    }
+
+    /// A turn about +Y by `yaw`.
+    pub fn from_yaw(yaw: f32) -> Quat {
+        Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), yaw)
+    }
+
+    /// The shortest turn that takes the direction `from` to the direction `to`.
+    pub fn between(from: Vec3, to: Vec3) -> Quat {
+        let a = from.normalize();
+        let b = to.normalize();
+        let d = a.dot(b);
+        if d < -0.9999 {
+            let mut axis = Vec3::new(1.0, 0.0, 0.0).cross(a);
+            if axis.length_squared() < 0.01 {
+                axis = Vec3::new(0.0, 0.0, 1.0).cross(a);
+            }
+            let n = axis.normalize().0.to_array();
+            return Quat(f32x4::from_array([n[0], n[1], n[2], 0.0]));
+        }
+        let c = a.cross(b).0.to_array();
+        Quat(f32x4::from_array([c[0], c[1], c[2], add(1.0, d)])).normalize()
+    }
+
+    /// The axis has length 1.
+    #[inline]
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+        let (s, c) = sin_cos(plain(real(angle) * real(0.5)));
+        let a = (axis.0 * f32x4::splat(s)).to_array();
+        Quat(f32x4::from_array([a[0], a[1], a[2], c]))
+    }
+
+    #[inline]
+    pub fn dot(self, other: Quat) -> f32 {
+        (self.0 * other.0).reduce_sum()
+    }
+
+    #[inline]
+    pub fn normalize(self) -> Quat {
+        let squared = self.dot(self);
+        if squared > 0.0 {
+            Quat(self.0 / f32x4::splat(squared.sqrt()))
+        } else {
+            Quat::identity()
+        }
+    }
+
+    #[inline]
+    pub fn conjugate(self) -> Quat {
+        Quat(self.0 * f32x4::from_array([-1.0, -1.0, -1.0, 1.0]))
+    }
+
+    /// Rotates a vector by a quaternion of length 1.
+    #[inline]
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let q = self.0.to_array();
+        let axis = Vec3::new(q[0], q[1], q[2]);
+        let t = axis.cross(v).scale(2.0);
+        v + t.scale(q[3]) + axis.cross(t)
+    }
+
+    /// The shorter way to `end`, by a normalized straight blend: close to `slerp` and much cheaper.
+    #[inline]
+    pub fn nlerp(self, end: Quat, t: f32) -> Quat {
+        let other = if self.dot(end) < 0.0 { -end.0 } else { end.0 };
+        Quat(self.0 + (other - self.0) * f32x4::splat(t)).normalize()
+    }
+
+    /// The shorter way from `self` to `end`, at `t` from 0 to 1.
+    pub fn slerp(self, end: Quat, t: f32) -> Quat {
+        let dot = self.dot(end);
+        let (end, dot) = if dot < 0.0 {
+            (Quat(-end.0), plain(-real(dot)))
+        } else {
+            (end, dot)
+        };
+        if dot > 0.9995 {
+            let mixed = self.0 + (end.0 - self.0) * f32x4::splat(t);
+            return Quat(mixed).normalize();
+        }
+        let theta = dot.acos();
+        let (sin_theta, _) = sin_cos(theta);
+        let (from, _) = sin_cos(plain((real(1.0) - real(t)) * real(theta)));
+        let (to, _) = sin_cos(plain(real(t) * real(theta)));
+        let mixed = self.0 * f32x4::splat(from) + end.0 * f32x4::splat(to);
+        Quat(mixed / f32x4::splat(sin_theta)).normalize()
+    }
+}
+
+/// `a * b` turns by `b` first, then by `a`.
+impl Mul for Quat {
+    type Output = Quat;
+
+    #[inline]
+    fn mul(self, other: Quat) -> Quat {
+        let a = self.0.to_array();
+        let b = other.0;
+        let by_w = f32x4::splat(a[3]) * b;
+        let by_x = f32x4::splat(a[0]) * b.swizzle([3, 2, 1, 0]) * f32x4::from_array([1.0, -1.0, 1.0, -1.0]);
+        let by_y = f32x4::splat(a[1]) * b.swizzle([2, 3, 0, 1]) * f32x4::from_array([1.0, 1.0, -1.0, -1.0]);
+        let by_z = f32x4::splat(a[2]) * b.swizzle([1, 0, 3, 2]) * f32x4::from_array([-1.0, 1.0, 1.0, -1.0]);
+        Quat(by_w + by_x + by_y + by_z)
+    }
+}

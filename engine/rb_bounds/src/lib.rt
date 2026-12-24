@@ -1,0 +1,210 @@
+//! Bounding volumes and their tests, for culling, picking and broad checks. Contact response and the
+//! combat shapes belong to rb_physics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rb_math::{Affine, Vec3};
+use rb_math::scalar::{add, clamp, div, less, more, mul, sub};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ray {
+    pub origin: Vec3,
+    /// Of length 1, so that distances are in world units.
+    pub direction: Vec3,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Aabb {
+    pub low: Vec3,
+    pub high: Vec3,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Sphere {
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+/// All points within `radius` of the segment from `a` to `b`.
+#[derive(Clone, Copy, Drop)]
+pub struct Capsule {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+
+fn min3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(less(a.x(), b.x()), less(a.y(), b.y()), less(a.z(), b.z()))
+}
+
+fn max3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(more(a.x(), b.x()), more(a.y(), b.y()), more(a.z(), b.z()))
+}
+
+/// The point of the segment nearest to `p`.
+pub fn nearest_on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    let along = b - a;
+    let length = along.length_squared();
+    if length > 0.0 {
+        let t = clamp(div((p - a).dot(along), length), 0.0, 1.0);
+        a + along.scale(t)
+    } else {
+        a
+    }
+}
+
+impl Aabb {
+    pub fn new(a: Vec3, b: Vec3) -> Aabb {
+        Aabb { low: min3(a, b), high: max3(a, b) }
+    }
+
+    /// The smallest box holding every point; `None` for no points.
+    pub fn from_points(points: &[Vec3]) -> Option<Aabb>
+        ensures empty { length points.now ≡ 0 → result ≡ None }
+        ensures found { 0 < length points.now → result ≢ None }
+    {
+        if points.len() == 0 {
+            return None;
+        }
+        let first = points[0];
+        let mut low = first;
+        let mut high = first;
+        for &p in points {
+            low = min3(low, p);
+            high = max3(high, p);
+        }
+        Some(Aabb { low, high })
+    }
+
+    pub fn center(&self) -> Vec3 {
+        (self.low + self.high).scale(0.5)
+    }
+
+    pub fn half_size(&self) -> Vec3 {
+        (self.high - self.low).scale(0.5)
+    }
+
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.x() >= self.low.x() && p.x() <= self.high.x()
+            && p.y() >= self.low.y() && p.y() <= self.high.y()
+            && p.z() >= self.low.z() && p.z() <= self.high.z()
+    }
+
+    /// Touching counts.
+    pub fn intersects(&self, other: Aabb) -> bool {
+        self.low.x() <= other.high.x() && other.low.x() <= self.high.x()
+            && self.low.y() <= other.high.y() && other.low.y() <= self.high.y()
+            && self.low.z() <= other.high.z() && other.low.z() <= self.high.z()
+    }
+
+    pub fn merge(&self, other: Aabb) -> Aabb {
+        Aabb { low: min3(self.low, other.low), high: max3(self.high, other.high) }
+    }
+
+    pub fn grow(&self, by: f32) -> Aabb {
+        let by = Vec3::splat(by);
+        Aabb { low: self.low - by, high: self.high + by }
+    }
+
+    pub fn closest_point(&self, p: Vec3) -> Vec3 {
+        min3(max3(p, self.low), self.high)
+    }
+
+    pub fn bounding_sphere(&self) -> Sphere {
+        Sphere { center: self.center(), radius: self.half_size().length() }
+    }
+
+    /// The box around this one after the transform.
+    pub fn transformed(&self, by: Affine) -> Aabb {
+        let center = by.transform_point(self.center());
+        let h = self.half_size();
+        let abs = |v: Vec3| max3(v, -v);
+        let half = abs(by.transform_vector(Vec3::new(h.x(), 0.0, 0.0)))
+            + abs(by.transform_vector(Vec3::new(0.0, h.y(), 0.0)))
+            + abs(by.transform_vector(Vec3::new(0.0, 0.0, h.z())));
+        Aabb { low: center - half, high: center + half }
+    }
+
+    /// Distance along the ray to the box, 0 from inside, `None` if it misses.
+    pub fn ray(&self, ray: Ray) -> Option<f32> {
+        let origin = ray.origin.to_array();
+        let direction = ray.direction.to_array();
+        let low = self.low.to_array();
+        let high = self.high.to_array();
+        let mut near: f32 = 0.0;
+        let mut far: f32 = f32::MAX;
+        let mut axis: usize = 0;
+        while axis < 3 {
+            let o = origin[axis];
+            let d = direction[axis];
+            if d > 0.0 || d < 0.0 {
+                let t0 = div(sub(low[axis], o), d);
+                let t1 = div(sub(high[axis], o), d);
+                near = more(near, less(t0, t1));
+                far = less(far, more(t0, t1));
+            } else if o < low[axis] || o > high[axis] {
+                return None;
+            }
+            axis += 1;
+        }
+        if near <= far { Some(near) } else { None }
+    }
+}
+
+impl Sphere {
+    pub fn contains(&self, p: Vec3) -> bool {
+        (p - self.center).length_squared() <= mul(self.radius, self.radius)
+    }
+
+    pub fn intersects(&self, other: Sphere) -> bool {
+        let reach = add(self.radius, other.radius);
+        (other.center - self.center).length_squared() <= mul(reach, reach)
+    }
+
+    pub fn intersects_aabb(&self, other: Aabb) -> bool {
+        self.contains(other.closest_point(self.center))
+    }
+
+    pub fn aabb(&self) -> Aabb {
+        let r = Vec3::splat(self.radius);
+        Aabb { low: self.center - r, high: self.center + r }
+    }
+
+    pub fn ray(&self, ray: Ray) -> Option<f32> {
+        let to = self.center - ray.origin;
+        let along = to.dot(ray.direction);
+        let off = sub(to.length_squared(), mul(along, along));
+        let inside = sub(mul(self.radius, self.radius), off);
+        if inside >= 0.0 {
+            let half = inside.sqrt();
+            let enter = sub(along, half);
+            if enter >= 0.0 {
+                Some(enter)
+            } else if add(along, half) >= 0.0 {
+                Some(0.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl Capsule {
+    pub fn contains(&self, p: Vec3) -> bool {
+        Sphere { center: nearest_on_segment(self.a, self.b, p), radius: self.radius }.contains(p)
+    }
+
+    pub fn intersects_sphere(&self, other: Sphere) -> bool {
+        Sphere { center: nearest_on_segment(self.a, self.b, other.center), radius: self.radius }.intersects(other)
+    }
+
+    pub fn aabb(&self) -> Aabb {
+        Aabb::new(self.a, self.b).grow(self.radius)
+    }
+}
+
+#[cfg(test)]
+mod tests;

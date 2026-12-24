@@ -1,0 +1,93 @@
+//! The command-line client of rb_remote.
+//!
+//!     remote_cli SOCKET list
+//!     remote_cli SOCKET get ENTITY
+//!     remote_cli SOCKET set ENTITY COMPONENT PATH VALUE
+//!     remote_cli SOCKET serve SECONDS        (a small world to try the commands on)
+
+#![targets("x86_64-linux")]
+
+use rb_ecs::world;
+use rb_inspector::inspect_world;
+use rb_reflect::reflect_struct;
+use rb_remote::{Client, Server, request_of};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Health {
+    pub now: u32,
+    pub poisoned: bool,
+}
+
+reflect_struct!(Health { now, poisoned });
+
+world! {
+    pub struct World {
+        components { health: Health, }
+        resources { }
+        messages { }
+        events { }
+        hashed { }
+    }
+}
+
+inspect_world!(World { health: Health });
+
+#[partial]
+#[unconfined]
+fn fail(why: &str) -> ! {
+    eprintln!("remote_cli: {}", why);
+    std::process::exit(1);
+}
+
+#[partial]
+#[unconfined]
+fn serve(path: &str, seconds: u64) {
+    let mut world = World::new();
+    let _ = world.spawn(Health { now: 100, poisoned: false });
+    let _ = world.spawn(Health { now: 40, poisoned: true });
+    let Ok(mut server) = Server::listen(path) else { fail("cannot listen; does the path exist already?") };
+    println!("listening at {} for {} seconds", path, seconds);
+    let mut frames: u64 = 0;
+    while frames < seconds.saturating_mul(100) {
+        let _ = server.poll(&mut world);
+        std::thread::sleep(Duration::from_millis(10));
+        frames = frames.saturating_add(1);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let mut words: Vec<&'static str> = Vec::new();
+    loop {
+        let Some(bytes) = arguments.next_bytes() else { break };
+        let Ok(word) = core::str::from_utf8(bytes) else { fail("an argument is not UTF-8") };
+        words.push(word);
+    }
+    let Some(&path) = words.as_slice().get(0) else { fail("usage: remote_cli SOCKET list|get|set|serve ...") };
+    let Some(rest) = words.as_slice().get(1..) else { fail("no command") };
+    if rest.get(0) == Some(&"serve") {
+        let seconds = match rest.get(1) {
+            Some(text) => match text.parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => fail("SECONDS is not a number"),
+            },
+            None => 30,
+        };
+        serve(path, seconds);
+        return;
+    }
+    let Some(request) = request_of(rest) else { fail("not a command") };
+    let Ok(mut client) = Client::connect(path) else { fail("cannot connect") };
+    if client.send(request.as_str()).is_err() {
+        fail("cannot send");
+    }
+    match client.receive() {
+        Some(reply) => println!("{}", reply.as_str()),
+        None => fail("no reply"),
+    }
+}

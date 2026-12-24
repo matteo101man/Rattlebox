@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_render",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_data",
+        "//rb_gpu",
+        "//rb_lanes",
+        "//rb_math",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_render_test",
+    size = "small",
+    crate = ":rb_render",
+)

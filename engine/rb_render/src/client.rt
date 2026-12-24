@@ -1,0 +1,249 @@
+//! The connection to `rb_gpu_host`. Commands gather in `out`; `present` sends the frame and keeps at most one
+//! frame unanswered, so that the game and the host work at the same time.
+
+use rb_gpu::consts::TIMERS;
+use rb_gpu::reply::{Reply, decode_reply};
+use rb_gpu::{encode, word};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Gpu {
+    stream: UnixStream,
+    /// Commands not yet sent. Encode into it with `rb_gpu::encode`.
+    pub out: Vec<u8>,
+    next_id: u32,
+    /// Frames sent and not yet answered.
+    pending: u32,
+    /// The GPU's time for each timer slot, in nanoseconds, of the latest frame that reported it.
+    pub timers: Vec<u64>,
+    /// The errors that the host has reported.
+    pub errors: u32,
+    /// The text of the first of them.
+    pub first_error: Vec<u8>,
+    /// Bytes sent in the last frame.
+    pub sent: usize,
+    pub alive: bool,
+    /// Set it to have `present` wait for the vertical blank. Off at the start.
+    pub vsync: bool,
+}
+
+/// The host may start after us: tries for 10 seconds.
+#[partial]
+#[unconfined]
+fn connect(path: &str) -> Option<UnixStream> {
+    let mut tries = 0u32;
+    while tries < 1000 {
+        if let Ok(stream) = UnixStream::connect(path) {
+            return Some(stream);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        tries = tries.saturating_add(1);
+    }
+    None
+}
+
+impl Gpu {
+    #[partial]
+    #[unconfined]
+    pub fn connect(path: &str) -> Option<Gpu> {
+        let stream = connect(path)?;
+        let mut timers = Vec::new();
+        for _ in 0..TIMERS {
+            timers.push(0u64);
+        }
+        Some(Gpu {
+            stream,
+            out: Vec::new(),
+            next_id: 1,
+            pending: 0,
+            timers,
+            errors: 0,
+            first_error: Vec::new(),
+            sent: 0,
+            alive: true,
+            vsync: false,
+        })
+    }
+
+    /// A new id. Ids are not used again.
+    pub fn id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Sends the gathered commands now.
+    #[partial]
+    #[unconfined]
+    pub fn flush(&mut self) {
+        if self.out.len() == 0 {
+            return;
+        }
+        self.sent = self.sent.saturating_add(self.out.len());
+        if self.stream.write_all(self.out.as_slice()).is_err() {
+            self.alive = false;
+        }
+        self.out = Vec::new();
+    }
+
+    /// Makes room: a long list of resources is sent as it grows.
+    #[partial]
+    #[unconfined]
+    pub fn flush_if_large(&mut self) {
+        if self.out.len() > 0x40_0000 {
+            self.flush();
+        }
+    }
+
+    /// The next reply's kind and payload.
+    #[partial]
+    #[unconfined]
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        let mut head = [0u8; 8];
+        if self.stream.read_exact(&mut head).is_err() {
+            self.alive = false;
+            return None;
+        }
+        let length = match word(head.as_slice(), 4) {
+            Some(length) => length as usize,
+            None => return None,
+        };
+        let mut message = vec![0u8; length.saturating_add(8)];
+        for i in 0..8 {
+            if let (Some(place), Some(&b)) = (message.as_mut_slice().get_mut(i), head.as_slice().get(i)) {
+                *place = b;
+            }
+        }
+        match message.as_mut_slice().get_mut(8..) {
+            Some(rest) => {
+                if self.stream.read_exact(rest).is_err() {
+                    self.alive = false;
+                    return None;
+                }
+            }
+            None => return None,
+        }
+        Some(message)
+    }
+
+    /// Takes in one reply. Says its kind, or 0 when the host has gone; `pixels` gets a capture.
+    #[partial]
+    #[unconfined]
+    fn take(&mut self, pixels: &mut Vec<u8>) -> u32 {
+        let message = match self.receive() {
+            Some(message) => message,
+            None => return 0,
+        };
+        match decode_reply(message.as_slice()) {
+            Some((Reply::Hello(_), _)) => rb_gpu::reply::HELLO,
+            Some((Reply::Frame(records), _)) => {
+                let mut at = 0;
+                while at < records.len() {
+                    let slot = word(records, at);
+                    let low = word(records, at.saturating_add(4));
+                    let high = word(records, at.saturating_add(8));
+                    if let (Some(slot), Some(low), Some(high)) = (slot, low, high) {
+                        if let Some(place) = self.timers.as_mut_slice().get_mut(slot as usize) {
+                            *place = (high as u64) << 32 | low as u64;
+                        }
+                    }
+                    at = at.saturating_add(12);
+                }
+                rb_gpu::reply::FRAME
+            }
+            Some((Reply::Pixels(_, _, rgba), _)) => {
+                *pixels = rgba.to_vec();
+                rb_gpu::reply::PIXELS
+            }
+            Some((Reply::Error(code, opcode, number, text), _)) => {
+                if self.errors == 0 {
+                    self.first_error = text.to_vec();
+                }
+                self.errors = self.errors.saturating_add(1);
+                if self.errors <= 20 {
+                    match core::str::from_utf8(text) {
+                        Ok(shown) => eprintln!("gpu error {} opcode {} command {}: {}", code, opcode, number, shown),
+                        Err(_) => eprintln!("gpu error {} opcode {} command {}", code, opcode, number),
+                    }
+                }
+                rb_gpu::reply::ERROR
+            }
+            None => 0,
+        }
+    }
+
+    /// Opens the context on an X11 window and waits for the host to say that it is there.
+    #[partial]
+    #[unconfined]
+    pub fn open(&mut self, window: u32, width: u32, height: u32) -> bool {
+        encode::open(&mut self.out, window, width, height);
+        self.flush();
+        let mut none = Vec::new();
+        loop {
+            let kind = self.take(&mut none);
+            if kind == rb_gpu::reply::HELLO {
+                return true;
+            }
+            if kind == 0 {
+                return false;
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn wait_frame(&mut self) {
+        let mut none = Vec::new();
+        while self.pending > 0 && self.alive {
+            let kind = self.take(&mut none);
+            if kind == rb_gpu::reply::FRAME {
+                self.pending = self.pending.saturating_sub(1);
+            } else if kind == 0 {
+                self.alive = false;
+            }
+        }
+    }
+
+    /// Ends the frame: waits for the one before last, then sends this one.
+    #[partial]
+    #[unconfined]
+    pub fn present(&mut self) {
+        self.wait_frame();
+        encode::present(&mut self.out, if self.vsync { 1 } else { 0 });
+        self.flush();
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    /// Ends the frame, and gives the screen's pixels as they were before it was shown: RGBA, bottom row first.
+    #[partial]
+    #[unconfined]
+    pub fn present_and_capture(&mut self) -> Vec<u8> {
+        self.wait_frame();
+        encode::capture(&mut self.out);
+        encode::present(&mut self.out, if self.vsync { 1 } else { 0 });
+        self.flush();
+        self.pending = 1;
+        let mut pixels = Vec::new();
+        while self.alive {
+            let kind = self.take(&mut pixels);
+            if kind == rb_gpu::reply::PIXELS {
+                break;
+            }
+            if kind == 0 {
+                self.alive = false;
+            }
+        }
+        self.wait_frame();
+        pixels
+    }
+
+    /// Waits until the host has done everything sent, so that the program can end.
+    #[partial]
+    #[unconfined]
+    pub fn finish(&mut self) {
+        self.wait_frame();
+    }
+}

@@ -1,0 +1,160 @@
+//! The pages that show the toolkit itself: every widget, the font, and the kanji in their seals. The game's
+//! own screens are in `rb_duel_ui`.
+
+use rb_text::Face;
+use rb_ui::style::{GOLD, PAPER, PAPER_DIM, VERMILION};
+use rb_ui::{Align, BarKind, Justify, Kind, Size, Style, Ui};
+
+fn full() -> Style {
+    Style::column().sized(Size::Percent(100), Size::Percent(100))
+}
+
+fn label(ui: &mut Ui, parent: u32, face: Face, size: u32, color: [u8; 4], spacing: u32, text: &str) -> u32 {
+    let mut s = Style::text(face, size, color);
+    s.spacing = spacing;
+    s.shadow = true;
+    ui.label(parent, s, text)
+}
+
+fn spacer(ui: &mut Ui, parent: u32, height: u32) {
+    let _id = ui.panel(parent, Style::column().sized(Size::Px(1), Size::Px(height)));
+}
+
+/// A vermilion seal with one character.
+fn seal(ui: &mut Ui, parent: u32, mut style: Style, glyph: &str, size: u32) {
+    style.size = size;
+    style.color = [244, 230, 204, 255];
+    let _id = ui.seal(parent, style.fill([170, 40, 28, 255]).framed(3, [214, 190, 150, 255], 10), glyph);
+}
+
+fn heading(ui: &mut Ui, parent: u32, text: &str) {
+    let _h = label(ui, parent, Face::Regular, 22, GOLD, 6, text);
+    let mut line = Style::column().sized(Size::Percent(100), Size::Px(2));
+    line.background = [132, 108, 70, 170];
+    line.background_bottom = line.background;
+    let _l = ui.panel(parent, line);
+}
+
+fn button_style(width: u32) -> Style {
+    let mut s = Style::text(Face::Bold, 30, PAPER).sized(Size::Px(width), Size::Px(58));
+    s.shadow = true;
+    s
+}
+
+/// The widget page, with the id of its hurt health bar.
+pub fn widgets() -> (Ui, u32) {
+    let mut ui = Ui::new();
+    let page = ui.panel(0, full().gradient([30, 25, 23, 255], [14, 12, 12, 255]).pad(80, 56).flow(
+        Justify::Start, Align::Start, 26));
+    let _t = label(&mut ui, page, Face::Brush, 70, PAPER, 3, "Widgets of the house");
+    let columns = ui.panel(page, Style::row().flow(Justify::Start, Align::Start, 80));
+    let card = Style::column().sized(Size::Px(540), Size::Px(800)).fill([22, 18, 16, 255])
+        .framed(1, [96, 80, 56, 255], 6).pad(34, 30).flow(Justify::Start, Align::Start, 16);
+
+    let one = ui.panel(columns, card);
+    heading(&mut ui, one, "BUTTONS");
+    let _a = ui.button(one, button_style(360), "A button");
+    let _b = ui.button(one, button_style(360), "In focus");
+    let mut item = Style::text(Face::Bold, 34, PAPER).sized(Size::Px(440), Size::Px(56));
+    item.shadow = true;
+    let _m = ui.menu_item(one, item, "Menu item");
+    heading(&mut ui, one, "SLIDERS AND SWITCHES");
+    let row = Style::text(Face::Regular, 26, PAPER).sized(Size::Px(460), Size::Px(62));
+    let _s = ui.slider(one, row, "Loudness", 700);
+    let _s2 = ui.slider(one, row, "Brightness", 250);
+    let mut t = row;
+    t.height = Size::Px(46);
+    let _on = ui.toggle(one, t, "Subtitles", true);
+    let _off = ui.toggle(one, t, "Inverted look", false);
+
+    let two = ui.panel(columns, card);
+    heading(&mut ui, two, "BARS");
+    let _l = label(&mut ui, two, Face::Regular, 22, PAPER_DIM, 1, "Health, after a heavy blow");
+    let h = ui.bar(two, BarKind::Health, Style::column().sized(Size::Px(470), Size::Px(24)), 850);
+    ui.set_value(h, 520);
+    let _l = label(&mut ui, two, Face::Regular, 22, PAPER_DIM, 1, "Rival's health");
+    let _h = ui.bar(two, BarKind::HealthRight, Style::column().sized(Size::Px(470), Size::Px(24)), 300);
+    let _l = label(&mut ui, two, Face::Regular, 22, PAPER_DIM, 1, "Posture: calm, strained, broken");
+    let _p = ui.bar(two, BarKind::Posture, Style::column().sized(Size::Px(470), Size::Px(20)), 250);
+    let _p = ui.bar(two, BarKind::Posture, Style::column().sized(Size::Px(470), Size::Px(20)), 700);
+    let _p = ui.bar(two, BarKind::Posture, Style::column().sized(Size::Px(470), Size::Px(20)), 1000);
+    heading(&mut ui, two, "INK");
+    let mut stroke = Style::column().sized(Size::Px(470), Size::Px(46));
+    stroke.color = VERMILION;
+    let _st = ui.add(two, Kind::Stroke, stroke, "");
+    stroke.color = PAPER;
+    stroke.height = Size::Px(20);
+    let _st = ui.add(two, Kind::Stroke, stroke, "");
+    let rings = ui.panel(two, Style::row().flow(Justify::Start, Align::Center, 30));
+    let mut ring = Style::column().sized(Size::Px(150), Size::Px(150));
+    ring.color = PAPER;
+    let _r = ui.add(rings, Kind::Circle, ring, "");
+    ring.color = VERMILION;
+    let _r = ui.add(rings, Kind::Circle, ring, "");
+    seal(&mut ui, rings, Style::column().sized(Size::Px(110), Size::Px(110)), "\u{5263}", 84);
+
+    let three = ui.panel(columns, card);
+    heading(&mut ui, three, "LETTERS");
+    let _a = label(&mut ui, three, Face::Regular, 18, PAPER, 0, "Regular 18: The quick brown fox jumps over the lazy dog.");
+    let _a = label(&mut ui, three, Face::Regular, 24, PAPER, 0, "Regular 24: Sphinx of black quartz!");
+    let _a = label(&mut ui, three, Face::Bold, 30, PAPER, 0, "Bold 30: 0123456789 ?&%");
+    let _a = label(&mut ui, three, Face::Brush, 52, PAPER, 2, "Brush: Kurogane");
+    let _a = label(&mut ui, three, Face::Brush, 64, GOLD, 8, "\u{4f8d}\u{5263}\u{6b66}\u{58eb}");
+    let _a = label(&mut ui, three, Face::Brush, 64, PAPER, 8, "\u{9053}\u{98a8}\u{6708}\u{5fc3}");
+    let _a = label(&mut ui, three, Face::Brush, 64, VERMILION, 8, "\u{4e00}\u{4eba}\u{5927}\u{5c71}\u{5ddd}\u{5200}");
+    let row_of = ui.panel(three, Style::row().flow(Justify::Between, Align::Center, 8).sized(Size::Px(470), Size::Px(60)));
+    for t in ["start", "between", "end"] {
+        let chip = Style::column().pad(18, 8).fill([60, 44, 34, 255]).framed(1, GOLD, 18);
+        let c = ui.panel(row_of, chip);
+        let _t = ui.label(c, Style::text(Face::Regular, 20, PAPER), t);
+    }
+    let grow = ui.panel(three, Style::row().flow(Justify::Start, Align::Stretch, 6).sized(Size::Px(470), Size::Px(40)));
+    let mut k: u32 = 1;
+    while k <= 3 {
+        let mut s = Style::column().fill(if k == 2 { [150, 44, 32, 255] } else { [70, 58, 44, 255] });
+        s.grow = k;
+        let _g = ui.panel(grow, s);
+        k = k + 1;
+    }
+    (ui, h)
+}
+
+pub fn font_sheet() -> Ui {
+    let mut ui = Ui::new();
+    let page = ui.panel(0, full().fill([236, 228, 208, 255]).pad(70, 50).flow(Justify::Start, Align::Start, 14));
+    let ink: [u8; 4] = [20, 16, 14, 255];
+    for face in [Face::Regular, Face::Bold, Face::Brush] {
+        for line in [
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789",
+            "abcdefghijklmnopqrstuvwxyz !?&@#$%*+-=",
+            "\"Still water,\" (he said); [the] {blade}: <rests>. 'So' \\ / | ^ _ ~ `",
+        ] {
+            let _l = ui.label(page, Style::text(face, 54, ink), line);
+        }
+    }
+    let _k = ui.label(page, Style::text(Face::Brush, 104, ink),
+        "\u{4f8d}\u{5263}\u{6b66}\u{58eb}\u{9053}\u{98a8}\u{6708}\u{5fc3}\u{4e00}\u{4eba}\u{5927}\u{5c71}\u{5ddd}\u{5200}");
+    let _s = ui.label(page, Style::text(Face::Regular, 17, ink),
+        "At small sizes: The quick brown fox jumps over the lazy dog. 1234567890 Settings, Training, Return.");
+    ui
+}
+
+/// Every kanji of the font, large, each in a seal of the same size: for the eye to check strokes and centring.
+pub fn kanji_sheet() -> Ui {
+    let mut ui = Ui::new();
+    let page = ui.panel(0, full().fill([30, 25, 23, 255]).pad(60, 70).flow(Justify::Start, Align::Start, 40));
+    for line in [
+        ["\u{4f8d}", "\u{5200}", "\u{5263}", "\u{6b66}", "\u{58eb}", "\u{9053}", "\u{98a8}"],
+        ["\u{6708}", "\u{5fc3}", "\u{4e00}", "\u{4eba}", "\u{5927}", "\u{5c71}", "\u{5ddd}"],
+    ] {
+        let row = ui.panel(page, Style::row().flow(Justify::Start, Align::Start, 20));
+        for glyph in line {
+            seal(&mut ui, row, Style::column().sized(Size::Px(238), Size::Px(238)), glyph, 190);
+        }
+    }
+    let row = ui.panel(page, Style::row().flow(Justify::Start, Align::Center, 20));
+    for glyph in ["\u{4f8d}", "\u{5200}", "\u{9053}", "\u{5fc3}", "\u{5ddd}", "\u{4e00}"] {
+        seal(&mut ui, row, Style::column().sized(Size::Px(48), Size::Px(48)), glyph, 38);
+    }
+    ui
+}

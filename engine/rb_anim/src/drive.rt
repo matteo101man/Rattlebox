@@ -1,0 +1,73 @@
+//! Turns a pose so that bones point where a physics body put them.
+
+use crate::pose::{Model, Skeleton, Transform, model_space};
+use rb_math::{Quat, Vec3};
+
+fn parent_of(skeleton: &Skeleton, models: &[Model], joint: usize) -> Model {
+    match skeleton.parents.get(joint) {
+        Some(&Some(p)) => match models.get(p as usize) {
+            Some(&m) => m,
+            None => Model::identity(),
+        },
+        _ => Model::identity(),
+    }
+}
+
+fn turn_joint(skeleton: &Skeleton, pose: &mut [Transform], models: &mut Vec<Model>, joint: usize, turn: Quat) {
+    let above = parent_of(skeleton, models.as_slice(), joint).rotation;
+    let own = match models.get(joint) {
+        Some(m) => m.rotation,
+        None => return,
+    };
+    match pose.get_mut(joint) {
+        Some(t) => t.rotation = (above.conjugate() * (turn * own)).normalize(),
+        None => return,
+    }
+    model_space(skeleton, pose, models);
+}
+
+/// Moves a joint to a point of model space. Its parent is taken to have no scale.
+pub fn place(skeleton: &Skeleton, pose: &mut [Transform], models: &mut Vec<Model>, joint: usize, target: Vec3) {
+    let above = parent_of(skeleton, models.as_slice(), joint);
+    match pose.get_mut(joint) {
+        Some(t) => t.translation = above.rotation.conjugate().rotate(target - above.position),
+        None => return,
+    }
+    model_space(skeleton, pose, models);
+}
+
+/// Turns `joint` so that the way from it to `child` points along `direction`.
+pub fn aim(skeleton: &Skeleton, pose: &mut [Transform], models: &mut Vec<Model>, joint: usize, child: usize, direction: Vec3) {
+    let now = match (models.get(joint), models.get(child)) {
+        (Some(a), Some(b)) => b.position - a.position,
+        _ => return,
+    };
+    if now.length_squared() < 0.000001 || direction.length_squared() < 0.000001 {
+        return;
+    }
+    turn_joint(skeleton, pose, models, joint, Quat::between(now, direction));
+}
+
+/// Turns `joint` about `axis` so that the line from `left` to `right` comes as near `across` as it can.
+pub fn twist(
+    skeleton: &Skeleton,
+    pose: &mut [Transform],
+    models: &mut Vec<Model>,
+    joint: usize,
+    left: usize,
+    right: usize,
+    axis: Vec3,
+    across: Vec3,
+) {
+    let now = match (models.get(left), models.get(right)) {
+        (Some(a), Some(b)) => b.position - a.position,
+        _ => return,
+    };
+    let n = axis.normalize();
+    let from = now - n.scale(now.dot(n));
+    let to = across - n.scale(across.dot(n));
+    if from.length_squared() < 0.000001 || to.length_squared() < 0.000001 {
+        return;
+    }
+    turn_joint(skeleton, pose, models, joint, Quat::between(from, to));
+}

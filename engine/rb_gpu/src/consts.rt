@@ -1,0 +1,92 @@
+//! The numbers of the protocol.
+
+/// The bytes before a payload.
+pub const HEAD: usize = 8;
+/// The longest payload that is read: 96 MiB.
+pub const MAX_PAYLOAD: usize = 0x600_0000;
+/// Ids are below this, and all kinds share them. Id 0 is never made.
+pub const SLOTS: usize = 4096;
+pub const MAX_SIDE: u32 = 16384;
+pub const MAX_LAYERS: u32 = 256;
+pub const MAX_BUFFER: u32 = 0x400_0000;
+pub const TEXTURE_UNITS: u32 = 16;
+pub const BUFFER_POINTS: u32 = 8;
+pub const TIMERS: u32 = 32;
+
+pub const OPEN: u32 = 1;
+pub const RESIZE: u32 = 2;
+pub const PRESENT: u32 = 3;
+pub const CAPTURE: u32 = 4;
+pub const CREATE_MESH: u32 = 5;
+pub const CREATE_TEXTURE: u32 = 6;
+pub const UPDATE_TEXTURE: u32 = 7;
+pub const CREATE_TARGET: u32 = 8;
+pub const CREATE_BUFFER: u32 = 9;
+pub const WRITE_BUFFER: u32 = 10;
+pub const CREATE_PIPELINE: u32 = 11;
+pub const BEGIN_PASS: u32 = 12;
+pub const BIND_TEXTURE: u32 = 13;
+pub const BIND_BUFFER: u32 = 14;
+pub const DRAW: u32 = 15;
+pub const DRAW_LIST: u32 = 16;
+pub const DRAW_ARRAYS: u32 = 17;
+pub const SCISSOR: u32 = 18;
+pub const TIMER_BEGIN: u32 = 19;
+pub const TIMER_END: u32 = 20;
+pub const DESTROY: u32 = 21;
+pub const RESOLVE: u32 = 22;
+pub const COPY: u32 = 23;
+
+/// A vertex of 56 bytes: position 3, normal 3, tangent 4, uv 2, lightmap uv 2, all `f32`.
+pub const STATIC_VERTEX: u32 = 0;
+/// The same, then 4 joints of `u16` and 4 weights of `f32`: 80 bytes.
+pub const SKINNED_VERTEX: u32 = 1;
+
+pub const FORMAT_RGBA8: u32 = 0;
+pub const FORMAT_SRGB8: u32 = 1;
+pub const FORMAT_R8: u32 = 2;
+pub const FORMAT_RGBA16F: u32 = 3;
+pub const FORMAT_R11G11B10F: u32 = 4;
+pub const FORMAT_DEPTH32F: u32 = 5;
+
+/// Make mipmaps and filter across them.
+pub const TEXTURE_MIPS: u32 = 1;
+/// Clamp at the edges; else repeat.
+pub const TEXTURE_CLAMP: u32 = 2;
+/// Take the nearest texel; else filter.
+pub const TEXTURE_NEAREST: u32 = 4;
+/// Anisotropic filtering, 8 samples.
+pub const TEXTURE_ANISO: u32 = 8;
+
+pub const KIND_2D: u32 = 0;
+pub const KIND_ARRAY: u32 = 1;
+pub const KIND_CUBES: u32 = 2;
+
+pub const TARGET_RELATIVE: u32 = 1;
+/// A depth target that samples as a comparison, for shadows.
+pub const TARGET_COMPARE: u32 = 2;
+pub const TARGET_NEAREST: u32 = 4;
+
+pub const PASS_SCREEN: u32 = 1;
+pub const PASS_CLEAR_COLOR: u32 = 2;
+pub const PASS_CLEAR_DEPTH: u32 = 4;
+
+pub const UNIFORM: u32 = 0;
+pub const STORAGE: u32 = 1;
+
+/// Pipeline state bits.
+pub const CULL_BACK: u32 = 1;
+pub const CULL_FRONT: u32 = 2;
+pub const DEPTH_TEST: u32 = 4;
+pub const DEPTH_WRITE: u32 = 8;
+/// Pass at equal depth, after a depth prepass; else at less or equal.
+pub const DEPTH_EQUAL: u32 = 16;
+pub const BLEND_ALPHA: u32 = 32;
+pub const BLEND_ADD: u32 = 64;
+pub const BLEND_PREMULTIPLIED: u32 = 96;
+pub const NO_COLOR: u32 = 128;
+/// Slope-scaled depth bias, for shadow maps.
+pub const DEPTH_BIAS: u32 = 256;
+/// Clamp depth instead of clipping, so that casters before the near plane still shade.
+pub const DEPTH_CLAMP: u32 = 512;
+pub const ALPHA_TO_COVERAGE: u32 = 1024;

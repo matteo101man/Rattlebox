@@ -1,0 +1,137 @@
+//! 2D quads for the user interface. The UI fills a `UiList`; the renderer draws it over the tonemapped frame.
+//! See `docs/guide/ui-draw.md`.
+//!
+//! Coordinates are window pixels from the top left, y down. Colours are sRGB with straight alpha, blended
+//! in display space. Quads are drawn in the order they were pushed, in one draw call.
+
+use std::vec::Vec;
+
+/// UI textures are numbered 1 to this. 0 is no texture: the quad has its plain colour.
+pub const UI_TEXTURES: u32 = 7;
+
+/// A clip rectangle that hides nothing.
+pub const NO_CLIP: [f32; 4] = [-100000.0, -100000.0, 100000.0, 100000.0];
+
+#[derive(Clone, Copy)]
+pub struct UiQuad {
+    /// Left, top, width, height.
+    pub rect: [f32; 4],
+    /// Texture coordinates of the left top and of the right bottom: u0, v0, u1, v1.
+    pub uv: [f32; 4],
+    /// The colour at the top edge; it multiplies the texel.
+    pub color: [u8; 4],
+    /// The colour at the bottom edge.
+    pub color_bottom: [u8; 4],
+    pub border_color: [u8; 4],
+    /// Corner radius in pixels.
+    pub radius: f32,
+    /// Border width in pixels, inside the rectangle. 0 for none.
+    pub border: f32,
+    /// Radians, clockwise on screen, about the rectangle's centre.
+    pub rotation: f32,
+    pub texture: u32,
+}
+
+impl UiQuad {
+    /// A rectangle of one colour.
+    pub fn new(x: f32, y: f32, width: f32, height: f32, color: [u8; 4]) -> UiQuad {
+        UiQuad {
+            rect: [x, y, width, height],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+            color_bottom: color,
+            border_color: [0, 0, 0, 0],
+            radius: 0.0,
+            border: 0.0,
+            rotation: 0.0,
+            texture: 0,
+        }
+    }
+}
+
+/// A quad and the rectangle outside which it is not drawn: left, top, right, bottom.
+#[derive(Clone, Copy)]
+pub struct Clipped {
+    pub quad: UiQuad,
+    pub clip: [f32; 4],
+}
+
+/// The overlap of two clip rectangles.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        if a[0] > b[0] { a[0] } else { b[0] },
+        if a[1] > b[1] { a[1] } else { b[1] },
+        if a[2] < b[2] { a[2] } else { b[2] },
+        if a[3] < b[3] { a[3] } else { b[3] },
+    ]
+}
+
+#[derive(Drop)]
+pub struct UiList {
+    pub quads: Vec<Clipped>,
+    clips: Vec<[f32; 4]>,
+}
+
+impl UiList {
+    pub fn new() -> UiList {
+        UiList { quads: Vec::new(), clips: Vec::new() }
+    }
+
+    /// Forgets the quads and the clip rectangles. Call it at the start of a frame.
+    pub fn clear(&mut self) {
+        self.quads = Vec::new();
+        self.clips = Vec::new();
+    }
+
+    pub fn len(&self) -> usize {
+        self.quads.len()
+    }
+
+    /// The clip rectangle in force.
+    pub fn clip(&self) -> [f32; 4] {
+        let n = self.clips.len();
+        if n == 0 {
+            return NO_CLIP;
+        }
+        match self.clips.as_slice().get(n.wrapping_sub(1)) {
+            Some(&c) => c,
+            None => NO_CLIP,
+        }
+    }
+
+    /// Limits the quads pushed from now on to this rectangle (left, top, width, height), and to the ones
+    /// already in force.
+    pub fn push_clip(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        let right = f32::from_bits((rb_lanes::real(x) + rb_lanes::real(width)).to_bits());
+        let bottom = f32::from_bits((rb_lanes::real(y) + rb_lanes::real(height)).to_bits());
+        let next = overlap(self.clip(), [x, y, right, bottom]);
+        self.clips.push(next);
+    }
+
+    pub fn pop_clip(&mut self) {
+        let _gone = self.clips.pop();
+    }
+
+    pub fn push(&mut self, quad: UiQuad)
+        ensures { length self.new.quads ≡ length self.old.quads + 1 }
+    {
+        let clip = self.clip();
+        self.quads.push(Clipped { quad, clip });
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: [u8; 4])
+        ensures { length self.new.quads ≡ length self.old.quads + 1 }
+    {
+        self.push(UiQuad::new(x, y, width, height, color));
+    }
+
+    /// Part of a UI texture, tinted. This is also how a glyph is drawn.
+    pub fn image(&mut self, rect: [f32; 4], uv: [f32; 4], tint: [u8; 4], texture: u32)
+        ensures { length self.new.quads ≡ length self.old.quads + 1 }
+    {
+        let mut quad = UiQuad::new(rect[0], rect[1], rect[2], rect[3], tint);
+        quad.uv = uv;
+        quad.texture = texture;
+        self.push(quad);
+    }
+}

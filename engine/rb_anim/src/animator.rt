@@ -1,0 +1,270 @@
+//! A state machine of motions with cross-fades, blend spaces, and layers over it.
+
+use crate::pose::{Skeleton, Transform, blend, blend_additive};
+use crate::sample::{ClipEvent, crossed, sample};
+use rb_data::Clip;
+use rb_math::scalar::{add, div, mul, sub};
+
+/// What a state plays. A clip is an index into the clip list given to `evaluate`.
+#[derive(Drop)]
+pub enum Motion {
+    Single(u32),
+    /// Clips at rising values of the parameter.
+    Line(Vec<(f32, u32)>),
+    /// Clips at points of a plane, as walking directions: the nearer a point, the more its clip counts.
+    Plane(Vec<(f32, f32, u32)>),
+}
+
+#[derive(Drop)]
+pub struct State {
+    pub motion: Motion,
+    pub looping: bool,
+    pub speed: f32,
+}
+
+/// A clip on top of the state machine: on some joints, in place of it or added to it.
+#[derive(Drop)]
+pub struct Layer {
+    pub clip: u32,
+    pub time: f32,
+    pub weight: f32,
+    /// A weight a joint; empty means all of them.
+    pub mask: Vec<f32>,
+    pub additive: bool,
+    pub looping: bool,
+}
+
+#[derive(Drop)]
+pub struct Animator {
+    pub states: Vec<State>,
+    pub layers: Vec<Layer>,
+    pub events: Vec<ClipEvent>,
+    pub current: u32,
+    previous: u32,
+    time: f32,
+    previous_time: f32,
+    fade: f32,
+    faded: f32,
+    /// The blend space's parameter.
+    pub x: f32,
+    pub y: f32,
+    scratch: Vec<Transform>,
+    reference: Vec<Transform>,
+}
+
+/// The clips of a motion and their shares, which add to 1.
+pub fn shares(motion: &Motion, x: f32, y: f32, out: &mut Vec<(u32, f32)>) {
+    out.clear();
+    match motion {
+        Motion::Single(clip) => out.push((*clip, 1.0)),
+        Motion::Line(points) => {
+            let mut low: Option<(f32, u32)> = None;
+            let mut high: Option<(f32, u32)> = None;
+            for &(at, clip) in points.as_slice() {
+                if at <= x {
+                    low = Some((at, clip));
+                } else {
+                    high = Some((at, clip));
+                    break;
+                }
+            }
+            match (low, high) {
+                (Some((a, one)), Some((b, two))) => {
+                    let t = div(sub(x, a), sub(b, a));
+                    out.push((one, sub(1.0, t)));
+                    out.push((two, t));
+                }
+                (Some((_, one)), None) => out.push((one, 1.0)),
+                (None, Some((_, two))) => out.push((two, 1.0)),
+                (None, None) => {}
+            }
+        }
+        Motion::Plane(points) => {
+            let mut total: f32 = 0.0;
+            for &(px, py, clip) in points.as_slice() {
+                let dx = sub(px, x);
+                let dy = sub(py, y);
+                let d2 = add(mul(dx, dx), mul(dy, dy));
+                let near = div(1.0, add(mul(d2, d2), 0.0001));
+                total = add(total, near);
+                out.push((clip, near));
+            }
+            if total > 0.0 {
+                for item in out.iter_mut() {
+                    item.1 = div(item.1, total);
+                }
+            }
+        }
+    }
+}
+
+fn play_state(
+    state: &State,
+    clips: &[Clip],
+    time: f32,
+    x: f32,
+    y: f32,
+    rest: &[Transform],
+    scratch: &mut Vec<Transform>,
+    out: &mut Vec<Transform>,
+) {
+    let mut list: Vec<(u32, f32)> = Vec::new();
+    shares(&state.motion, x, y, &mut list);
+    // A looping blend keeps its clips in step: the same share of each cycle.
+    let lead = match list.first() {
+        Some(&(clip, _)) => match clips.get(clip as usize) {
+            Some(c) => c.duration,
+            None => 0.0,
+        },
+        None => 0.0,
+    };
+    let mut total: f32 = 0.0;
+    out.clear();
+    for &t in rest {
+        out.push(t);
+    }
+    for &(clip, share) in list.as_slice() {
+        if share < 0.001 {
+            continue;
+        }
+        let c = match clips.get(clip as usize) {
+            Some(c) => c,
+            None => continue,
+        };
+        let at = if state.looping && lead > 0.0 { mul(div(time, lead), c.duration) } else { time };
+        scratch.clear();
+        for &t in rest {
+            scratch.push(t);
+        }
+        sample(c, at, state.looping, scratch.as_mut_slice());
+        total = add(total, share);
+        blend(out.as_mut_slice(), scratch.as_slice(), div(share, total), &[]);
+    }
+}
+
+impl Animator {
+    pub fn new() -> Animator {
+        Animator {
+            states: Vec::new(),
+            layers: Vec::new(),
+            events: Vec::new(),
+            current: 0,
+            previous: 0,
+            time: 0.0,
+            previous_time: 0.0,
+            fade: 0.0,
+            faded: 0.0,
+            x: 0.0,
+            y: 0.0,
+            scratch: Vec::new(),
+            reference: Vec::new(),
+        }
+    }
+
+    pub fn add_state(&mut self, motion: Motion, looping: bool, speed: f32) -> u32 {
+        let index = match u32::try_from(self.states.len()) {
+            Ok(i) => i,
+            Err(_) => 0,
+        };
+        self.states.push(State { motion, looping, speed });
+        index
+    }
+
+    /// Sets the current state's time, to keep it in step with a game's own clock.
+    pub fn seek(&mut self, time: f32) {
+        self.time = time;
+    }
+
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// Goes to a state over `fade` seconds. Asking for the current looping state changes nothing; a
+    /// one-off starts again.
+    pub fn play(&mut self, state: u32, fade: f32)
+        ensures plays_it { self.new.current ≡ state }
+    {
+        if state == self.current {
+            match self.states.get(state as usize) {
+                Some(s) => {
+                    if s.looping {
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+        self.previous = self.current;
+        self.previous_time = self.time;
+        self.current = state;
+        self.time = 0.0;
+        self.fade = fade;
+        self.faded = 0.0;
+    }
+
+    /// Moves time on and appends the ids of the events passed.
+    pub fn advance(&mut self, dt: f32, clips: &[Clip], fired: &mut Vec<u32>) {
+        match self.states.get(self.current as usize) {
+            Some(state) => {
+                let before = self.time;
+                self.time = add(self.time, mul(dt, state.speed));
+                match &state.motion {
+                    Motion::Single(clip) => match clips.get(*clip as usize) {
+                        Some(c) => crossed(self.events.as_slice(), *clip, c.duration, state.looping, before, self.time, fired),
+                        None => {}
+                    },
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        match self.states.get(self.previous as usize) {
+            Some(state) => self.previous_time = add(self.previous_time, mul(dt, state.speed)),
+            None => {}
+        }
+        self.faded = add(self.faded, dt);
+        for layer in self.layers.iter_mut() {
+            layer.time = add(layer.time, dt);
+        }
+    }
+
+    /// The pose now.
+    pub fn evaluate(&mut self, skeleton: &Skeleton, clips: &[Clip], out: &mut Vec<Transform>) {
+        let rest = skeleton.rest.as_slice();
+        match self.states.get(self.current as usize) {
+            Some(state) => play_state(state, clips, self.time, self.x, self.y, rest, &mut self.scratch, out),
+            None => skeleton.rest_pose(out),
+        }
+        if self.faded < self.fade {
+            match self.states.get(self.previous as usize) {
+                Some(state) => {
+                    let mut old: Vec<Transform> = Vec::new();
+                    play_state(state, clips, self.previous_time, self.x, self.y, rest, &mut self.scratch, &mut old);
+                    let keep = sub(1.0, div(self.faded, self.fade));
+                    // A smooth step, so that the fade does not start or end with a jerk.
+                    let keep = mul(mul(keep, keep), sub(3.0, mul(2.0, keep)));
+                    blend(out.as_mut_slice(), old.as_slice(), keep, &[]);
+                }
+                None => {}
+            }
+        }
+        for layer in self.layers.iter() {
+            if layer.weight <= 0.0 {
+                continue;
+            }
+            let clip = match clips.get(layer.clip as usize) {
+                Some(c) => c,
+                None => continue,
+            };
+            skeleton.rest_pose(&mut self.scratch);
+            sample(clip, layer.time, layer.looping, self.scratch.as_mut_slice());
+            if layer.additive {
+                skeleton.rest_pose(&mut self.reference);
+                sample(clip, 0.0, false, self.reference.as_mut_slice());
+                blend_additive(out.as_mut_slice(), self.scratch.as_slice(), self.reference.as_slice(), layer.weight, layer.mask.as_slice());
+            } else {
+                blend(out.as_mut_slice(), self.scratch.as_slice(), layer.weight, layer.mask.as_slice());
+            }
+        }
+    }
+}

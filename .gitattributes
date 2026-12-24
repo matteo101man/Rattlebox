@@ -1,0 +1,9 @@
+# Line ends. Linux shell scripts, Bazel files and Rattle sources need LF, also in a Windows clone.
+*.sh text eol=lf
+*.bat text eol=crlf
+*.bazel text eol=lf
+*.bzl text eol=lf
+.bazelrc text eol=lf
+.bazelversion text eol=lf
+*.rt text eol=lf
+*.antt text eol=lf

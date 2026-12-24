@@ -1,0 +1,261 @@
+//! The shapes. The round ones turn a profile around the Y axis.
+
+use crate::builder::Builder;
+use rb_data::Mesh;
+use rb_math::{Vec2, Vec3, sin_cos};
+use rb_math::scalar::{add, div, mul, neg, of_u32, sub};
+
+const PI: f32 = 3.1415927;
+const TAU: f32 = 6.2831855;
+
+/// One ring of a surface of revolution: its radius and height, the normal in that plane, and `v`.
+#[derive(Clone, Copy, Drop)]
+struct Ring {
+    radius: f32,
+    height: f32,
+    out: f32,
+    up: f32,
+    v: f32,
+}
+
+/// `i / n` as a float.
+fn part(i: u32, n: u32) -> f32 {
+    div(of_u32(i), of_u32(n))
+}
+
+/// A segment count that keeps every index in range.
+fn count(n: u32, least: u32) -> u32
+    ensures high { result ≤ 1024 }
+{
+    n.max(least).min(1024)
+}
+
+fn quad(b: &mut Builder, low: u32, high: u32, lower_point: bool, upper_point: bool) {
+    let low_next = low.saturating_add(1);
+    let high_next = high.saturating_add(1);
+    // A ring of radius 0 is a single point, where one of the two triangles has no area.
+    if !lower_point {
+        let _ = b.triangle(low, low_next, high_next);
+    }
+    if !upper_point {
+        let _ = b.triangle(low, high_next, high);
+    }
+}
+
+/// Turns the rings, given from the bottom up along the surface, about the Y axis.
+fn lathe(b: &mut Builder, rings: &[Ring], sides: u32) {
+    let sides = sides.max(3).min(1024);
+    let width = sides.saturating_add(1);
+    let mut previous: Option<(u32, bool)> = None;
+    for &ring in rings {
+        let start = (b.vertices.len() & 0xffff_ffff) as u32;
+        let mut j: u32 = 0;
+        'around: while j < width {
+            let u = part(j, sides);
+            let (s, c) = sin_cos(mul(u, TAU));
+            let position = Vec3::new(mul(ring.radius, c), ring.height, neg(mul(ring.radius, s)));
+            let normal = Vec3::new(mul(ring.out, c), ring.up, neg(mul(ring.out, s)));
+            let _ = b.vertex(position, normal, Vec2::new(u, ring.v));
+            j += 1;
+        }
+        let point = !(ring.radius > 0.0);
+        if let Some((below, below_point)) = previous {
+            let mut j: u32 = 0;
+            'faces: while j < sides {
+                quad(b, below.saturating_add(j), start.saturating_add(j), below_point, point);
+                j += 1;
+            }
+        }
+        previous = Some((start, point));
+    }
+}
+
+/// Appends the rings of a circular arc of the profile, `steps` pieces from angle `from` to `to`.
+fn arc(rings: &mut Vec<Ring>, center: (f32, f32), radius: f32, from: f32, to: f32, steps: u32, v: (f32, f32)) {
+    let steps = steps.max(1).min(1024);
+    let mut i: u32 = 0;
+    'turn: while i <= steps {
+        let f = part(i, steps);
+        let (s, c) = sin_cos(add(from, mul(sub(to, from), f)));
+        let mut out = mul(radius, c);
+        // At a pole the radius is exactly 0.
+        if out < 0.0001 && out > -0.0001 && center.0 <= 0.0 {
+            out = 0.0;
+        }
+        rings.push(Ring {
+            radius: add(center.0, out),
+            height: add(center.1, mul(radius, s)),
+            out: c,
+            up: s,
+            v: add(v.0, mul(sub(v.1, v.0), f)),
+        });
+        i = i.saturating_add(1);
+    }
+}
+
+pub fn sphere(radius: f32, sides: u32, stacks: u32) -> Mesh {
+    let mut rings = Vec::new();
+    arc(&mut rings, (0.0, 0.0), radius, neg(mul(PI, 0.5)), mul(PI, 0.5), count(stacks, 2), (1.0, 0.0));
+    let mut b = Builder::new();
+    lathe(&mut b, &rings, sides);
+    b.finish("sphere")
+}
+
+/// `half_height` is that of the straight part.
+pub fn capsule(radius: f32, half_height: f32, sides: u32, cap_stacks: u32) -> Mesh {
+    let mut rings = Vec::new();
+    let stacks = count(cap_stacks, 1);
+    arc(&mut rings, (0.0, neg(half_height)), radius, neg(mul(PI, 0.5)), 0.0, stacks, (1.0, 0.66));
+    arc(&mut rings, (0.0, half_height), radius, 0.0, mul(PI, 0.5), stacks, (0.33, 0.0));
+    let mut b = Builder::new();
+    lathe(&mut b, &rings, sides);
+    b.finish("capsule")
+}
+
+pub fn torus(major: f32, minor: f32, sides: u32, tube_sides: u32) -> Mesh {
+    let mut rings = Vec::new();
+    arc(&mut rings, (major, 0.0), minor, 0.0, TAU, count(tube_sides, 3), (1.0, 0.0));
+    let mut b = Builder::new();
+    lathe(&mut b, &rings, sides);
+    b.finish("torus")
+}
+
+fn disc(b: &mut Builder, radius: f32, height: f32, up: f32, sides: u32) {
+    let mut rings = Vec::new();
+    let center = Ring { radius: 0.0, height, out: 0.0, up, v: 0.0 };
+    let rim = Ring { radius, height, out: 0.0, up, v: 1.0 };
+    // The profile runs outward underneath and inward on top, so that both face away.
+    if up < 0.0 {
+        rings.push(center);
+        rings.push(rim);
+    } else {
+        rings.push(rim);
+        rings.push(center);
+    }
+    lathe(b, &rings, sides);
+}
+
+/// A cone cut off at `top` (0 gives a point), with its end caps.
+pub fn cone(bottom: f32, top: f32, half_height: f32, sides: u32) -> Mesh {
+    let tall = mul(half_height, 2.0);
+    let lean = sub(bottom, top);
+    let slant = Vec3::new(tall, lean, 0.0).normalize();
+    let mut rings = Vec::new();
+    rings.push(Ring { radius: bottom, height: neg(half_height), out: slant.x(), up: slant.y(), v: 1.0 });
+    rings.push(Ring { radius: top, height: half_height, out: slant.x(), up: slant.y(), v: 0.0 });
+    let mut b = Builder::new();
+    lathe(&mut b, &rings, sides);
+    if bottom > 0.0 {
+        disc(&mut b, bottom, neg(half_height), -1.0, sides);
+    }
+    if top > 0.0 {
+        disc(&mut b, top, half_height, 1.0, sides);
+    }
+    b.finish("cone")
+}
+
+pub fn cylinder(radius: f32, half_height: f32, sides: u32) -> Mesh {
+    cone(radius, radius, half_height, sides)
+}
+
+/// A flat grid of `nu` by `nv` cells from `corner`, spanned by `u` and `v`, facing `u × v`.
+fn sheet(b: &mut Builder, corner: Vec3, u: Vec3, v: Vec3, nu: u32, nv: u32) {
+    let nu = nu.max(1).min(1024);
+    let nv = nv.max(1).min(1024);
+    let normal = u.cross(v).normalize();
+    let start = (b.vertices.len() & 0xffff_ffff) as u32;
+    let width = nu.saturating_add(1);
+    let mut i: u32 = 0;
+    'rows: while i <= nv {
+        let mut j: u32 = 0;
+        'columns: while j <= nu {
+            let s = part(j, nu);
+            let t = part(i, nv);
+            let _ = b.vertex(corner + u.scale(s) + v.scale(t), normal, Vec2::new(s, sub(1.0, t)));
+            j = j.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    let mut i: u32 = 0;
+    'cells: while i < nv {
+        let mut j: u32 = 0;
+        'along: while j < nu {
+            let low = start.saturating_add(i.saturating_mul(width)).saturating_add(j);
+            quad(b, low, low.saturating_add(width), false, false);
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// In the XZ plane, facing +Y.
+pub fn plane(width: f32, depth: f32, nx: u32, nz: u32) -> Mesh {
+    let mut b = Builder::new();
+    let corner = Vec3::new(mul(width, -0.5), 0.0, mul(depth, 0.5));
+    sheet(&mut b, corner, Vec3::new(width, 0.0, 0.0), Vec3::new(0.0, 0.0, neg(depth)), nx, nz);
+    b.finish("plane")
+}
+
+pub fn cuboid(size: Vec3) -> Mesh {
+    let h = size.scale(0.5);
+    let x = Vec3::new(size.x(), 0.0, 0.0);
+    let y = Vec3::new(0.0, size.y(), 0.0);
+    let z = Vec3::new(0.0, 0.0, size.z());
+    let low = -h;
+    let mut b = Builder::new();
+    // Front, back, right, left, top, bottom.
+    sheet(&mut b, low + z, x, y, 1, 1);
+    sheet(&mut b, low + x, -x, y, 1, 1);
+    sheet(&mut b, low + x + z, -z, y, 1, 1);
+    sheet(&mut b, low, z, y, 1, 1);
+    sheet(&mut b, low + y + z, x, -z, 1, 1);
+    sheet(&mut b, low, x, z, 1, 1);
+    b.finish("cuboid")
+}
+
+fn corner_of(outline: &[Vec2], i: usize) -> Vec2 {
+    match outline.get(i) {
+        Some(&p) => p,
+        None => Vec2::new(0.0, 0.0),
+    }
+}
+
+/// Pushes a convex outline, given counter-clockwise in XY, along Z from `-depth / 2` to `depth / 2`.
+pub fn extrusion(outline: &[Vec2], depth: f32) -> Mesh {
+    let n = outline.len();
+    let mut b = Builder::new();
+    if n >= 3 && n <= 4096 {
+        let front = mul(depth, 0.5);
+        let back = neg(front);
+        for side in [front, back] {
+            let up: f32 = if side < 0.0 { -1.0 } else { 1.0 };
+            let start = (b.vertices.len() & 0xffff_ffff) as u32;
+            for &p in outline {
+                let _ = b.vertex(Vec3::new(p.x(), p.y(), side), Vec3::new(0.0, 0.0, up), p);
+            }
+            let mut i: usize = 1;
+            'fan: while i < n - 1 {
+                let one = start.saturating_add((i & 0xffff) as u32);
+                let two = one.saturating_add(1);
+                let _ = if up > 0.0 { b.triangle(start, one, two) } else { b.triangle(start, two, one) };
+                i += 1;
+            }
+        }
+        let mut i: usize = 0;
+        'walls: while i < n {
+            let p = corner_of(outline, i);
+            let next = i.saturating_add(1);
+            let q = corner_of(outline, if next < n { next } else { 0 });
+            let (dx, dy) = (sub(q.x(), p.x()), sub(q.y(), p.y()));
+            let normal = Vec3::new(dy, neg(dx), 0.0).normalize();
+            let a = b.vertex(Vec3::new(p.x(), p.y(), back), normal, Vec2::new(0.0, 1.0));
+            let c = b.vertex(Vec3::new(q.x(), q.y(), back), normal, Vec2::new(1.0, 1.0));
+            let d = b.vertex(Vec3::new(q.x(), q.y(), front), normal, Vec2::new(1.0, 0.0));
+            let e = b.vertex(Vec3::new(p.x(), p.y(), front), normal, Vec2::new(0.0, 0.0));
+            let _ = b.triangle(a, c, d);
+            let _ = b.triangle(a, d, e);
+            i = i.saturating_add(1);
+        }
+    }
+    b.finish("extrusion")
+}

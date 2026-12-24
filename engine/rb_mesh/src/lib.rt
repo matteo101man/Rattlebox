@@ -1,0 +1,15 @@
+//! Primitive meshes into `rb_data::Mesh`: plane, cuboid, sphere, cylinder, cone, capsule, torus and
+//! extruded convex polygons, with tangents. Counter-clockwise triangles face outward; Y is up.
+//! `lightmap_uv` is a copy of `uv`: a baker has to unwrap its own.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod builder;
+pub mod shapes;
+
+pub use builder::Builder;
+pub use shapes::{capsule, cone, cuboid, cylinder, extrusion, plane, sphere, torus};
+
+#[cfg(test)]
+mod tests;

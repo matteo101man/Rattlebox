@@ -1,0 +1,240 @@
+use core::simd::prelude::*;
+use rb_ecs::{Hasher, StateHash};
+use rb_lanes::{plain, real};
+use rb_math::{Affine, Quat, Vec3};
+
+/// Position, rotation and scale relative to the parent, or to the world for a root.
+#[derive(Clone, Copy, Drop)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+/// The world transform, written by `propagate`.
+#[derive(Clone, Copy, Drop)]
+pub struct GlobalTransform(pub Affine);
+
+/// `0` for a divisor of `0`, so that a collapsed axis stays collapsed.
+fn divide(a: f32, b: f32) -> f32 {
+    if b > 0.0 || b < 0.0 { plain(real(a) / real(b)) } else { 0.0 }
+}
+
+fn times(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(plain(real(a.x()) * real(b.x())), plain(real(a.y()) * real(b.y())), plain(real(a.z()) * real(b.z())))
+}
+
+/// The rotation whose columns are the unit vectors `x`, `y`, `z` (a right-handed basis).
+fn quat_from_basis(x: Vec3, y: Vec3, z: Vec3) -> Quat {
+    let (m00, m10, m20) = (real(x.x()), real(x.y()), real(x.z()));
+    let (m01, m11, m21) = (real(y.x()), real(y.y()), real(y.z()));
+    let (m02, m12, m22) = (real(z.x()), real(z.y()), real(z.z()));
+    let one = real(1.0);
+    let trace = plain(m00 + m11 + m22);
+    // Take the largest of the four candidates, so that the divisor is far from zero.
+    let q = if trace > 0.0 {
+        [plain(m21 - m12), plain(m02 - m20), plain(m10 - m01), plain(one + m00 + m11 + m22)]
+    } else if x.x() > y.y() && x.x() > z.z() {
+        [plain(one + m00 - m11 - m22), plain(m01 + m10), plain(m02 + m20), plain(m21 - m12)]
+    } else if y.y() > z.z() {
+        [plain(m01 + m10), plain(one + m11 - m00 - m22), plain(m12 + m21), plain(m02 - m20)]
+    } else {
+        [plain(m02 + m20), plain(m12 + m21), plain(one + m22 - m00 - m11), plain(m10 - m01)]
+    };
+    Quat(f32x4::from_array(q)).normalize()
+}
+
+impl Transform {
+    pub fn identity() -> Transform {
+        Transform { translation: Vec3::zero(), rotation: Quat::identity(), scale: Vec3::splat(1.0) }
+    }
+
+    pub fn from_translation(translation: Vec3) -> Transform {
+        Transform { translation, rotation: Quat::identity(), scale: Vec3::splat(1.0) }
+    }
+
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Transform {
+        Transform::from_translation(Vec3::new(x, y, z))
+    }
+
+    pub fn from_rotation(rotation: Quat) -> Transform {
+        Transform { translation: Vec3::zero(), rotation, scale: Vec3::splat(1.0) }
+    }
+
+    pub fn with_rotation(mut self, rotation: Quat) -> Transform {
+        self.rotation = rotation;
+        self
+    }
+
+    pub fn with_scale(mut self, scale: Vec3) -> Transform {
+        self.scale = scale;
+        self
+    }
+
+    /// Turns so that `forward` points along `direction`, with `up` as near to up as it can be.
+    /// A zero direction, or one parallel to `up`, leaves the rotation as it was.
+    pub fn look_to(&mut self, direction: Vec3, up: Vec3) {
+        let back = -direction.normalize();
+        let right = up.cross(back).normalize();
+        if right.length_squared() > 0.0 {
+            let above = back.cross(right);
+            self.rotation = quat_from_basis(right, above, back);
+        }
+    }
+
+    /// Turns to face the point `target`.
+    pub fn look_at(&mut self, target: Vec3, up: Vec3) {
+        self.look_to(target - self.translation, up);
+    }
+
+    pub fn looking_at(mut self, target: Vec3, up: Vec3) -> Transform {
+        self.look_at(target, up);
+        self
+    }
+
+    pub fn looking_to(mut self, direction: Vec3, up: Vec3) -> Transform {
+        self.look_to(direction, up);
+        self
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.rotation.rotate(Vec3::new(0.0, 0.0, -1.0))
+    }
+
+    pub fn right(&self) -> Vec3 {
+        self.rotation.rotate(Vec3::new(1.0, 0.0, 0.0))
+    }
+
+    pub fn up(&self) -> Vec3 {
+        self.rotation.rotate(Vec3::new(0.0, 1.0, 0.0))
+    }
+
+    /// Turns about a world axis of length 1.
+    pub fn rotate_axis(&mut self, axis: Vec3, angle: f32) {
+        self.rotation = (Quat::from_axis_angle(axis, angle) * self.rotation).normalize();
+    }
+
+    pub fn rotate_x(&mut self, angle: f32) {
+        self.rotate_axis(Vec3::new(1.0, 0.0, 0.0), angle);
+    }
+
+    pub fn rotate_y(&mut self, angle: f32) {
+        self.rotate_axis(Vec3::new(0.0, 1.0, 0.0), angle);
+    }
+
+    pub fn rotate_z(&mut self, angle: f32) {
+        self.rotate_axis(Vec3::new(0.0, 0.0, 1.0), angle);
+    }
+
+    /// Turns by a rotation given in this transform's own axes.
+    pub fn rotate_local(&mut self, rotation: Quat) {
+        self.rotation = (self.rotation * rotation).normalize();
+    }
+
+    /// Turns about one of this transform's own axes, of length 1.
+    pub fn rotate_local_axis(&mut self, axis: Vec3, angle: f32) {
+        self.rotate_local(Quat::from_axis_angle(axis, angle));
+    }
+
+    pub fn rotate_local_x(&mut self, angle: f32) {
+        self.rotate_local_axis(Vec3::new(1.0, 0.0, 0.0), angle);
+    }
+
+    pub fn rotate_local_y(&mut self, angle: f32) {
+        self.rotate_local_axis(Vec3::new(0.0, 1.0, 0.0), angle);
+    }
+
+    pub fn rotate_local_z(&mut self, angle: f32) {
+        self.rotate_local_axis(Vec3::new(0.0, 0.0, 1.0), angle);
+    }
+
+    /// Moves the position around `point`; the facing stays.
+    pub fn translate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translation = point + rotation.rotate(self.translation - point);
+    }
+
+    /// Orbits `point`: moves around it and turns with it.
+    pub fn rotate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translate_around(point, rotation);
+        self.rotation = (rotation * self.rotation).normalize();
+    }
+
+    /// The local transform that gives `global` under `parent`. Exact when the parent's scale is the
+    /// same on all axes; a sheared result cannot be held by a `Transform`.
+    pub fn relative_to(global: Transform, parent: Transform) -> Transform {
+        let back = parent.rotation.conjugate();
+        let scale = Vec3::new(
+            divide(1.0, parent.scale.x()),
+            divide(1.0, parent.scale.y()),
+            divide(1.0, parent.scale.z()),
+        );
+        Transform {
+            translation: times(back.rotate(global.translation - parent.translation), scale),
+            rotation: (back * global.rotation).normalize(),
+            scale: times(global.scale, scale),
+        }
+    }
+
+    pub fn to_affine(self) -> Affine {
+        Affine::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    /// The point `p` of this transform's local space, in the parent's space.
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        self.to_affine().transform_point(p)
+    }
+}
+
+impl GlobalTransform {
+    pub fn identity() -> GlobalTransform {
+        GlobalTransform(Affine::identity())
+    }
+
+    pub fn translation(&self) -> Vec3 {
+        self.0.translation
+    }
+
+    /// Translation, rotation and scale. A shear is lost; a mirroring shows as a negative x scale.
+    pub fn compute_transform(&self) -> Transform {
+        let a = self.0;
+        let flip: f32 = if a.x.cross(a.y).dot(a.z) < 0.0 { -1.0 } else { 1.0 };
+        let sx = times(Vec3::splat(a.x.length_squared().sqrt()), Vec3::splat(flip)).x();
+        let sy = a.y.length_squared().sqrt();
+        let sz = a.z.length_squared().sqrt();
+        let rotation = quat_from_basis(
+            times(a.x, Vec3::splat(divide(1.0, sx))),
+            times(a.y, Vec3::splat(divide(1.0, sy))),
+            times(a.z, Vec3::splat(divide(1.0, sz))),
+        );
+        Transform { translation: a.translation, rotation, scale: Vec3::new(sx, sy, sz) }
+    }
+
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        self.0.transform_point(p)
+    }
+}
+
+fn hash_vec3(v: Vec3, hasher: &mut Hasher) {
+    hasher.write_f32(v.x());
+    hasher.write_f32(v.y());
+    hasher.write_f32(v.z());
+}
+
+impl StateHash for Transform {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hash_vec3(self.translation, hasher);
+        for lane in self.rotation.0.to_array() {
+            hasher.write_f32(lane);
+        }
+        hash_vec3(self.scale, hasher);
+    }
+}
+
+impl StateHash for GlobalTransform {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hash_vec3(self.0.x, hasher);
+        hash_vec3(self.0.y, hasher);
+        hash_vec3(self.0.z, hasher);
+        hash_vec3(self.0.translation, hasher);
+    }
+}

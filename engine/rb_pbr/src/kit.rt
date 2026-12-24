@@ -1,0 +1,445 @@
+//! What a game needs to show loaded models: a `Kit` per model, drawn node by node into a `Scene`.
+//! `HouseKit` loads `assets/house` with its lightmaps and lights. See `docs/guide/rendering.md`.
+
+use crate::{DYNAMIC, GeometryBuilder, Light, MaterialDesc, NO_SHADOW, Object, Renderer, Scene, Sun};
+use core::simd::prelude::*;
+use rb_asset::house::{Breakable, House, LightKind};
+use rb_asset::spawn::{subtree, world_transforms};
+use rb_data::{Bounds, Image, Model};
+use rb_gpu::consts::{FORMAT_RGBA8, TEXTURE_CLAMP};
+use rb_math::{Affine, Mat4, Quat, Vec3};
+use rb_render::{Aabb, Gpu};
+use std::vec::Vec;
+
+#[partial]
+#[unconfined]
+fn fail(why: &str) -> ! {
+    eprintln!("rb_pbr: {}", why);
+    std::process::exit(1);
+}
+
+/// One model sent to the renderer: all its meshes in one geometry, and where each node's parts are.
+#[derive(Drop)]
+pub struct Kit {
+    pub geometry: u32,
+    pub parts: u32,
+    /// Each node's place at rest.
+    rest: Vec<Affine>,
+    /// Each node's first part and part count; 0 parts for a node with no mesh.
+    ranges: Vec<(u32, u32)>,
+    /// Each node's lightmap texture, or 0.
+    lightmaps: Vec<u32>,
+    /// Each node's inverse rest turn about Y, for `piece`.
+    home: Vec<Quat>,
+    names: Vec<Vec<u8>>,
+}
+
+fn has(names: &Vec<Vec<u8>>, name: &[u8]) -> bool {
+    for i in 0..names.len() {
+        if let Some(n) = names.as_slice().get(i) {
+            if n.as_slice() == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[partial]
+#[unconfined]
+fn upload(renderer: &mut Renderer, gpu: &mut Gpu, images: &Vec<Image>, ids: &mut Vec<u32>, which: Option<u32>, srgb: bool) -> u32 {
+    let i = match which {
+        Some(i) => i as usize,
+        None => return 0,
+    };
+    if let Some(&id) = ids.as_slice().get(i) {
+        if id != 0 {
+            return id;
+        }
+    }
+    let image = match images.as_slice().get(i) {
+        Some(image) => image,
+        None => return 0,
+    };
+    let id = renderer.texture(gpu, image, srgb, false);
+    if let Some(place) = ids.as_mut_slice().get_mut(i) {
+        *place = id;
+    }
+    id
+}
+
+/// The renderer's material for each of the model's, with its textures. `house` adds what glTF can't say,
+/// and its paper gets its look.
+#[partial]
+#[unconfined]
+pub fn materials(renderer: &mut Renderer, gpu: &mut Gpu, model: &Model, house: Option<&House>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for _ in 0..model.images.len() {
+        ids.push(0u32);
+    }
+    let mut out = Vec::new();
+    for i in 0..model.materials.len() {
+        let m = match model.materials.as_slice().get(i) {
+            Some(m) => m,
+            None => continue,
+        };
+        let mut d = MaterialDesc::of(m);
+        d.base_map = upload(renderer, gpu, &model.images, &mut ids, m.base_color_image, true);
+        d.normal_map = upload(renderer, gpu, &model.images, &mut ids, m.normal_image, false);
+        d.orm_map = upload(renderer, gpu, &model.images, &mut ids, m.metal_rough_image, false);
+        d.occlusion_map = upload(renderer, gpu, &model.images, &mut ids, m.occlusion_image, false);
+        d.emissive_map = upload(renderer, gpu, &model.images, &mut ids, m.emissive_image, true);
+        let name = m.name.as_slice();
+        if let Some(h) = house {
+            if has(&h.unlit_materials, name) {
+                d.unlit = true;
+            }
+            if has(&h.no_shadow_materials, name) {
+                d.casts_shadow = false;
+            }
+            if has(&h.double_sided_materials, name) {
+                d.double_sided = true;
+            }
+            if name == b"shoji_paper" {
+                d.translucent = true;
+                d.double_sided = true;
+                d.transmission = 0.45;
+            }
+            if name == b"lamp_paper" {
+                // Bright enough to bloom a little, and still to show its own colour.
+                for k in 0..3usize {
+                    if let Some(e) = d.emissive.as_mut_slice().get_mut(k) {
+                        *e = rb_render::math::mul(*e, 0.55);
+                    }
+                }
+            }
+        }
+        out.push(renderer.material(gpu, d));
+    }
+    out
+}
+
+impl Kit {
+    #[partial]
+    #[unconfined]
+    fn build(renderer: &mut Renderer, gpu: &mut Gpu, model: &Model, map: &Vec<u32>, skinned: bool) -> Kit {
+        let rest = world_transforms(model);
+        let mut builder = GeometryBuilder::new(skinned);
+        let mut ranges = Vec::new();
+        let mut lightmaps = Vec::new();
+        let mut home = Vec::new();
+        let mut names = Vec::new();
+        for i in 0..model.nodes.len() {
+            let node = match model.nodes.as_slice().get(i) {
+                Some(node) => node,
+                None => continue,
+            };
+            let range = match node.mesh {
+                Some(m) => match model.meshes.as_slice().get(m as usize) {
+                    Some(mesh) => builder.add(mesh, map.as_slice()),
+                    None => (0, 0),
+                },
+                None => (0, 0),
+            };
+            ranges.push(range);
+            lightmaps.push(0u32);
+            home.push(Quat::identity());
+            names.push(node.name.as_slice().to_vec());
+        }
+        let parts = builder.parts();
+        let geometry = renderer.geometry(gpu, builder);
+        Kit { geometry, parts, rest, ranges, lightmaps, home, names }
+    }
+
+    /// A model of rigid meshes: a house, a door set, a sword.
+    #[partial]
+    #[unconfined]
+    pub fn rigid(renderer: &mut Renderer, gpu: &mut Gpu, model: &Model, materials: &Vec<u32>) -> Kit {
+        Kit::build(renderer, gpu, model, materials, false)
+    }
+
+    /// A character: every mesh is skinned by the model's first skin.
+    #[partial]
+    #[unconfined]
+    pub fn skinned(renderer: &mut Renderer, gpu: &mut Gpu, model: &Model, materials: &Vec<u32>) -> Kit {
+        Kit::build(renderer, gpu, model, materials, true)
+    }
+
+    /// The node of a name.
+    pub fn find(&self, name: &[u8]) -> Option<u32> {
+        for (i, n) in self.names.iter().enumerate() {
+            if n.as_slice() == name {
+                return Some((i & 0xffff_ffff) as u32);
+            }
+        }
+        None
+    }
+
+    pub fn nodes(&self) -> u32 {
+        (self.ranges.len() & 0xffff_ffff) as u32
+    }
+
+    /// A node's place at rest; the identity for a node the model doesn't have.
+    pub fn at_rest(&self, node: u32) -> Affine {
+        match self.rest.as_slice().get(node as usize) {
+            Some(&a) => a,
+            None => Affine::identity(),
+        }
+    }
+
+    pub fn set_lightmap(&mut self, node: u32, texture: u32) {
+        if let Some(place) = self.lightmaps.as_mut_slice().get_mut(node as usize) {
+            *place = texture;
+        }
+    }
+
+    /// The turn about Y that the node's item has at rest; `piece` needs it.
+    pub fn set_home(&mut self, node: u32, yaw: f32) {
+        if let Some(place) = self.home.as_mut_slice().get_mut(node as usize) {
+            *place = Quat::from_yaw(yaw).conjugate();
+        }
+    }
+
+    /// Adds one node's mesh with this node-to-world transform. A node with no mesh adds nothing.
+    pub fn node_at(&self, scene: &mut Scene, node: u32, transform: Affine, flags: u32) {
+        let (first, count) = match self.ranges.as_slice().get(node as usize) {
+            Some(&r) => r,
+            None => return,
+        };
+        if count == 0 {
+            return;
+        }
+        let mut object = Object::new(self.geometry, first, count, transform);
+        object.flags = flags;
+        object.lightmap = match self.lightmaps.as_slice().get(node as usize) {
+            Some(&l) => l,
+            None => 0,
+        };
+        scene.objects.push(object);
+    }
+
+    /// Adds one node's mesh where the model has it.
+    pub fn node(&self, scene: &mut Scene, node: u32, flags: u32) {
+        self.node_at(scene, node, self.at_rest(node), flags);
+    }
+
+    /// Adds a loose piece as `rb_physics::debris` has it: `position` is where the node's origin is now and
+    /// `rotation` the body's, which at rest is the item's turn about Y (`set_home`).
+    pub fn piece(&self, scene: &mut Scene, node: u32, position: Vec3, rotation: Quat, flags: u32) {
+        let turn = match self.home.as_slice().get(node as usize) {
+            Some(&h) => rotation * h,
+            None => rotation,
+        };
+        let turned = Affine::from_scale_rotation_translation(Vec3::splat(1.0), turn, Vec3::zero());
+        let mut still = self.at_rest(node);
+        still.translation = Vec3::zero();
+        let mut moved = turned * still;
+        moved.translation = position;
+        self.node_at(scene, node, moved, flags);
+    }
+
+    /// Adds every node at `place` times its rest transform.
+    pub fn all(&self, scene: &mut Scene, place: Affine, flags: u32) {
+        let mut i: u32 = 0;
+        while i < self.nodes() {
+            self.node_at(scene, i, place * self.at_rest(i), flags);
+            i = i.wrapping_add(1);
+        }
+    }
+
+    /// Adds a character posed by `palette` (joint model transform times inverse bind, column by column, as
+    /// `rb_anim::pose::palette` makes it), standing at `place`.
+    pub fn character(&self, scene: &mut Scene, palette: &[[f32; 16]], place: Affine) {
+        let first = scene.add_joints(palette);
+        let mut object = Object::new(self.geometry, 0, self.parts, place);
+        object.joints = first;
+        object.flags = DYNAMIC;
+        scene.objects.push(object);
+    }
+}
+
+fn column(m: &[f32; 16], at: usize) -> f32x4 {
+    f32x4::from_array([m[at % 13], m[at % 13 + 1], m[at % 13 + 2], m[at % 13 + 3]])
+}
+
+impl Scene {
+    /// Empties what is given anew each frame. Lights, the sun and the environment stay.
+    pub fn begin(&mut self) {
+        self.objects.clear();
+        self.joints.clear();
+        self.sprites.clear();
+        self.trails.clear();
+    }
+
+    /// Appends skinning matrices and gives the number of the first.
+    pub fn add_joints(&mut self, palette: &[[f32; 16]]) -> u32 {
+        let first = (self.joints.len() & 0xffff_ffff) as u32;
+        for i in 0..palette.len() {
+            if let Some(m) = palette.get(i) {
+                self.joints.push(Mat4 { x: column(m, 0), y: column(m, 4), z: column(m, 8), w: column(m, 12) });
+            }
+        }
+        first
+    }
+}
+
+/// A model file of the assets folder.
+#[partial]
+#[unconfined]
+pub fn open_model(assets: &str, file: &str) -> Model {
+    let path = format!("{}/{}", assets, file);
+    match rb_asset::load_model(path.as_str()) {
+        Ok(model) => model,
+        Err(_) => {
+            eprintln!("rb_pbr: can't load {}", path);
+            fail("no model");
+        }
+    }
+}
+
+/// The house as `assets/house` has it.
+#[derive(Drop)]
+pub struct HouseKit {
+    /// The part that never moves. Add it with `still.all(scene, Affine::identity(), 0)`.
+    pub still: Kit,
+    /// `doors.glb` and `props.glb`: node numbers are those of the files, as `rb_duel`'s debris has them.
+    pub doors: Kit,
+    pub props: Kit,
+    pub data: House,
+}
+
+#[partial]
+#[unconfined]
+fn lightmap(renderer: &mut Renderer, gpu: &mut Gpu, dir: &str, file: &[u8], cache: &mut Vec<(Vec<u8>, u32)>) -> u32 {
+    for i in 0..cache.len() {
+        if let Some(entry) = cache.as_slice().get(i) {
+            if entry.0.as_slice() == file {
+                return entry.1;
+            }
+        }
+    }
+    let name = match core::str::from_utf8(file) {
+        Ok(name) => name,
+        Err(_) => return 0,
+    };
+    let path = format!("{}/{}", dir, name);
+    let image = match rb_asset::load_image(path.as_str(), false) {
+        Ok(image) => image,
+        Err(_) => fail("can't read a lightmap"),
+    };
+    let id = renderer.pixels(gpu, image.width, image.height, image.pixels.as_slice(), FORMAT_RGBA8, TEXTURE_CLAMP);
+    cache.push((file.to_vec(), id));
+    id
+}
+
+/// Gives each item's node, what is under it and its fracture pieces their lightmap and home turn.
+#[partial]
+#[unconfined]
+fn settle(
+    renderer: &mut Renderer,
+    gpu: &mut Gpu,
+    dir: &str,
+    model: &Model,
+    kit: &mut Kit,
+    list: &Vec<Breakable>,
+    cache: &mut Vec<(Vec<u8>, u32)>,
+) {
+    for i in 0..list.len() {
+        let item = match list.as_slice().get(i) {
+            Some(item) => item,
+            None => continue,
+        };
+        let map = lightmap(renderer, gpu, dir, item.lightmap.as_slice(), cache);
+        let yaw = rb_render::math::mul(item.yaw_deg, 0.017453292);
+        let mut nodes = Vec::new();
+        if let Some(root) = kit.find(item.node.as_slice()) {
+            nodes = subtree(model, root);
+        }
+        for k in 0..item.fracture_nodes.len() {
+            if let Some(name) = item.fracture_nodes.as_slice().get(k) {
+                if let Some(n) = kit.find(name.as_slice()) {
+                    nodes.push(n);
+                }
+            }
+        }
+        for &n in nodes.as_slice() {
+            kit.set_lightmap(n, map);
+            kit.set_home(n, yaw);
+        }
+    }
+}
+
+impl HouseKit {
+    /// Loads the house from the assets folder and sends it.
+    #[partial]
+    #[unconfined]
+    pub fn load(renderer: &mut Renderer, gpu: &mut Gpu, assets: &str) -> HouseKit {
+        let path = format!("{}/house/house.json", assets);
+        let data = match rb_asset::load_house(path.as_str()) {
+            Ok(house) => house,
+            Err(_) => fail("can't read house.json"),
+        };
+        let dir = format!("{}/house", assets);
+        let mut cache = Vec::new();
+
+        let model = open_model(dir.as_str(), "house_static.glb");
+        let map = materials(renderer, gpu, &model, Some(&data));
+        let mut still = Kit::rigid(renderer, gpu, &model, &map);
+        for i in 0..data.static_lightmaps.len() {
+            if let Some(entry) = data.static_lightmaps.as_slice().get(i) {
+                if let Some(node) = still.find(entry.node.as_slice()) {
+                    let id = lightmap(renderer, gpu, dir.as_str(), entry.file.as_slice(), &mut cache);
+                    for &n in subtree(&model, node).as_slice() {
+                        still.set_lightmap(n, id);
+                    }
+                }
+            }
+        }
+
+        let model = open_model(dir.as_str(), "doors.glb");
+        let map = materials(renderer, gpu, &model, Some(&data));
+        let mut doors = Kit::rigid(renderer, gpu, &model, &map);
+        settle(renderer, gpu, dir.as_str(), &model, &mut doors, &data.doors, &mut cache);
+
+        let model = open_model(dir.as_str(), "props.glb");
+        let map = materials(renderer, gpu, &model, Some(&data));
+        let mut props = Kit::rigid(renderer, gpu, &model, &map);
+        settle(renderer, gpu, dir.as_str(), &model, &mut props, &data.props, &mut cache);
+
+        HouseKit { still, doors, props, data }
+    }
+
+    /// Puts the house's lamps into `scene.lights`, in the order of `house.json`, and its moon. A lamp that
+    /// breaks keeps its place with intensity 0.
+    pub fn light(&self, scene: &mut Scene) {
+        scene.lights.clear();
+        for i in 0..self.data.lights.len() {
+            let l = match self.data.lights.as_slice().get(i) {
+                Some(l) => l,
+                None => continue,
+            };
+            match l.kind {
+                LightKind::Point => {
+                    let p = l.position;
+                    let mut light = Light::point(Vec3::new(p[0], p[1], p[2]), l.color_linear, l.intensity_w_per_sr, l.range_m);
+                    light.radius = l.source_radius_m;
+                    light.shadows = l.casts_shadow;
+                    if l.name.as_slice() == b"lamp_hanging_w" || l.name.as_slice() == b"lamp_hanging_e" {
+                        // Past its own shade and burner.
+                        light.shadow_near = 0.45;
+                    }
+                    scene.lights.push(light);
+                }
+                LightKind::Directional => {
+                    let d = l.direction;
+                    scene.sun = Some(Sun {
+                        direction: Vec3::new(d[0], d[1], d[2]),
+                        color: l.color_linear,
+                        irradiance: l.irradiance_w_per_m2,
+                        covers: Aabb::from_bounds(Bounds { low: [-12.0, -0.6, -10.0], high: [11.0, 4.6, 12.0] }),
+                    });
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+pub(crate) use rb_math::scalar::{add, div, mul, neg, of_u32, sub};
+
+pub(crate) fn floor(x: f32) -> f32 {
+    f32x4::splat(x).floor().to_array()[0]
+}
+
+pub(crate) fn round(x: f32) -> f32 {
+    floor(add(x, 0.5))
+}
+
+pub(crate) fn of_i32(v: i32) -> f32 {
+    let size = of_u32(v.unsigned_abs());
+    if v < 0 { neg(size) } else { size }
+}
+
+pub(crate) fn min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+pub(crate) fn max(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}

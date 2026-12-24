@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_sprite",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_lanes",
+        "//rb_math",
+        "//rb_render",
+        "//rb_text",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_sprite_test",
+    size = "small",
+    crate = ":rb_sprite",
+)

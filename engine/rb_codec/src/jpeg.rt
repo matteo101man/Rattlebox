@@ -1,0 +1,319 @@
+//! JPEG (ITU-T T.81): baseline, extended and progressive Huffman, 8 bits, greyscale or YCbCr (or Adobe RGB),
+//! any sampling factors up to 4, restart markers. Written from the standard. Arithmetic coding, 12 bits,
+//! lossless and CMYK are `Unsupported`. The EXIF orientation is not applied.
+
+use std::vec::Vec;
+
+use crate::Error;
+use crate::png::{MAX_PIXELS, MAX_SIDE, Png};
+
+mod entropy;
+mod pixels;
+
+use entropy::{Bits, Huff};
+
+/// The most scans a file may have: a bound on the time a small file can ask for.
+const MAX_SCANS: u32 = 256;
+
+/// A table of quantisation steps, in zigzag order.
+#[derive(Clone, Copy)]
+pub(crate) struct Quant {
+    pub(crate) step: [u16; 64],
+}
+
+#[derive(Drop)]
+pub(crate) struct Component {
+    pub(crate) id: u8,
+    /// Sampling factors, 1 to 4.
+    pub(crate) h: usize,
+    pub(crate) v: usize,
+    pub(crate) quant: usize,
+    /// Samples across and down.
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    /// Blocks in a row of `coefficients`: whole MCUs.
+    pub(crate) stride: usize,
+    pub(crate) coefficients: Vec<i16>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Frame {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) progressive: bool,
+    pub(crate) h_max: usize,
+    pub(crate) v_max: usize,
+    pub(crate) mcus_x: usize,
+    pub(crate) mcus_y: usize,
+    pub(crate) components: Vec<Component>,
+}
+
+/// What one scan reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Scan {
+    pub(crate) count: usize,
+    /// Component, DC table and AC table of each.
+    pub(crate) parts: [(usize, usize, usize); 4],
+    /// First and last coefficient, and the bit positions of successive approximation.
+    pub(crate) first: usize,
+    pub(crate) last: usize,
+    pub(crate) high: u32,
+    pub(crate) low: u32,
+}
+
+fn byte(data: &[u8], at: usize) -> usize {
+    match data.get(at) {
+        Some(&b) => b as usize,
+        None => 0,
+    }
+}
+
+fn be16(data: &[u8], at: usize) -> usize {
+    byte(data, at).wrapping_mul(256).wrapping_add(byte(data, at.wrapping_add(1)))
+}
+
+fn div_up(a: usize, b: usize) -> usize {
+    a.saturating_add(b.saturating_sub(1)) / b.max(1)
+}
+
+fn frame(body: &[u8], progressive: bool) -> Result<Frame, Error> {
+    if body.len() < 6 {
+        return Err(Error::Invalid);
+    }
+    if byte(body, 0) != 8 {
+        return Err(Error::Unsupported);
+    }
+    let height = be16(body, 1);
+    let width = be16(body, 3);
+    let n = byte(body, 5);
+    if width == 0 || height == 0 {
+        return Err(Error::Invalid);
+    }
+    if n != 1 && n != 3 {
+        return Err(Error::Unsupported);
+    }
+    if width > MAX_SIDE as usize || height > MAX_SIDE as usize || width.saturating_mul(height) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    if body.len() < 6usize.saturating_add(n.saturating_mul(3)) {
+        return Err(Error::Invalid);
+    }
+    let (mut h_max, mut v_max) = (1usize, 1usize);
+    for i in 0..n {
+        let at = 6usize.wrapping_add(i.wrapping_mul(3));
+        let factors = byte(body, at.wrapping_add(1));
+        let (h, v) = (factors >> 4, factors & 15);
+        if h == 0 || h > 4 || v == 0 || v > 4 || byte(body, at.wrapping_add(2)) > 3 {
+            return Err(Error::Invalid);
+        }
+        h_max = h_max.max(h);
+        v_max = v_max.max(v);
+    }
+    let mcus_x = div_up(width, h_max.saturating_mul(8));
+    let mcus_y = div_up(height, v_max.saturating_mul(8));
+    let mut components: Vec<Component> = Vec::new();
+    for i in 0..n {
+        let at = 6usize.wrapping_add(i.wrapping_mul(3));
+        let factors = byte(body, at.wrapping_add(1));
+        // One component alone is never interleaved: its factors say nothing.
+        let (h, v) = if n == 1 { (h_max, v_max) } else { (factors >> 4, factors & 15) };
+        let stride = mcus_x.saturating_mul(h);
+        let blocks = stride.saturating_mul(mcus_y.saturating_mul(v));
+        if blocks > MAX_PIXELS / 16 {
+            return Err(Error::TooLarge);
+        }
+        components.push(Component {
+            id: (byte(body, at) & 255) as u8,
+            h,
+            v,
+            quant: byte(body, at.wrapping_add(2)),
+            width: div_up(width.saturating_mul(h), h_max),
+            height: div_up(height.saturating_mul(v), v_max),
+            stride,
+            coefficients: Vec::zeroed(blocks.saturating_mul(64)),
+        });
+    }
+    Ok(Frame { width, height, progressive, h_max, v_max, mcus_x, mcus_y, components })
+}
+
+fn quant_tables(body: &[u8], tables: &mut [Quant; 4]) -> Result<(), Error> {
+    let mut at = 0usize;
+    while at < body.len() {
+        let info = byte(body, at);
+        let (wide, id) = (info >> 4, info & 15);
+        if wide > 1 || id > 3 {
+            return Err(Error::Invalid);
+        }
+        at = at.saturating_add(1);
+        let size = if wide == 1 { 128 } else { 64 };
+        if body.len().saturating_sub(at) < size {
+            return Err(Error::Invalid);
+        }
+        let Some(table) = tables.get_mut(id) else { return Err(Error::Invalid) };
+        let mut k = 0usize;
+        for step in table.step.iter_mut() {
+            let value = if wide == 1 {
+                be16(body, at.wrapping_add(k.wrapping_mul(2)))
+            } else {
+                byte(body, at.wrapping_add(k))
+            };
+            *step = (value & 0xffff) as u16;
+            k = k.wrapping_add(1);
+        }
+        at = at.saturating_add(size);
+    }
+    Ok(())
+}
+
+/// The DC tables are 0 to 3 and the AC tables 4 to 7.
+fn huffman_tables(body: &[u8], tables: &mut Vec<Huff>) -> Result<(), Error> {
+    let mut at = 0usize;
+    while at < body.len() {
+        let info = byte(body, at);
+        let (class, id) = (info >> 4, info & 15);
+        if class > 1 || id > 3 {
+            return Err(Error::Invalid);
+        }
+        let Some(counts) = body.get(at.saturating_add(1)..at.saturating_add(17)) else { return Err(Error::Invalid) };
+        let mut total = 0usize;
+        for &c in counts {
+            total = total.saturating_add(c as usize);
+        }
+        let start = at.saturating_add(17);
+        let Some(values) = body.get(start..start.saturating_add(total)) else { return Err(Error::Invalid) };
+        let table = Huff::new(counts, values)?;
+        let Some(slot) = tables.get_mut(class.wrapping_mul(4).wrapping_add(id)) else { return Err(Error::Invalid) };
+        *slot = table;
+        at = start.saturating_add(total);
+    }
+    Ok(())
+}
+
+fn scan_header(body: &[u8], frame: &Frame) -> Result<Scan, Error> {
+    let n = byte(body, 0);
+    if n == 0 || n > frame.components.len() || body.len() < n.saturating_mul(2).saturating_add(4) {
+        return Err(Error::Invalid);
+    }
+    let mut parts = [(0usize, 0usize, 0usize); 4];
+    let mut i = 0usize;
+    for part in parts.iter_mut() {
+        if i < n {
+            let at = i.wrapping_mul(2).wrapping_add(1);
+            let id = byte(body, at);
+            let tables = byte(body, at.wrapping_add(1));
+            let mut found = None;
+            let mut c = 0usize;
+            for component in frame.components.as_slice() {
+                if component.id as usize == id {
+                    found = Some(c);
+                }
+                c = c.wrapping_add(1);
+            }
+            let Some(c) = found else { return Err(Error::Invalid) };
+            if tables >> 4 > 3 || tables & 15 > 3 {
+                return Err(Error::Invalid);
+            }
+            *part = (c, tables >> 4, (tables & 15).wrapping_add(4));
+        }
+        i = i.wrapping_add(1);
+    }
+    let at = n.wrapping_mul(2).wrapping_add(1);
+    let (first, last, bits) = (byte(body, at), byte(body, at.wrapping_add(1)), byte(body, at.wrapping_add(2)));
+    let (high, low) = (((bits >> 4) & 15) as u32, (bits & 15) as u32);
+    if frame.progressive {
+        let dc = first == 0 && last == 0;
+        let ac = first >= 1 && first <= last && last <= 63 && n == 1;
+        if !(dc || ac) || high > 13 || low > 13 {
+            return Err(Error::Invalid);
+        }
+        Ok(Scan { count: n, parts, first, last, high, low })
+    } else {
+        Ok(Scan { count: n, parts, first: 0, last: 63, high: 0, low: 0 })
+    }
+}
+
+/// Decodes to RGBA8, alpha 255.
+pub fn decode(data: &[u8]) -> Result<Png, Error>
+    ensures sized {
+        (image : _) → result ≡ Ok image → length image.pixels ≡ image.width * image.height * 4
+    }
+{
+    if byte(data, 0) != 0xff || byte(data, 1) != 0xd8 {
+        return Err(Error::Invalid);
+    }
+    let mut quant = [Quant { step: [0; 64] }; 4];
+    let mut huffman: Vec<Huff> = Vec::new();
+    for _ in 0..8u32 {
+        huffman.push(Huff::empty());
+    }
+    let mut current: Option<Frame> = None;
+    let mut restart = 0usize;
+    let mut adobe_rgb = false;
+    let mut scans = 0u32;
+    let mut at = 2usize;
+    let mut ended = false;
+    while !ended {
+        if at >= data.len() {
+            return Err(Error::Truncated);
+        }
+        if byte(data, at) != 0xff {
+            return Err(Error::Invalid);
+        }
+        let marker = byte(data, at.saturating_add(1));
+        if marker == 0xff {
+            at = at.saturating_add(1);
+            continue;
+        }
+        at = at.saturating_add(2);
+        if marker == 0xd9 {
+            ended = true;
+        } else if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+        } else {
+            let length = be16(data, at);
+            if length < 2 {
+                return Err(Error::Truncated);
+            }
+            let Some(body) = data.get(at.saturating_add(2)..at.saturating_add(length)) else {
+                return Err(Error::Truncated)
+            };
+            at = at.saturating_add(length);
+            match marker {
+                0xc0 | 0xc1 | 0xc2 => {
+                    if current.is_some() {
+                        return Err(Error::Invalid);
+                    }
+                    current = Some(frame(body, marker == 0xc2)?);
+                }
+                0xc4 => huffman_tables(body, &mut huffman)?,
+                0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => {
+                    return Err(Error::Unsupported)
+                }
+                0xdb => quant_tables(body, &mut quant)?,
+                0xdd => restart = be16(body, 0),
+                0xee => {
+                    if body.starts_with(b"Adobe") && body.len() >= 12 {
+                        adobe_rgb = byte(body, 11) == 0;
+                    }
+                }
+                0xda => {
+                    let Some(f) = &mut current else { return Err(Error::Invalid) };
+                    scans = scans.saturating_add(1);
+                    if scans > MAX_SCANS {
+                        return Err(Error::TooLarge);
+                    }
+                    let scan = scan_header(body, f)?;
+                    let Some(rest) = data.get(at..) else { return Err(Error::Truncated) };
+                    let mut bits = Bits::new(rest);
+                    entropy::scan(&mut bits, f, scan, huffman.as_slice(), restart)?;
+                    at = at.saturating_add(bits.marker_at());
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(f) = current else { return Err(Error::Invalid) };
+    if scans == 0 {
+        return Err(Error::Invalid);
+    }
+    pixels::assemble(&f, &quant, adobe_rgb)
+}

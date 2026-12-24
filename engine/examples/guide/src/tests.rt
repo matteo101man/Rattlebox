@@ -1,0 +1,108 @@
+use crate::{World, build};
+
+// [headless]
+fn never(_world: &World) -> bool {
+    false
+}
+
+#[test]
+fn a_headless_run_is_repeatable() panics_only_if { ⊤ } {
+    let mut first = build();
+    let mut second = build();
+    first.run(600, 16_666_667, never);
+    second.run(600, 16_666_667, never);
+    assert!(first.state_hash() == second.state_hash());
+    assert!(first.world.kills > 0);
+    assert!(first.world.enemies_alive as usize == first.world.enemy.len());
+}
+// [end]
+
+use crate::crates::{Light, best_command, brighten, inspect, seen_and_named, height_at, overlay, patrol_point, pick, props, lantern_range, save_light, scatter, volume_from};
+use crate::features::{
+    Fighter, Frozen, Speed, Sum, ask_heal, held_back, keep_place, new_world, order, record, run_speeds,
+    start_loading, strike, sum_all, total_speed, transforms, update_modes,
+};
+
+#[test]
+fn the_feature_examples_give_these_results() panics_only_if { ⊤ } {
+    let mut world = new_world();
+    let fighter = world.spawn((Fighter(50), Speed(5)));
+    let shield = world.spawn(rb_ecs::ChildOf(fighter));
+    let _ = world.spawn(Fighter(10));
+    let _ = world.spawn((Fighter(10), Frozen));
+    assert!(total_speed(&mut world) == 7);
+    assert!(held_back(&mut world) == 2);
+    run_speeds(&mut world);
+    let _ = world.insert(shield, crate::features::Armor(1));
+    strike(&mut world, fighter, shield, 8);
+    ask_heal(&mut world, fighter);
+    rb_ecs::AppWorld::apply_commands(&mut world);
+    match world.fighter.get(fighter) {
+        Some(f) => assert!(f.0 == 50 + 5 - 7 + 10),
+        None => assert!(false),
+    }
+    assert!(world.despawn(fighter) && world.lost == 1);
+
+    let mut app = rb_app::App::new(new_world());
+    order(&mut app);
+    assert!(app.ambiguities().len() == 1);
+    app.update(16_666_667);
+
+    let mut mode = rb_app::Computed::new();
+    let mut aim = rb_app::SubState::new();
+    update_modes(&mut mode, &mut aim, 10);
+    assert!(aim.get().is_some());
+
+    let mut log = rb_app::diagnostics::Log::new(4);
+    let mut store = rb_app::diagnostics::Store::new(4);
+    record(&mut log, &mut store, 1, 40_000_000);
+    assert!(log.warnings == 1);
+
+    let parent = world.spawn(rb_transform::Transform::from_xyz(1.0, 0.0, 0.0));
+    let child = world.spawn(rb_transform::Transform::from_xyz(3.0, 0.0, 0.0));
+    keep_place(&mut world, child, parent);
+    transforms(&mut world);
+    match world.global.get(child) {
+        Some(g) => {
+            let x = g.translation().x();
+            assert!(x > 2.99 && x < 3.01);
+        }
+        None => assert!(false),
+    }
+
+    let mut pool: rb_tasks::Pool<Sum> = rb_tasks::Pool::new(2);
+    let mut jobs = Vec::new();
+    let mut values = Vec::new();
+    values.push(2);
+    values.push(3);
+    jobs.push(Sum { values, total: 0 });
+    let done = sum_all(&mut pool, jobs);
+    assert!(done.len() == 1 && done[0].total == 5);
+    pool.shutdown();
+
+    let mut task = start_loading();
+    while !task.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(task.take().is_some());
+}
+
+#[test]
+fn the_crate_examples_give_these_results() {
+    assert!(scatter(1, 3).len() == 3);
+    let noise = rb_noise::Noise::new(1);
+    assert!(height_at(&noise, 1.0, 2.0) == height_at(&noise, 1.0, 2.0));
+    assert!(patrol_point(0.0).x() > 1.99);
+    let ray = rb_bounds::Ray { origin: rb_math::Vec3::new(-5.0, 1.0, 0.0), direction: rb_math::Vec3::new(1.0, 0.0, 0.0) };
+    assert!(pick(ray).is_some());
+    assert!(props().len() == 3);
+    assert!(lantern_range() == 9 && save_light().len() > 0);
+    assert!(volume_from("volume = 250\n") == 100);
+    let mut graph = rb_dev::FrameGraph::new(8);
+    assert!(overlay(&mut graph, 10_000_000).as_str() == "fps_tenths 1000\nbars 1\n");
+    let mut light = Light { warmth: 0.5, range: 4 };
+    assert!(brighten(&mut light) && light.warmth == 1.0);
+    assert!(best_command("inv") == Some(1) && best_command("zzz").is_none());
+    assert!(seen_and_named().as_str().ends_with("1:23.4"));
+    assert!(inspect(&mut light).as_str() == "{\"ok\":true,\"components\":{\"light\":\"warmth=1.1 range=4\"}}");
+}

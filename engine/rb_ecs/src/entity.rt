@@ -1,0 +1,143 @@
+//! Entity handles and the allocator that makes them.
+//!
+//! A handle is an index and a generation. Freeing a handle raises the generation of its slot, and no
+//! operation ever lowers a generation, so a freed handle never resolves again. A slot whose generation
+//! reaches `u32::MAX` is retired and not reused, so this holds with no "until wrap-around" exception.
+
+const LAST: u32 = 0xffff_ffff;
+
+#[derive(Clone, Copy)]
+pub struct Entity {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl Entity {
+    /// A handle that no allocator gives out.
+    pub const PLACEHOLDER: Entity = Entity { index: 0xffff_ffff, generation: 0xffff_ffff };
+
+    #[inline]
+    pub fn same(self, other: Entity) -> bool {
+        self.index == other.index && self.generation == other.generation
+    }
+
+    /// Both halves in one number, for hashing.
+    #[inline]
+    pub fn to_bits(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+}
+
+#[derive(Drop)]
+pub struct Entities {
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    free: Vec<u32>,
+    count: usize,
+}
+
+impl Entities {
+    pub fn new() -> Entities {
+        Entities { generations: Vec::new(), live: Vec::new(), free: Vec::new(), count: 0 }
+    }
+
+    /// How many handles are alive.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_alive(&self, entity: Entity) -> bool
+        ensures stale { specs.Stale self.now.generations entity.index entity.generation → result ≡ false }
+    {
+        let at = entity.index as usize;
+        match (self.generations.get(at), self.live.get(at)) {
+            (Some(&generation), Some(&live)) => live && generation == entity.generation,
+            _ => false,
+        }
+    }
+
+    /// One past the highest index ever used.
+    pub fn slots(&self) -> usize {
+        self.generations.len()
+    }
+
+    /// The first live entity at index `at` or after it, and the index to go on from.
+    pub fn next_live(&self, at: usize) -> Option<(Entity, usize)> {
+        let mut at = at;
+        while at < self.slots() {
+            if let Some(entity) = self.at_index((at & 0xffff_ffff) as u32) {
+                return Some((entity, at.saturating_add(1)));
+            }
+            at = at.saturating_add(1);
+        }
+        None
+    }
+
+    /// The handle that is alive at this index, if there is one.
+    pub fn at_index(&self, index: u32) -> Option<Entity> {
+        let at = index as usize;
+        match (self.generations.get(at), self.live.get(at)) {
+            (Some(&generation), Some(&live)) => {
+                if live { Some(Entity { index, generation }) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// `None` only when all 2^32 - 1 indices are in use.
+    pub fn alloc(&mut self) -> Option<Entity>
+        ensures monotone {
+            (i g : ℕ) → specs.Stale self.old.generations i g → specs.Stale self.new.generations i g
+        }
+    {
+        if let Some(index) = self.free.pop() {
+            let at = index as usize;
+            if let (Some(&generation), Some(live)) = (self.generations.get(at), self.live.get_mut(at)) {
+                if !*live && generation < LAST {
+                    *live = true;
+                    self.count = self.count.saturating_add(1);
+                    return Some(Entity { index, generation });
+                }
+            }
+        }
+        let at = self.generations.len();
+        if at >= LAST as usize {
+            return None;
+        }
+        self.generations.push(0);
+        self.live.truncate(at);
+        self.live.push(true);
+        self.count = self.count.saturating_add(1);
+        Some(Entity { index: at as u32, generation: 0 })
+    }
+
+    /// Ends the life of a handle. `false` if it was not alive.
+    pub fn free(&mut self, entity: Entity) -> bool
+        ensures monotone {
+            (i g : ℕ) → specs.Stale self.old.generations i g → specs.Stale self.new.generations i g
+        }
+        ensures gone { result ≡ true → specs.Stale self.new.generations entity.index entity.generation }
+    {
+        if !self.is_alive(entity) {
+            return false;
+        }
+        let at = entity.index as usize;
+        let generation = entity.generation;
+        if generation >= LAST {
+            return false;
+        }
+        if at >= self.generations.len() || self.generations[at] != generation {
+            return false;
+        }
+        let next = generation + 1;
+        self.generations[at] = next;
+        if let Some(live) = self.live.get_mut(at) {
+            *live = false;
+        }
+        if next < LAST {
+            self.free.push(entity.index);
+        }
+        self.count = self.count.saturating_sub(1);
+        true
+    }
+}

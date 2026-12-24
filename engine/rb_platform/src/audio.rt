@@ -1,0 +1,186 @@
+//! The audio thread. It owns the PulseAudio connection and the source of the sound, and answers each of
+//! the server's requests with that many frames. Samples travel as `f32` bit patterns, so a source can say
+//! and prove what it writes with integer facts.
+
+use crate::pulse::{self, Message, Pulse, StreamConfig};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::io;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::vec::Vec;
+
+/// What makes the sound. It runs on the audio thread.
+pub trait AudioSource {
+    /// Appends at least `frames` stereo frames (left, right) to `out`, as bit patterns of `f32` samples.
+    /// A few more (a mixer's whole blocks) are fine.
+    fn render(&mut self, out: &mut Vec<u32>, frames: u32);
+}
+
+/// The sound device's state, as the audio thread and the server last saw it.
+#[derive(Clone, Copy)]
+pub struct AudioStats {
+    pub connected: bool,
+    pub failed: bool,
+    /// The server has said that it plays the stream.
+    pub playing: bool,
+    pub underflows: u32,
+    pub requests: u32,
+    pub frames: u64,
+    /// The server's buffer and the sink's latency, from the last timing query.
+    pub buffered_frames: u32,
+    pub sink_micros: u32,
+}
+
+#[derive(Drop)]
+pub struct AudioControl {
+    stop: AtomicBool,
+    connected: AtomicBool,
+    failed: AtomicBool,
+    playing: AtomicBool,
+    underflows: AtomicU32,
+    requests: AtomicU32,
+    frames: AtomicU64,
+    buffered_frames: AtomicU32,
+    sink_micros: AtomicU32,
+}
+
+#[derive(Drop)]
+pub struct AudioThread {
+    control: Arc<AudioControl>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// 48 kHz stereo, a 43 ms server buffer and requests of about 11 ms.
+pub fn default_config() -> StreamConfig {
+    StreamConfig { rate: 48000, channels: 2, target_frames: 2048, request_frames: 512 }
+}
+
+impl AudioThread {
+    /// Starts the thread. It connects by itself; look at `stats` to see whether it did.
+    #[partial]
+    #[unconfined]
+    pub fn start<S>(source: S, config: StreamConfig) -> AudioThread
+    where
+        S: AudioSource + Send + Drop + 'static,
+    {
+        let control = Arc::new(AudioControl {
+            stop: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            playing: AtomicBool::new(false),
+            underflows: AtomicU32::new(0),
+            requests: AtomicU32::new(0),
+            frames: AtomicU64::new(0),
+            buffered_frames: AtomicU32::new(0),
+            sink_micros: AtomicU32::new(0),
+        });
+        let shared = control.clone();
+        let handle = thread::spawn(move || run(source, config, shared));
+        AudioThread { control, handle: Some(handle) }
+    }
+
+    pub fn stats(&self) -> AudioStats {
+        let c = &*self.control;
+        AudioStats {
+            connected: c.connected.load(Ordering::Relaxed),
+            failed: c.failed.load(Ordering::Relaxed),
+            playing: c.playing.load(Ordering::Relaxed),
+            underflows: c.underflows.load(Ordering::Relaxed),
+            requests: c.requests.load(Ordering::Relaxed),
+            frames: c.frames.load(Ordering::Relaxed),
+            buffered_frames: c.buffered_frames.load(Ordering::Relaxed),
+            sink_micros: c.sink_micros.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Asks the thread to end, and waits for it.
+    #[partial]
+    #[unconfined]
+    pub fn stop(mut self) {
+        self.control.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.join();
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run<S>(mut source: S, config: StreamConfig, control: Arc<AudioControl>)
+where
+    S: AudioSource + Drop,
+{
+    if stream(&mut source, config, &control).is_err() {
+        control.failed.store(true, Ordering::Relaxed);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn stream<S>(source: &mut S, config: StreamConfig, control: &AudioControl) -> io::Result<()>
+where
+    S: AudioSource,
+{
+    let mut pulse = Pulse::connect(b"Rattlebox")?;
+    let info = pulse.open_playback(StreamConfig { channels: 2, ..config })?;
+    control.connected.store(true, Ordering::Relaxed);
+    let mut samples: Vec<u32> = Vec::new();
+    let mut floats: Vec<f32> = Vec::new();
+    let mut staging: Vec<u8> = Vec::new();
+    let mut owed = info.first_request;
+    let mut query_tag = 0xffff_fff0u32;
+    let mut since_query = 0u32;
+    while !control.stop.load(Ordering::Relaxed) {
+        // At most 8192 frames a round, so a stop is seen soon.
+        let frames = (owed / 8).min(8192);
+        if frames > 0 {
+            samples.clear();
+            source.render(&mut samples, frames);
+            floats.clear();
+            let mut i: usize = 0;
+            while i < samples.len() {
+                floats.push(f32::from_bits(match samples.get(i) {
+                    Some(&b) => b,
+                    None => 0,
+                }));
+                i = i.saturating_add(1);
+            }
+            pulse.write_samples(info.channel, floats.as_slice(), &mut staging)?;
+            let sent = ((samples.len() / 2) & 0xffff_ffff) as u32;
+            // A source may give a little more than was asked; the server asks for less next time.
+            owed = if sent == 0 { 0 } else { owed.saturating_sub(sent.saturating_mul(8)) };
+            control.frames.fetch_add(sent as u64, Ordering::Relaxed);
+            since_query = since_query.saturating_add(sent);
+            if since_query >= 4800 {
+                since_query = 0;
+                query_tag = pulse.query_timing(info.channel)?;
+            }
+        }
+        if owed / 8 > 0 {
+            continue;
+        }
+        match pulse.read()? {
+            Message::Request(_, n) => {
+                owed = owed.saturating_add(n);
+                control.requests.fetch_add(1, Ordering::Relaxed);
+            }
+            Message::Underflow(_) => {
+                control.underflows.fetch_add(1, Ordering::Relaxed);
+            }
+            Message::Started(_) => control.playing.store(true, Ordering::Relaxed),
+            Message::Reply(tag, data) => {
+                if tag == query_tag {
+                    if let Some(t) = pulse::parse_timing(data.as_slice()) {
+                        control.playing.store(t.playing, Ordering::Relaxed);
+                        let buffered = if t.write_index >= t.read_index { t.write_index - t.read_index } else { 0 };
+                        control.buffered_frames.store(((buffered / 8) & 0xffff_ffff) as u32, Ordering::Relaxed);
+                        control.sink_micros.store((t.sink_micros & 0xffff_ffff) as u32, Ordering::Relaxed);
+                    }
+                }
+            }
+            Message::Killed(_) => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Message::Refused(_, _) | Message::Overflow(_) | Message::Data(_, _) | Message::Other(_) => {}
+        }
+    }
+    Ok(())
+}

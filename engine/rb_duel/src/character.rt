@@ -1,0 +1,499 @@
+//! A character set from the asset files, and one fighter's skeleton in motion: the clip it plays, where
+//! its blade and body are, and how it goes limp.
+
+use rb_anim::animator::Motion;
+use rb_anim::bind::rebind;
+use rb_anim::drive::{aim, place, twist};
+use rb_anim::manifest::Manifest;
+use rb_anim::pose::{Model, Skeleton, Transform, model_space, same_name};
+use rb_anim::Animator;
+use rb_asset::characters::{Characters, ClipInfo};
+use rb_combat::blade::Segment;
+use rb_combat::{Action, Fighter, Table};
+use rb_combat::moves::Timing;
+use rb_data::Clip;
+use rb_data::Model as Glb;
+use rb_math::scalar::{add, mul, of_u32, sub, to_u32};
+use rb_math::{Quat, Vec3};
+use rb_physics::geom::Capsule;
+use rb_physics::{Ragdoll, World};
+
+/// Ticks of the death clip before the body goes limp.
+const LIMP_AFTER: u32 = 48;
+
+const DOLL: [&str; 15] = [
+    "hips", "chest", "head", "upperarm_l", "forearm_l", "hand_l", "upperarm_r", "forearm_r", "hand_r", "thigh_l",
+    "shin_l", "foot_l", "thigh_r", "shin_r", "foot_r",
+];
+
+#[derive(Clone, Copy)]
+pub struct BoneCapsule {
+    pub joint: usize,
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+
+/// What one character set gives the duel.
+#[derive(Drop)]
+pub struct Rig {
+    pub skeleton: Skeleton,
+    pub clips: Vec<Clip>,
+    pub looping: Vec<bool>,
+    pub manifest: Manifest,
+    pub capsules: Vec<BoneCapsule>,
+    pub hand_right: usize,
+    pub hand_left: usize,
+    /// Where the scabbard, and the sword at rest, hang.
+    pub hip: usize,
+    /// The blade and the left grip in the sword's own space, which is the right hand joint's.
+    pub blade_base: Vec3,
+    pub blade_tip: Vec3,
+    pub left_grip: Vec3,
+    /// The joints of the limp body; empty if the skeleton lacks one.
+    pub doll: Vec<usize>,
+    pub table: Table,
+}
+
+fn ticks(seconds: f32) -> u32 {
+    to_u32(add(mul(seconds, 60.0), 0.5))
+}
+
+fn info<'a>(data: &'a Characters, name: &str) -> Option<&'a ClipInfo> {
+    for clip in data.clips.as_slice() {
+        if same_name(clip.name.as_slice(), name.as_bytes()) {
+            return Some(clip);
+        }
+    }
+    None
+}
+
+fn or_keep(value: Option<f32>, keep: u32) -> u32 {
+    match value {
+        Some(v) => ticks(v),
+        None => keep,
+    }
+}
+
+fn pair(value: Option<[f32; 2]>, keep: (u32, u32)) -> (u32, u32) {
+    match value {
+        Some(w) => (ticks(w[0]), ticks(w[1])),
+        None => keep,
+    }
+}
+
+fn timing(data: &Characters, name: &str, keep: Timing) -> Timing {
+    let clip = match info(data, name) {
+        Some(clip) => clip,
+        None => return keep,
+    };
+    let (hit_from, hit_to) = pair(clip.hit_window, (keep.hit_from, keep.hit_to));
+    let (combo_from, combo_to) = pair(clip.combo_window, (keep.combo_from, keep.combo_to));
+    Timing {
+        duration: ticks(clip.duration),
+        hit_from,
+        hit_to,
+        combo_from,
+        combo_to,
+        chain_at: or_keep(clip.chain_time, keep.chain_at),
+        cancel: or_keep(clip.cancel, keep.cancel),
+        damage: keep.damage,
+        posture: keep.posture,
+        lunge: keep.lunge,
+    }
+}
+
+fn length_of(data: &Characters, name: &str, keep: u32) -> u32 {
+    match info(data, name) {
+        Some(clip) => ticks(clip.duration),
+        None => keep,
+    }
+}
+
+fn cancel_of(data: &Characters, name: &str, keep: u32) -> u32 {
+    match info(data, name) {
+        Some(clip) => or_keep(clip.cancel, keep),
+        None => keep,
+    }
+}
+
+fn event_of(data: &Characters, name: &str, event: &str, keep: u32) -> u32 {
+    if let Some(clip) = info(data, name) {
+        for e in clip.events.as_slice() {
+            if same_name(e.name.as_slice(), event.as_bytes()) {
+                return ticks(e.time);
+            }
+        }
+    }
+    keep
+}
+
+/// The state machine's numbers from `characters.json`. Damage and posture are the game's own.
+pub fn table_from(data: &Characters) -> Table {
+    let mut t = Table::builtin();
+    t.slash1 = timing(data, "slash_1", t.slash1);
+    t.slash2 = timing(data, "slash_2", t.slash2);
+    t.slash3 = timing(data, "slash_3", t.slash3);
+    t.heavy = timing(data, "heavy_slash", t.heavy);
+    t.thrust = timing(data, "thrust", t.thrust);
+    t.kick = timing(data, "kick", t.kick);
+    t.draw = length_of(data, "draw", t.draw);
+    t.draw_cancel = cancel_of(data, "draw", t.draw_cancel);
+    t.draw_in_hand = event_of(data, "draw", "weapon_to_hand", t.draw_in_hand);
+    t.sheathe = length_of(data, "sheathe", t.sheathe);
+    t.sheathe_away = event_of(data, "sheathe", "weapon_to_hip", t.sheathe_away);
+    if let Some(clip) = info(data, "parry") {
+        let (from, to) = pair(clip.parry_window, (t.parry_from, t.parry_to));
+        t.parry_from = from;
+        t.parry_to = to;
+    }
+    if let Some(clip) = info(data, "guard_start") {
+        t.block_from = or_keep(clip.block_from, t.block_from);
+    }
+    t.guard_hit = cancel_of(data, "guard_hit", t.guard_hit);
+    t.parry = cancel_of(data, "parry", t.parry);
+    t.parried = cancel_of(data, "parried", t.parried);
+    t.hit = cancel_of(data, "hit_front", t.hit);
+    t.stagger = cancel_of(data, "stagger", t.stagger);
+    t.dodge = length_of(data, "dodge_b", t.dodge);
+    t.dodge_cancel = cancel_of(data, "dodge_b", t.dodge_cancel);
+    if let Some(clip) = info(data, "dodge_b") {
+        let (from, to) = pair(clip.invulnerable, (t.evade_from, t.evade_to));
+        t.evade_from = from;
+        t.evade_to = to;
+        if let Some(m) = clip.motion {
+            t.dodge_from = ticks(m.from_time);
+            t.dodge_to = ticks(m.to_time);
+            t.dodge_back = m.distance;
+        }
+    }
+    if let Some(clip) = info(data, "dodge_l") {
+        if let Some(m) = clip.motion {
+            t.dodge_side = m.distance;
+        }
+    }
+    t
+}
+
+fn same_timing(a: Timing, b: Timing) -> bool {
+    a.duration == b.duration && a.hit_from == b.hit_from && a.hit_to == b.hit_to && a.combo_from == b.combo_from
+        && a.combo_to == b.combo_to && a.chain_at == b.chain_at && a.cancel == b.cancel
+}
+
+/// Whether two tables have the same times.
+pub fn same_table(a: Table, b: Table) -> bool {
+    same_timing(a.slash1, b.slash1) && same_timing(a.slash2, b.slash2) && same_timing(a.slash3, b.slash3)
+        && same_timing(a.heavy, b.heavy) && same_timing(a.thrust, b.thrust) && same_timing(a.kick, b.kick)
+        && a.draw == b.draw && a.draw_cancel == b.draw_cancel && a.draw_in_hand == b.draw_in_hand
+        && a.sheathe == b.sheathe && a.sheathe_away == b.sheathe_away && a.parry_from == b.parry_from
+        && a.parry_to == b.parry_to && a.block_from == b.block_from && a.guard_hit == b.guard_hit
+        && a.parry == b.parry && a.parried == b.parried && a.hit == b.hit && a.stagger == b.stagger
+        && a.dodge == b.dodge && a.dodge_cancel == b.dodge_cancel && a.evade_from == b.evade_from
+        && a.evade_to == b.evade_to && a.dodge_from == b.dodge_from && a.dodge_to == b.dodge_to
+}
+
+fn joint_of(skeleton: &Skeleton, name: &[u8]) -> Option<usize> {
+    let mut i: usize = 0;
+    for have in skeleton.names.iter() {
+        if same_name(have.as_slice(), name) {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// What `roles` says plays `role`, else the role's own name (`Characters::joint` promises nothing
+/// about panics).
+fn played_by<'a>(data: &'a Characters, role: &'a [u8]) -> &'a [u8] {
+    for r in data.roles.iter() {
+        if same_name(r.role.as_slice(), role) {
+            return r.joint.as_slice();
+        }
+    }
+    role
+}
+
+/// The joint of the attachment called `which`, or else the joint playing `role`.
+fn attached(skeleton: &Skeleton, data: &Characters, which: &[u8], role: &[u8]) -> usize {
+    for a in data.attachments.iter() {
+        if same_name(a.name.as_slice(), which) {
+            if let Some(i) = joint_of(skeleton, a.joint.as_slice()) {
+                return i;
+            }
+        }
+    }
+    match joint_of(skeleton, played_by(data, role)) {
+        Some(i) => i,
+        None => 0,
+    }
+}
+
+impl Rig {
+    /// `character` is `player.glb` or `rival.glb`, `animations` is `anims.glb`, `data` is
+    /// `characters.json`, all as `rb_asset` loads them.
+    pub fn new(character: &Glb, animations: &Glb, data: &Characters) -> Rig {
+        let skeleton = Skeleton::from_nodes(character.nodes.as_slice());
+        let clips = rebind(animations.clips.as_slice(), animations.nodes.as_slice(), &skeleton);
+        let manifest = Manifest::new(clips.as_slice(), &[]);
+        let mut looping: Vec<bool> = Vec::new();
+        for clip in clips.as_slice() {
+            let mut loops = false;
+            for c in data.clips.as_slice() {
+                if same_name(c.name.as_slice(), clip.name.as_slice()) {
+                    loops = c.looping;
+                }
+            }
+            looping.push(loops);
+        }
+        let mut capsules: Vec<BoneCapsule> = Vec::new();
+        for c in data.capsules.as_slice() {
+            for (i, name) in skeleton.names.iter().enumerate() {
+                if same_name(name.as_slice(), c.bone.as_slice()) {
+                    capsules.push(BoneCapsule {
+                        joint: i,
+                        a: Vec3::from_array(c.a),
+                        b: Vec3::from_array(c.b),
+                        radius: c.radius,
+                    });
+                }
+            }
+        }
+        let mut doll: Vec<usize> = Vec::new();
+        for &name in DOLL.iter() {
+            if let Some(i) = joint_of(&skeleton, played_by(data, name.as_bytes())) {
+                doll.push(i);
+            }
+        }
+        if doll.len() != 15 {
+            doll.clear();
+        }
+        let hand_right = attached(&skeleton, data, b"drawn", b"hand_r_weapon");
+        let hand_left = attached(&skeleton, data, b"left_hand", b"hand_l_weapon");
+        let hip = attached(&skeleton, data, b"scabbard", b"hip_scabbard");
+        Rig {
+            skeleton,
+            clips,
+            looping,
+            manifest,
+            capsules,
+            hand_right,
+            hand_left,
+            hip,
+            blade_base: Vec3::from_array(data.weapon.blade_base),
+            blade_tip: Vec3::from_array(data.weapon.blade_tip),
+            left_grip: Vec3::from_array(data.weapon.left_grip),
+            doll,
+            table: table_from(data),
+        }
+    }
+}
+
+/// One fighter's skeleton.
+#[derive(Drop)]
+pub struct Actor {
+    pub animator: Animator,
+    /// Local transforms and model space of the last `animate`, for drawing (`rb_anim::pose::palette`).
+    pub pose: Vec<Transform>,
+    pub models: Vec<Model>,
+    /// Where the model stands: feet and heading. A limp body keeps those it fell with.
+    pub position: Vec3,
+    pub yaw: f32,
+    state: u32,
+    serial: u32,
+    doll: Ragdoll,
+    pub limp: bool,
+    last: Vec<Vec3>,
+    fired: Vec<u32>,
+}
+
+impl Actor {
+    pub fn new() -> Actor {
+        Actor {
+            animator: Animator::new(),
+            pose: Vec::new(),
+            models: Vec::new(),
+            position: Vec3::zero(),
+            yaw: 0.0,
+            state: 0xffff_ffff,
+            serial: 0,
+            doll: Ragdoll::new(),
+            limp: false,
+            last: Vec::new(),
+            fired: Vec::new(),
+        }
+    }
+
+    /// A point of a joint's space, in the world.
+    pub fn world_point(&self, joint: usize, local: Vec3) -> Vec3 {
+        let inside = match self.models.get(joint) {
+            Some(m) => m.point(local),
+            None => Vec3::zero(),
+        };
+        self.position + Quat::from_yaw(self.yaw).rotate(inside)
+    }
+
+    pub fn blade(&self, rig: &Rig) -> Segment {
+        Segment {
+            base: self.world_point(rig.hand_right, rig.blade_base),
+            tip: self.world_point(rig.hand_right, rig.blade_tip),
+        }
+    }
+
+    pub fn capsules(&self, rig: &Rig, out: &mut Vec<Capsule>) {
+        out.clear();
+        for c in rig.capsules.as_slice() {
+            out.push(Capsule { a: self.world_point(c.joint, c.a), b: self.world_point(c.joint, c.b), radius: c.radius });
+        }
+    }
+
+    /// Poses the skeleton for the fighter as it is. `moving` is false while the duel is frozen.
+    pub fn animate(&mut self, rig: &Rig, fighter: Fighter, moving: bool) {
+        if self.limp {
+            return;
+        }
+        if self.animator.states.len() != rig.clips.len() {
+            let mut i: u32 = 0;
+            for &loops in rig.looping.as_slice() {
+                let _ = self.animator.add_state(Motion::Single(i), loops, 1.0);
+                i = i.saturating_add(1);
+            }
+        }
+        let clip = match rig.manifest.clip(fighter.clip()) {
+            Some(clip) => clip,
+            None => return,
+        };
+        if clip != self.state || fighter.serial != self.serial {
+            let fade = match fighter.action {
+                Action::Attack(_) => 0.08,
+                Action::Hit | Action::Dead | Action::GuardHit | Action::Parry => 0.05,
+                _ => 0.18,
+            };
+            let first = self.state == 0xffff_ffff;
+            self.animator.play(clip, if first { 0.0 } else { fade });
+            self.state = clip;
+            self.serial = fighter.serial;
+        }
+        let dt = if moving { 1.0 / 60.0 } else { 0.0 };
+        self.fired.clear();
+        self.animator.advance(dt, rig.clips.as_slice(), &mut self.fired);
+        let loops = match rig.looping.get(clip as usize) {
+            Some(&l) => l,
+            None => false,
+        };
+        if !loops {
+            // A one-off keeps the fighter's own clock, so that the blade is where the hit window says.
+            self.animator.seek(mul(of_u32(fighter.ticks), 1.0 / 60.0));
+        }
+        self.animator.evaluate(&rig.skeleton, rig.clips.as_slice(), &mut self.pose);
+        model_space(&rig.skeleton, self.pose.as_slice(), &mut self.models);
+        self.position = fighter.body.position;
+        self.yaw = fighter.yaw;
+    }
+
+    fn doll_points(&self, rig: &Rig, out: &mut Vec<Vec3>) {
+        out.clear();
+        for &joint in rig.doll.as_slice() {
+            out.push(self.world_point(joint, Vec3::zero()));
+        }
+    }
+
+    /// The end of a death: the body goes limp, falls on what is there and comes to rest. Returns true on
+    /// the tick at which it goes limp.
+    pub fn fall(&mut self, rig: &Rig, fighter: Fighter, world: &World) -> bool {
+        if rig.doll.is_empty() || fighter.action != Action::Dead {
+            return false;
+        }
+        let mut began = false;
+        if !self.limp {
+            if fighter.ticks < LIMP_AFTER {
+                let mut now: Vec<Vec3> = Vec::new();
+                self.doll_points(rig, &mut now);
+                self.last = now;
+                return false;
+            }
+            let mut now: Vec<Vec3> = Vec::new();
+            self.doll_points(rig, &mut now);
+            let radii: [f32; 15] = [0.13, 0.15, 0.1, 0.06, 0.045, 0.04, 0.06, 0.045, 0.04, 0.09, 0.065, 0.05, 0.09, 0.065, 0.05];
+            self.doll = Ragdoll::new();
+            let mut i: u32 = 0;
+            for &p in now.iter() {
+                let radius = match radii.get(i as usize) {
+                    Some(&r) => r,
+                    None => 0.05,
+                };
+                let before = match self.last.get(i as usize) {
+                    Some(&b) => b,
+                    None => p,
+                };
+                // The upper body carries more of the blow.
+                let share = if i >= 1 && i <= 8 { 0.9 } else { 0.4 };
+                self.doll.node(p, (p - before).scale(60.0) + fighter.knock.scale(share), radius);
+                i = i.saturating_add(1);
+            }
+            let rigid: [(u32, u32); 24] = [
+                (0, 1), (1, 2), (1, 3), (1, 6), (3, 6), (0, 9), (0, 12), (9, 12), (3, 4), (4, 5), (6, 7), (7, 8), (9, 10),
+                (10, 11), (12, 13), (13, 14), (1, 9), (1, 12), (0, 3), (0, 6), (3, 9), (6, 12), (2, 3), (2, 6),
+            ];
+            for &(a, b) in rigid.iter() {
+                self.doll.tie(a, b, 1.0, 1.0);
+            }
+            self.doll.tie(0, 2, 0.85, 1.02);
+            self.doll.tie(3, 5, 0.4, 1.02);
+            self.doll.tie(6, 8, 0.4, 1.02);
+            self.doll.tie(9, 11, 0.55, 1.02);
+            self.doll.tie(12, 14, 0.55, 1.02);
+            self.doll.tie(10, 13, 0.5, 2.5);
+            self.limp = true;
+            began = true;
+        }
+        self.doll.step(world);
+        self.follow_doll(rig);
+        began
+    }
+
+    fn follow_doll(&mut self, rig: &Rig) {
+        let back = Quat::from_yaw(self.yaw).conjugate();
+        let mut t: [Vec3; 15] = [Vec3::zero(); 15];
+        let mut k: usize = 0;
+        for slot in t.iter_mut() {
+            match self.doll.nodes.get(k) {
+                Some(node) => *slot = back.rotate(node.position - self.position),
+                None => {}
+            }
+            k = k.saturating_add(1);
+        }
+        let mut j: [usize; 15] = [0; 15];
+        let mut k: usize = 0;
+        for slot in j.iter_mut() {
+            match rig.doll.get(k) {
+                Some(&joint) => *slot = joint,
+                None => {}
+            }
+            k = k.saturating_add(1);
+        }
+        let s = &rig.skeleton;
+        place(s, self.pose.as_mut_slice(), &mut self.models, j[0], t[0]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[0], j[1], t[1] - t[0]);
+        twist(s, self.pose.as_mut_slice(), &mut self.models, j[0], j[9], j[12], t[1] - t[0], t[12] - t[9]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[1], j[2], t[2] - t[1]);
+        twist(s, self.pose.as_mut_slice(), &mut self.models, j[1], j[3], j[6], t[2] - t[1], t[6] - t[3]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[3], j[4], t[4] - t[3]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[4], j[5], t[5] - t[4]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[6], j[7], t[7] - t[6]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[7], j[8], t[8] - t[7]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[9], j[10], t[10] - t[9]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[10], j[11], t[11] - t[10]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[12], j[13], t[13] - t[12]);
+        aim(s, self.pose.as_mut_slice(), &mut self.models, j[13], j[14], t[14] - t[13]);
+    }
+
+    /// The height of the highest joint of a limp body, to see whether it has settled.
+    pub fn top(&self) -> f32 {
+        let mut high: f32 = sub(0.0, 100.0);
+        for node in self.doll.nodes.iter() {
+            high = high.max(node.position.y());
+        }
+        high
+    }
+}

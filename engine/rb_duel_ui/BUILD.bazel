@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rb_duel_ui",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rb_input",
+        "//rb_render",
+        "//rb_text",
+        "//rb_ui",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rb_duel_ui_test",
+    size = "small",
+    crate = ":rb_duel_ui",
+)

@@ -1,0 +1,68 @@
+//! Gizmos and picking: shapes in a small world, and the ray under a pixel marked where it hits.
+
+use rb_gizmos::Gizmos;
+use rb_math::{Mat4, Vec3};
+use rb_pick::{camera_ray, closest, ray_capsule, ray_obb, ray_sphere};
+use rb_render::UiList;
+use rb_text::{Face, Text};
+use rb_text::num::{plain, real};
+
+/// Draws the scene into a 1920 by 1080 list.
+pub fn scene(text: &mut Text, list: &mut UiList) {
+    let white: [u8; 4] = [236, 228, 210, 255];
+    let faint: [u8; 4] = [110, 100, 90, 150];
+    let gold: [u8; 4] = [226, 180, 90, 255];
+    let green: [u8; 4] = [120, 210, 140, 255];
+    let red: [u8; 4] = [235, 80, 60, 255];
+    list.rect(0.0, 0.0, 1920.0, 1080.0, [20, 18, 22, 255]);
+    let mut g = Gizmos::new();
+    let mut k: i32 = -6;
+    while k <= 6 {
+        let a = rb_text::num::small(k);
+        g.line(Vec3::new(a, 0.0, -6.0), Vec3::new(a, 0.0, 6.0), faint);
+        g.line(Vec3::new(-6.0, 0.0, a), Vec3::new(6.0, 0.0, a), faint);
+        k = k.saturating_add(1);
+    }
+    g.axes(Vec3::new(-6.0, 0.01, -6.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0), 2.0);
+    let turned = [Vec3::new(0.8, 0.0, 0.6), Vec3::new(0.0, 1.0, 0.0), Vec3::new(-0.6, 0.0, 0.8)];
+    g.cuboid(Vec3::new(-3.2, 1.0, 0.0), turned, Vec3::new(1.0, 1.0, 1.0), gold);
+    g.label(Vec3::new(-3.2, 2.4, 0.0), "turned box", gold);
+    let foot = Vec3::new(0.0, 0.5, 0.0);
+    let head = Vec3::new(0.0, 2.3, 0.0);
+    g.capsule(foot, head, 0.5, green);
+    g.label(Vec3::new(0.0, 3.2, 0.0), "capsule", green);
+    let ball = Vec3::new(3.2, 1.0, 0.5);
+    g.sphere(ball, 1.0, white);
+    g.label(Vec3::new(3.2, 2.4, 0.5), "sphere", white);
+
+    let eye = Vec3::new(2.5, 5.0, 9.5);
+    let target = Vec3::new(0.0, 0.8, 0.0);
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    let view_proj = Mat4::perspective_rh(0.8, 1.7777778, 0.1, 100.0) * Mat4::look_at_rh(eye, target, up);
+    // Picks on a row of pixels: a marker where each ray hits.
+    let mut px: f32 = 420.0;
+    let mut i: u32 = 0;
+    while i < 24 {
+        let ray = camera_ray(eye, target, up, 0.8, 1920.0, 1080.0, px, 535.0);
+        let hits = [
+            ray_obb(ray, Vec3::new(-3.2, 1.0, 0.0), turned, Vec3::new(1.0, 1.0, 1.0)),
+            ray_capsule(ray, foot, head, 0.5),
+            ray_sphere(ray, ball, 1.0),
+        ];
+        if let Some(n) = closest(&hits) {
+            if let Some(&Some(t)) = hits.get(n) {
+                let o = ray.origin.0.to_array();
+                let d = ray.dir.0.to_array();
+                let at = |c: usize| -> f32 { plain(real(o[c % 4]) + real(d[c % 4]) * real(t)) };
+                g.cross_at(Vec3::new(at(0), at(1), at(2)), 0.09, red);
+            }
+        }
+        px = plain(real(px) + real(48.0));
+        i = i.saturating_add(1);
+    }
+    g.draw(view_proj, 1920.0, 1080.0, 2.0, text, list);
+    rb_ui::draw::draw_line(list, text, Face::Brush, 54, 2, 80, 110, white, "Gizmos and picking");
+    rb_ui::draw::draw_line(list, text, Face::Regular, 24, 0, 82, 150, [170, 158, 140, 255],
+        "Red crosses: camera rays along one row of pixels, marked where they hit.");
+}

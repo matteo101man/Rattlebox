@@ -1,0 +1,68 @@
+//! The traits that `world!` implements for a game's types, and the bundle tuples.
+
+use crate::commands::{Command, Commands};
+use crate::entity::Entity;
+use crate::sparse::SparseSet;
+
+/// A type that has a column in the world `W`.
+pub trait Component<W>: Drop {
+    fn column(world: &W) -> &SparseSet<Self>;
+    fn column_mut(world: &mut W) -> &mut SparseSet<Self>;
+    /// Runs the remove hooks, then takes the value out.
+    fn take_from(world: &mut W, entity: Entity) -> Option<Self>;
+}
+
+/// The name of a component type in the world's enum of names, `K`.
+pub trait Named<K> {
+    fn kind() -> K;
+}
+
+/// One component, or a tuple of bundles. `S` is the world's enum of component values.
+pub trait Bundle<W, S: Drop, K: Copy + Drop>: Drop {
+    fn insert_into(self, world: &mut W, entity: Entity);
+    fn queue_into(self, commands: &mut Commands<S, K>, entity: Entity);
+}
+
+macro_rules! tuple_bundle {
+    ($($name:ident $at:tt),+) => {
+        impl<W, S: Drop, K: Copy, $($name: Bundle<W, S, K>),+> Bundle<W, S, K> for ($($name,)+) {
+            fn insert_into(self, world: &mut W, entity: Entity) {
+                let ($($at,)+) = self;
+                $($at.insert_into(world, entity);)+
+            }
+            fn queue_into(self, commands: &mut Commands<S, K>, entity: Entity) {
+                let ($($at,)+) = self;
+                $($at.queue_into(commands, entity);)+
+            }
+        }
+    };
+}
+
+tuple_bundle!(A a, B b);
+tuple_bundle!(A a, B b, C c);
+tuple_bundle!(A a, B b, C c, D d);
+tuple_bundle!(A a, B b, C c, D d, E e);
+tuple_bundle!(A a, B b, C c, D d, E e, F f);
+
+/// Inserts a required component that the entity does not have yet.
+pub fn insert_missing<W, S: Drop, K: Copy + Drop, C: Component<W> + Bundle<W, S, K>>(world: &mut W, entity: Entity, value: C) {
+    if !C::column(world).contains(entity) {
+        value.insert_into(world, entity);
+    }
+}
+
+/// An event type with a fixed list of observers in the world `W`.
+pub trait Event<W> {
+    fn run_observers(&self, world: &mut W);
+}
+
+/// What the app loop needs from a world.
+pub trait AppWorld {
+    /// Starts a system: takes a new tick and tells the world when this system last ran.
+    fn begin_system(&mut self, last_run: u64) -> u64;
+    fn apply_commands(&mut self);
+    /// Drops messages that have lived through two updates.
+    fn update_messages(&mut self);
+    /// A hash of the simulation state, equal for equal runs.
+    fn state_hash(&self) -> u64;
+}

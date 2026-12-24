@@ -1,0 +1,126 @@
+//! Bones that lag and swing: hair, sleeves, the flaps of a hakama.
+
+use crate::pose::{Model, Skeleton, Transform};
+use rb_math::scalar::{div, mul, sub};
+use rb_math::{Quat, Vec3};
+
+/// Something the bones must stay out of, in model space.
+#[derive(Clone, Copy)]
+pub struct SpringCapsule {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Tail {
+    joint: usize,
+    /// The bone's end in the joint's own space.
+    offset: Vec3,
+    now: Vec3,
+    before: Vec3,
+    started: bool,
+}
+
+/// One chain, parents first. The positions are kept in world space, so that the body's motion swings
+/// them.
+#[derive(Drop)]
+pub struct Spring {
+    tails: Vec<Tail>,
+    /// How hard a bone returns to its posed direction, per second.
+    pub stiffness: f32,
+    /// Share of the speed lost each step.
+    pub drag: f32,
+    pub gravity: f32,
+}
+
+impl Spring {
+    pub fn new(stiffness: f32, drag: f32, gravity: f32) -> Spring {
+        Spring { tails: Vec::new(), stiffness, drag, gravity }
+    }
+
+    /// Adds a joint and the end of its bone in its own space.
+    pub fn bone(&mut self, joint: usize, offset: Vec3) {
+        self.tails.push(Tail { joint, offset, now: Vec3::zero(), before: Vec3::zero(), started: false });
+    }
+
+    /// Turns the chain's joints in `pose`. `models` is the model space of `pose`; `root` is the character's
+    /// position and yaw rotation in the world.
+    pub fn update(
+        &mut self,
+        skeleton: &Skeleton,
+        models: &mut [Model],
+        pose: &mut [Transform],
+        root: Vec3,
+        facing: Quat,
+        colliders: &[SpringCapsule],
+        dt: f32,
+    ) {
+        let back = facing.conjugate();
+        for tail in self.tails.iter_mut() {
+            let joint = tail.joint;
+            let local = match pose.get(joint) {
+                Some(&t) => t,
+                None => continue,
+            };
+            // The parent may have been turned by this chain, so model space is made again.
+            let parent = match skeleton.parents.get(joint) {
+                Some(&Some(p)) => match models.get(p as usize) {
+                    Some(&m) => m,
+                    None => Model::identity(),
+                },
+                _ => Model::identity(),
+            };
+            let posed = parent.child(local);
+            let head = posed.position;
+            let rest_tip = posed.point(tail.offset);
+            let length = (rest_tip - head).length();
+            let head_world = root + facing.rotate(head);
+            let rest_world = root + facing.rotate(rest_tip);
+            if !tail.started {
+                tail.now = rest_world;
+                tail.before = rest_world;
+                tail.started = true;
+            }
+            let pull = mul(self.stiffness, dt).min(1.0);
+            let drift = (tail.now - tail.before).scale(sub(1.0, self.drag));
+            let mut next = tail.now + drift + (rest_world - tail.now).scale(pull)
+                + Vec3::new(0.0, sub(0.0, mul(self.gravity, mul(dt, dt))), 0.0);
+            for c in colliders {
+                let a = root + facing.rotate(c.a);
+                let b = root + facing.rotate(c.b);
+                let ab = b - a;
+                let t = div((next - a).dot(ab), ab.length_squared().max(0.000001)).max(0.0).min(1.0);
+                let core = a + ab.scale(t);
+                let e = next - core;
+                if e.length_squared() < mul(c.radius, c.radius) {
+                    next = core + e.normalize().scale(c.radius);
+                }
+            }
+            // The bone keeps its length.
+            next = head_world + (next - head_world).normalize().scale(length);
+            tail.before = tail.now;
+            tail.now = next;
+            let wanted = back.rotate(next - root);
+            let swing = Quat::between(rest_tip - head, wanted - head);
+            let turned = (parent.rotation.conjugate() * (swing * posed.rotation)).normalize();
+            let changed = Transform { rotation: turned, ..local };
+            match pose.get_mut(joint) {
+                Some(t) => *t = changed,
+                None => {}
+            }
+            match models.get_mut(joint) {
+                Some(m) => *m = parent.child(changed),
+                None => {}
+            }
+        }
+    }
+
+    /// The end of bone `index` in the world.
+    pub fn tip(&self, index: usize) -> Vec3 {
+        match self.tails.get(index) {
+            Some(t) => t.now,
+            None => Vec3::zero(),
+        }
+    }
+}

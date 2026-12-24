@@ -1,0 +1,238 @@
+//! The code of `docs/guide/ecs.md`, built and tested.
+
+#![targets("x86_64-linux")]
+
+pub mod crates;
+pub mod features;
+
+// [imports]
+use rb_app::{App, Label, Plugin, Stage, State, StateValue, Time, Timer, Transition, system, timed_world};
+use rb_ecs::{AppWorld, Cursor, Entity, Hasher, StateHash, query, world};
+use rb_math::Vec3;
+use rb_tasks::par_chunks;
+use rb_transform::{GlobalTransform, Transform, propagate};
+// [end]
+
+// [components]
+#[derive(Clone, Copy, Drop)]
+pub struct Velocity(pub Vec3);
+
+#[derive(Clone, Copy, Drop)]
+pub struct Health(pub u32);
+
+/// A tag component: no data.
+#[derive(Clone, Copy, Drop)]
+pub struct Enemy;
+
+/// A message: written by one system, read by others later.
+#[derive(Clone, Copy, Drop)]
+pub struct Damage {
+    pub target: Entity,
+    pub amount: u32,
+}
+
+/// An event: its observers run at once.
+#[derive(Clone, Copy, Drop)]
+pub struct Died(pub Entity);
+// [end]
+
+// [state_type]
+#[derive(Clone, Copy, Drop)]
+pub enum Screen {
+    Menu,
+    Playing,
+}
+
+impl StateValue for Screen {
+    fn code(self) -> u32 {
+        match self {
+            Screen::Menu => 0,
+            Screen::Playing => 1,
+        }
+    }
+}
+// [end]
+
+impl StateHash for Health {
+    fn hash_state(&self, hasher: &mut Hasher) {
+        hasher.write_u32(self.0);
+    }
+}
+
+// [hooks]
+fn enemy_added(world: &mut World, _entity: Entity) {
+    world.enemies_alive = world.enemies_alive.saturating_add(1);
+}
+
+fn enemy_removed(world: &mut World, _entity: Entity) {
+    world.enemies_alive = world.enemies_alive.saturating_sub(1);
+}
+
+fn count_kill(world: &mut World, _event: &Died) {
+    world.kills = world.kills.saturating_add(1);
+}
+// [end]
+
+// [world]
+world! {
+    pub struct World {
+        components {
+            transform: Transform,
+            global: GlobalTransform,
+            velocity: Velocity,
+            health: Health,
+            enemy: Enemy [on_add: enemy_added, on_remove: enemy_removed],
+        }
+        resources {
+            time: Time,
+            screen: State<Screen>,
+            damage_read: Cursor,
+            enemies_alive: u32,
+            kills: u32,
+            spawn_timer: Timer,
+        }
+        messages { damage: Damage, }
+        events { Died => [count_kill], }
+        hashed { transform, health, }
+    }
+}
+
+timed_world!(World, time);
+// [end]
+
+// [spawn]
+fn setup(world: &mut World) {
+    // A bundle is one component or a tuple of them.
+    let turret = world.spawn((
+        Transform::from_xyz(0.0, 1.0, 0.0),
+        Velocity(Vec3::zero()),
+        Health(100),
+    ));
+    // A child moves with its parent.
+    let barrel = world.spawn(Transform::from_xyz(0.0, 0.0, -1.0));
+    let _ = world.set_parent(barrel, turret);
+}
+
+/// Inside the app, spawn through `commands`: the entity id is good at once, the components arrive
+/// when the system returns.
+fn spawn_enemies(world: &mut World) {
+    world.spawn_timer.tick(world.time.delta_ns);
+    if world.spawn_timer.just_finished() {
+        let _ = world.commands.spawn(
+            &mut world.entities,
+            (Transform::from_xyz(5.0, 0.0, 0.0), Velocity(Vec3::new(-1.0, 0.0, 0.0)), Health(20), Enemy),
+        );
+    }
+}
+// [end]
+
+// [query]
+fn movement(world: &mut World) {
+    let dt = world.time.delta_secs();
+    query!(world, (entity, t: mut transform, v: ref velocity) {
+        t.translation = t.translation + v.0.scale(dt);
+    });
+}
+
+fn hurt_enemies(world: &mut World) {
+    query!(world, (entity, t: ref transform) filter(with enemy, with health) {
+        if t.translation.x() < 1.0 {
+            world.damage.send(Damage { target: entity, amount: 10 });
+        }
+    });
+}
+// [end]
+
+// [messages]
+fn apply_damage(world: &mut World) {
+    // The cursor remembers what has been read; keep it in the world between runs.
+    let mut read = world.damage_read;
+    while let Some(&hit) = world.damage.next(&mut read) {
+        let mut died = false;
+        if let Some(health) = world.health.get_mut(hit.target) {
+            died = health.0 > 0 && health.0 <= hit.amount;
+            health.0 = health.0.saturating_sub(hit.amount);
+        }
+        if died {
+            world.trigger(Died(hit.target));
+            world.commands.despawn(hit.target);
+        }
+    }
+    world.damage_read = read;
+}
+// [end]
+
+// [changed]
+/// Runs only for entities whose `health` was added or written since this system last ran.
+fn report_changes(world: &mut World) {
+    query!(world, (entity, h: ref health) filter(changed health, without enemy) {
+        let _ = h;
+    });
+}
+// [end]
+
+// [parallel]
+/// Bulk work over one column, on four threads.
+fn drag(world: &mut World) {
+    par_chunks(world.velocity.values_mut(), 4, &|_first: usize, chunk: &mut [Velocity]| {
+        for v in chunk {
+            v.0 = v.0 * Vec3::splat(0.999);
+        }
+    });
+}
+// [end]
+
+fn transforms(world: &mut World) {
+    propagate(&world.child_of, &world.children, &world.transform, &mut world.global);
+}
+
+// [app]
+const MOVE: Label = Label(1);
+const HIT: Label = Label(2);
+
+fn playing(world: &World) -> bool {
+    world.screen.is(Screen::Playing)
+}
+
+fn start(world: &mut World) {
+    world.screen.set_if_neq(Screen::Playing);
+}
+
+fn drive_screen(world: &mut World) -> Option<Transition> {
+    world.screen.apply()
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Combat;
+
+impl Plugin<World> for Combat {
+    fn build(&self, app: &mut App<World>) {
+        app.add(Stage::Fixed, system(apply_damage).label(HIT).after(MOVE));
+        app.add(Stage::Fixed, system(hurt_enemies).before(HIT).after(MOVE));
+    }
+}
+
+pub fn build() -> App<World> {
+    let mut app = App::new(World::new(
+        Time::new(),
+        State::new(Screen::Menu),
+        Cursor::new(),
+        0,
+        0,
+        Timer::repeating(500_000_000),
+    ));
+    let screen = app.add_state(drive_screen);
+    app.add_system(Stage::Startup, setup);
+    app.add_system(Stage::OnEnter(screen, 0), start);
+    app.add(Stage::Fixed, system(spawn_enemies).run_if(playing));
+    app.add(Stage::Fixed, system(movement).label(MOVE).run_if(playing));
+    app.add_plugin(Combat);
+    app.add_system(Stage::Update, drag);
+    app.add_system(Stage::PostUpdate, transforms);
+    app.add_system(Stage::Last, report_changes);
+    app
+}
+// [end]
+
+#[cfg(test)]
+mod tests;

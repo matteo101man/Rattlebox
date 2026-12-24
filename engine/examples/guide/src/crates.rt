@@ -1,0 +1,203 @@
+//! One short use of each of the crates rb_random, rb_noise, rb_curve, rb_bounds, rb_mesh, rb_scene,
+//! rb_settings and rb_dev.
+
+// [c_imports]
+use rb_bounds::{Aabb, Ray, Sphere};
+use rb_curve::{Ease, Spline};
+use rb_data::Mesh;
+use rb_dev::{Dump, FrameGraph};
+use rb_math::Vec3;
+use rb_mesh::{capsule, plane, torus};
+use rb_noise::Noise;
+use rb_random::Rng;
+use rb_reflect::{Scalar, reflect_struct, set_path};
+use rb_fuzzy::search;
+use rb_inspector::{Inspect, Panel, Part};
+use rb_utils::{Bloom, SmallMap};
+use rb_utils::text::{clip, clock};
+use rb_scene::{Component, Scene};
+use rb_settings::Settings;
+// [end]
+
+// [c_reflect]
+/// A game type that tools and scene files can read.
+#[derive(Drop)]
+pub struct Light {
+    pub warmth: f32,
+    pub range: u32,
+}
+
+reflect_struct!(Light { warmth, range });
+// [end]
+
+// [c_random]
+/// The same seed gives the same list on each run.
+pub fn scatter(seed: u64, count: u32) -> Vec<Vec3> {
+    let mut rng = Rng::new(seed);
+    let mut points = Vec::new();
+    for _ in 0..count {
+        points.push(rng.in_box(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0)));
+    }
+    points
+}
+// [end]
+
+// [c_noise]
+pub fn height_at(noise: &Noise, x: f32, z: f32) -> f32 {
+    noise.fbm3(Vec3::new(x, 0.0, z), 4, 0.5)
+}
+// [end]
+
+// [c_curve]
+/// A closed path through four points, with slow start and slow end.
+pub fn patrol_point(progress: f32) -> Vec3 {
+    let points = [
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(-2.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, -2.0),
+    ];
+    match Spline::catmull_rom(&points, true) {
+        Some(path) => path.position(rb_math::scalar::mul(Ease::SineInOut.apply(progress), 4.0)),
+        None => Vec3::zero(),
+    }
+}
+// [end]
+
+// [c_bounds]
+/// The distance to the box along the ray, if the ray hits it.
+pub fn pick(ray: Ray) -> Option<f32> {
+    let crate_box = Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0));
+    crate_box.ray(ray)
+}
+
+pub fn near_player(player: Vec3, thing: Aabb) -> bool {
+    Sphere { center: player, radius: 2.0 }.intersects_aabb(thing)
+}
+// [end]
+
+// [c_mesh]
+pub fn props() -> Vec<Mesh> {
+    let mut meshes = Vec::new();
+    meshes.push(plane(10.0, 10.0, 8, 8));
+    meshes.push(capsule(0.4, 0.5, 16, 4));
+    meshes.push(torus(1.0, 0.2, 32, 8));
+    meshes
+}
+// [end]
+
+// [c_scene]
+/// A prefab, one entity that patches it, and the value that comes out.
+pub fn lantern_range() -> u32 {
+    let text = "prefab \"lantern\"\n  light warmth=0.8 range=5\nentity \"porch\" from=\"lantern\"\n  light range=9\n";
+    match Scene::load(text) {
+        Ok(scene) => match scene.nodes.get(0) {
+            Some(node) => match node.get("light") {
+                Some(light) => match light.read::<Light>() {
+                    Some(value) => value.range,
+                    None => 0,
+                },
+                None => 0,
+            },
+            None => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Writes a value of a reflected type as text.
+pub fn save_light() -> String {
+    let mut scene = Scene::new();
+    if let Some(node) = scene.add("porch", None) {
+        let _ = scene.put(node, Component::of("light", &Light { warmth: 0.5, range: 4 }));
+    }
+    scene.save()
+}
+// [end]
+
+// [c_settings]
+/// The caller reads the file and writes the file.
+pub fn volume_from(file_text: &str) -> u64 {
+    let mut settings = Settings::new();
+    settings.declare("volume", "80");
+    let _bad_lines = settings.load(file_text);
+    settings.int("volume", 0, 100)
+}
+// [end]
+
+// [c_dev]
+pub fn overlay(graph: &mut FrameGraph, frame_ns: u64) -> String {
+    graph.push(frame_ns);
+    let bars = graph.bars(33_000_000, 40);
+    let mut dump = Dump::new();
+    dump.line("fps_tenths", graph.fps_tenths());
+    dump.line("bars", bars.len() as u64);
+    String::from(dump.text())
+}
+// [end]
+
+// [c_path]
+/// A tool changes one field by its name.
+pub fn brighten(light: &mut Light) -> bool {
+    set_path(light, "warmth", Scalar::Float(1.0))
+}
+// [end]
+
+// [c_fuzzy]
+/// The number of the best command for what the player typed.
+pub fn best_command(typed: &str) -> Option<usize> {
+    let commands = ["open map", "open inventory", "save game"];
+    match search(typed, &commands, 5).as_slice().get(0) {
+        Some(hit) => Some(hit.index),
+        None => None,
+    }
+}
+// [end]
+
+// [c_utils]
+pub fn seen_and_named() -> String {
+    let mut seen = Bloom::new(1024, 4);
+    seen.insert(7);
+    let mut names: SmallMap<u32> = SmallMap::new();
+    names.insert(7, 100);
+    let mut out = clip("a very long lantern name", 12);
+    out.push(' ');
+    out.push_str(clock(83_400).as_str());
+    out
+}
+// [end]
+
+// [c_inspect]
+/// What an inspector needs from a program: a list, the parts of one entity, and a way to store.
+impl Inspect for Light {
+    fn entities(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        out.push(0);
+        out
+    }
+    fn parts(&self, _entity: u32) -> Vec<Part> {
+        let mut out = Vec::new();
+        out.push(Part { kind: String::from("light"), fields: rb_reflect::to_fields(self) });
+        out
+    }
+    fn store(&mut self, _entity: u32, kind: &str, fields: &rb_reflect::Fields) -> bool {
+        if kind != "light" {
+            return false;
+        }
+        match rb_reflect::from_fields::<Light>(fields) {
+            Some(light) => {
+                *self = light;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// One step up on the field under the cursor, and one request as a tool sends it.
+pub fn inspect(light: &mut Light) -> String {
+    let panel = Panel::new();
+    let _ = panel.nudge(light, true);
+    rb_remote::handle(light, b"{\"op\":\"get\",\"entity\":0}")
+}
+// [end]

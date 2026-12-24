@@ -1,0 +1,221 @@
+//! What the game gives the renderer each frame. Plain data: metres, linear colour, Y up.
+
+use core::num::casts::FloatCast;
+use rb_math::{Affine, Mat4, Vec3};
+use rb_render::Aabb;
+use std::vec::Vec;
+
+/// The object may move: its shadows are drawn each frame, over the cached ones of the still objects.
+pub const DYNAMIC: u32 = 1;
+/// Casts no shadow.
+pub const NO_SHADOW: u32 = 2;
+/// Not drawn at all.
+pub const HIDDEN: u32 = 4;
+
+/// Bits of `flags` that hold how many of each 16 pixels are left out; `faded` makes them.
+pub const FADE_SHIFT: u32 = 8;
+pub const FADE_MASK: u32 = 31 << FADE_SHIFT;
+
+/// Flag bits that draw an object at this opacity, from 1 (solid) to 0 (gone), in steps of a sixteenth, by
+/// leaving out pixels in a fixed pattern. For a door between the camera and the fighters:
+/// `kit.node(scene, node, faded(0.35))`. Its shadow stays whole.
+pub fn faded(alpha: f32) -> u32 {
+    let left = rb_render::math::sub(1.0, if alpha > 1.0 { 1.0 } else if alpha > 0.0 { alpha } else { 0.0 });
+    let hidden: u32 = rb_render::math::add(rb_render::math::mul(left, 16.0), 0.5).cast();
+    (if hidden > 16 { 16 } else { hidden }) << FADE_SHIFT
+}
+
+/// One placed thing: parts `first_part .. first_part + part_count` of a geometry.
+#[derive(Clone, Copy)]
+pub struct Object {
+    pub geometry: u32,
+    pub first_part: u32,
+    pub part_count: u32,
+    pub transform: Affine,
+    /// The texture of baked indirect light on the second UV set, or 0.
+    pub lightmap: u32,
+    pub tint: [f32; 4],
+    /// For a skinned geometry, the first of its matrices in `Scene::joints`.
+    pub joints: u32,
+    pub flags: u32,
+}
+
+impl Object {
+    pub fn new(geometry: u32, first_part: u32, part_count: u32, transform: Affine) -> Object {
+        Object {
+            geometry,
+            first_part,
+            part_count,
+            transform,
+            lightmap: 0,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            joints: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// A point or a spot light. Its intensity is in watts per steradian, as `assets/house/house.json` has it.
+#[derive(Clone, Copy)]
+pub struct Light {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    /// The light is 0 from here on.
+    pub range: f32,
+    /// The size of the source: wider highlights and softer shadows.
+    pub radius: f32,
+    pub spot: bool,
+    /// Where a spot points, of length 1.
+    pub direction: Vec3,
+    /// The cosines of the angles where a spot starts to fade and where it ends.
+    pub cos_inner: f32,
+    pub cos_outer: f32,
+    pub shadows: bool,
+    /// Casters nearer than this don't shadow the light: set it past a lamp's own shade.
+    pub shadow_near: f32,
+}
+
+impl Light {
+    pub fn point(position: Vec3, color: [f32; 3], intensity: f32, range: f32) -> Light {
+        Light {
+            position,
+            color,
+            intensity,
+            range,
+            radius: 0.07,
+            spot: false,
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            cos_inner: 0.9,
+            cos_outer: 0.8,
+            shadows: false,
+            shadow_near: 0.06,
+        }
+    }
+}
+
+/// The one directional light (sun or moon), and the box that its shadow map covers.
+#[derive(Clone, Copy)]
+pub struct Sun {
+    /// The way the light travels, of length 1.
+    pub direction: Vec3,
+    pub color: [f32; 3],
+    /// Watts per square metre.
+    pub irradiance: f32,
+    pub covers: Aabb,
+}
+
+/// Ambient light for what has no lightmap, and haze.
+#[derive(Clone, Copy)]
+pub struct Environment {
+    pub sky_above: [f32; 3],
+    pub sky_below: [f32; 3],
+    pub indoor_above: [f32; 3],
+    pub indoor_below: [f32; 3],
+    /// Inside this box the indoor ambient applies.
+    pub room_low: [f32; 3],
+    pub room_high: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    /// How fast the haze thins with height, and the height where it is full.
+    pub fog_falloff: f32,
+    pub fog_base: f32,
+    pub fog_start: f32,
+    pub fog_most: f32,
+    /// What shows where nothing is drawn.
+    pub background: [f32; 3],
+}
+
+impl Environment {
+    pub fn dusk() -> Environment {
+        Environment {
+            sky_above: [0.10, 0.12, 0.22],
+            sky_below: [0.035, 0.03, 0.028],
+            indoor_above: [0.11, 0.075, 0.048],
+            indoor_below: [0.085, 0.06, 0.035],
+            room_low: [-7.0, -0.2, -5.0],
+            room_high: [7.0, 3.4, 5.0],
+            fog_color: [0.09, 0.07, 0.11],
+            fog_density: 0.012,
+            fog_falloff: 0.5,
+            fog_base: -0.5,
+            fog_start: 3.0,
+            fog_most: 0.55,
+            background: [0.02, 0.02, 0.04],
+        }
+    }
+}
+
+pub const SPARK: u32 = 0;
+pub const SPLINTER: u32 = 1;
+pub const DUST: u32 = 2;
+/// Drawn only when `Settings::blood` is on.
+pub const BLOOD: u32 = 3;
+pub const DECAL: u32 = 5;
+
+/// A particle, or a flat mark on a surface.
+#[derive(Clone, Copy)]
+pub struct Sprite {
+    pub position: Vec3,
+    /// Half the width.
+    pub size: f32,
+    /// Linear, may exceed 1 (which blooms), and opacity.
+    pub color: [f32; 4],
+    /// The velocity, which stretches sparks and splinters; for a `DECAL` the surface's normal.
+    pub motion: Vec3,
+    pub kind: u32,
+}
+
+/// One age of a blade's path: its two ends then, and how much is left of it (1 newest, 0 gone).
+#[derive(Clone, Copy)]
+pub struct TrailPoint {
+    pub base: Vec3,
+    pub tip: Vec3,
+    pub strength: f32,
+}
+
+/// The path of one swing, oldest first.
+#[derive(Drop)]
+pub struct Trail {
+    pub points: Vec<TrailPoint>,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    /// Vertical, radians.
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+#[derive(Drop)]
+pub struct Scene {
+    pub objects: Vec<Object>,
+    pub lights: Vec<Light>,
+    /// Skinning matrices: a joint's model-space transform times its inverse bind matrix.
+    pub joints: Vec<Mat4>,
+    pub sun: Option<Sun>,
+    pub environment: Environment,
+    pub sprites: Vec<Sprite>,
+    pub trails: Vec<Trail>,
+    /// Change it when a still object moves, appears or goes: the cached shadows are then drawn again.
+    pub still_version: u32,
+}
+
+impl Scene {
+    pub fn new() -> Scene {
+        Scene {
+            objects: Vec::new(),
+            lights: Vec::new(),
+            joints: Vec::new(),
+            sun: None,
+            environment: Environment::dusk(),
+            sprites: Vec::new(),
+            trails: Vec::new(),
+            still_version: 0,
+        }
+    }
+}

@@ -1,0 +1,514 @@
+//! The GL objects behind the ids, and each accepted command's execution.
+
+use std::time::Instant;
+use crate::fail;
+use crate::send;
+use crate::present::{Options, Presenter};
+use rb_gl::{Context, Image, Log, Mesh, Sampling, State};
+use rb_gpu::command::{Command, Target};
+use rb_gpu::consts::*;
+use rb_gpu::encode::put_u32;
+use rb_gpu::reply;
+use std::os::unix::net::UnixStream;
+
+/// Frames between a timestamp's recording and its reading.
+const LATENCY: usize = 4;
+
+#[derive(Clone, Copy)]
+pub enum Object {
+    None,
+    Mesh(Mesh),
+    /// A name and its format.
+    Texture(u32, u32),
+    /// A name, what was asked, and the present width and height.
+    Target(u32, Target, u32, u32),
+    Buffer(u32),
+    /// A program and its state bits.
+    Pipeline(u32, u32),
+}
+
+/// A framebuffer and what it holds: colour id, colour layer, depth id, depth layer.
+#[derive(Clone, Copy)]
+pub struct Cached {
+    key: [u32; 4],
+    name: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timer {
+    begin: u32,
+    end: u32,
+    issued: bool,
+    /// With `sync`: when the pass began, and how long it took.
+    since: Option<Instant>,
+    waited: u64,
+}
+
+#[derive(Drop)]
+pub struct Host {
+    context: Option<Context>,
+    objects: Vec<Object>,
+    framebuffers: Vec<Cached>,
+    /// `LATENCY` rings of `TIMERS`.
+    timers: Vec<Timer>,
+    frame: usize,
+    width: u32,
+    height: u32,
+    /// Puts frames in the window.
+    presenter: Option<Presenter>,
+    pub options: Options,
+    empty: u32,
+    /// Time passes with `glFinish` and the CPU's clock instead of GPU queries.
+    pub sync: bool,
+}
+
+fn state_of(bits: u32) -> State {
+    State {
+        cull_back: bits & CULL_BACK != 0,
+        cull_front: bits & CULL_FRONT != 0,
+        depth_test: bits & DEPTH_TEST != 0,
+        depth_write: bits & DEPTH_WRITE != 0,
+        depth_equal: bits & DEPTH_EQUAL != 0,
+        blend: (bits & BLEND_PREMULTIPLIED) >> 5,
+        color_write: bits & NO_COLOR == 0,
+        depth_bias: bits & DEPTH_BIAS != 0,
+        depth_clamp: bits & DEPTH_CLAMP != 0,
+        alpha_to_coverage: bits & ALPHA_TO_COVERAGE != 0,
+    }
+}
+
+/// The size that a target has in a window of this size.
+fn extent(t: Target, width: u32, height: u32) -> (u32, u32) {
+    if t.flags & TARGET_RELATIVE != 0 {
+        let w = width.checked_div(t.width).unwrap_or(1);
+        let h = height.checked_div(t.height).unwrap_or(1);
+        (if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h })
+    } else {
+        (t.width, t.height)
+    }
+}
+
+#[partial]
+fn make_target(context: Context, t: Target, width: u32, height: u32) -> u32 {
+    let layers = if t.kind == KIND_CUBES { t.layers.wrapping_mul(6) } else { t.layers };
+    let image = Image { format: t.format, width, height, kind: t.kind, layers, samples: t.samples };
+    let how = Sampling {
+        mips: false,
+        clamp: true,
+        nearest: t.flags & TARGET_NEAREST != 0,
+        aniso: false,
+        compare: t.flags & TARGET_COMPARE != 0,
+    };
+    context.texture(image, how)
+}
+
+impl Host {
+    pub fn new() -> Host {
+        let mut objects = Vec::new();
+        let mut i = 0;
+        while i < SLOTS {
+            objects.push(Object::None);
+            i = i.saturating_add(1);
+        }
+        Host {
+            context: None,
+            objects,
+            framebuffers: Vec::new(),
+            timers: Vec::new(),
+            frame: 0,
+            width: 1,
+            height: 1,
+            empty: 0,
+            sync: false,
+            presenter: None,
+            options: Options::new(),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn close(&self) {
+        if let Some(presenter) = &self.presenter {
+            presenter.report();
+        }
+        if let Some(context) = self.context {
+            context.close();
+        }
+    }
+
+    fn object(&self, id: u32) -> Object {
+        match self.objects.as_slice().get(id as usize) {
+            Some(&object) => object,
+            None => Object::None,
+        }
+    }
+
+    fn keep(&mut self, id: u32, object: Object) {
+        if let Some(place) = self.objects.as_mut_slice().get_mut(id as usize) {
+            *place = object;
+        }
+    }
+
+    #[partial]
+    fn flush_framebuffers(&mut self, context: Context) {
+        let mut i = 0;
+        while i < self.framebuffers.len() {
+            if let Some(&cached) = self.framebuffers.as_slice().get(i) {
+                context.delete_framebuffer(cached.name);
+            }
+            i = i.saturating_add(1);
+        }
+        self.framebuffers = Vec::new();
+    }
+
+    /// The framebuffer for these targets, made on first use. 0 if OpenGL refuses it.
+    #[partial]
+    fn framebuffer(&mut self, context: Context, key: [u32; 4]) -> u32 {
+        for &cached in self.framebuffers.as_slice() {
+            if cached.key[0] == key[0] && cached.key[1] == key[1] && cached.key[2] == key[2] && cached.key[3] == key[3] {
+                return cached.name;
+            }
+        }
+        let (color, color_layer) = match self.object(key[0]) {
+            Object::Target(name, t, _, _) => (name, if t.kind == KIND_2D { -1 } else { i32::from_le_bytes((key[1] & 0xffff).to_le_bytes()) }),
+            _ => (0, -1),
+        };
+        let (depth, depth_layer) = match self.object(key[2]) {
+            Object::Target(name, t, _, _) => (name, if t.kind == KIND_2D { -1 } else { i32::from_le_bytes((key[3] & 0xffff).to_le_bytes()) }),
+            _ => (0, -1),
+        };
+        let name = context.framebuffer(color, color_layer, depth, depth_layer);
+        if name != 0 {
+            self.framebuffers.push(Cached { key, name });
+        }
+        name
+    }
+
+    #[partial]
+    #[unconfined]
+    fn open(&mut self, window: u32, width: u32, height: u32, stream: &mut UnixStream) {
+        match Context::open(window, width, height) {
+            Ok(context) => {
+                context.print_renderer();
+                eprintln!("rb_gpu_host: drawing into window {:#x}", window);
+                self.context = Some(context);
+                self.width = width;
+                self.height = height;
+                self.empty = context.empty_array();
+                let mut i = 0;
+                let all = (TIMERS as usize).saturating_mul(LATENCY);
+                while i < all {
+                    let timer = Timer { begin: context.query(), end: context.query(), issued: false, since: None, waited: 0 };
+                    self.timers.push(timer);
+                    i = i.saturating_add(1);
+                }
+                self.presenter = Presenter::open(context, window, width, height, self.options);
+                if self.presenter.is_none() {
+                    eprintln!("rb_gpu_host: can't reach the X server");
+                    send::error(stream, reply::ERROR_CONTEXT, OPEN, 0, b"no X server");
+                    fail("no X server");
+                }
+                send::hello(stream, b"rb_gpu_host: OpenGL 4.6");
+            }
+            Err(code) => {
+                eprintln!("rb_gpu_host: GLX error {}", code);
+                send::error(stream, reply::ERROR_CONTEXT, OPEN, 0, b"no context");
+                fail("no context");
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn resize(&mut self, context: Context, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        if let Some(presenter) = &mut self.presenter {
+            presenter.resize(context, width, height);
+        }
+        self.flush_framebuffers(context);
+        let mut i = 0;
+        while i < self.objects.len() {
+            if let Some(&Object::Target(name, t, _, _)) = self.objects.as_slice().get(i) {
+                if t.flags & TARGET_RELATIVE != 0 {
+                    context.delete_texture(name);
+                    let (w, h) = extent(t, width, height);
+                    let made = make_target(context, t, w, h);
+                    self.keep((i & 0xffff_ffff) as u32, Object::Target(made, t, w, h));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// Reads the timers of `LATENCY - 1` frames ago and answers `FRAME`.
+    #[partial]
+    #[unconfined]
+    fn finish_frame(&mut self, context: Context, stream: &mut UnixStream) {
+        self.frame = self.frame.wrapping_add(1);
+        let ring = self.frame % LATENCY;
+        let mut records = Vec::new();
+        let mut slot: usize = 0;
+        while slot < TIMERS as usize {
+            let at = ring.wrapping_mul(TIMERS as usize).wrapping_add(slot);
+            if let Some(timer) = self.timers.as_mut_slice().get_mut(at) {
+                if timer.issued {
+                    let begin = context.query_result(timer.begin);
+                    let end = context.query_result(timer.end);
+                    let spent = if self.sync { timer.waited } else { end.saturating_sub(begin) };
+                    put_u32(&mut records, (slot & 0xffff_ffff) as u32);
+                    put_u32(&mut records, (spent & 0xffff_ffff) as u32);
+                    put_u32(&mut records, ((spent >> 32) & 0xffff_ffff) as u32);
+                    timer.issued = false;
+                }
+            }
+            slot = slot.saturating_add(1);
+        }
+        send::frame(stream, &records);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn timestamp(&mut self, context: Context, slot: u32, end: bool) {
+        let at = (self.frame % LATENCY).wrapping_mul(TIMERS as usize).wrapping_add(slot as usize);
+        let sync = self.sync;
+        if sync {
+            context.finish();
+        }
+        if let Some(timer) = self.timers.as_mut_slice().get_mut(at) {
+            if sync {
+                if end {
+                    if let Some(since) = timer.since {
+                        timer.waited = u64::from(since.elapsed().subsec_nanos());
+                        timer.issued = true;
+                    }
+                } else {
+                    timer.since = Some(Instant::now());
+                }
+            }
+            if end {
+                context.timestamp(timer.end);
+                timer.issued = true;
+            } else {
+                context.timestamp(timer.begin);
+            }
+        }
+    }
+
+    #[partial]
+    fn pipeline(&self, context: Context, id: u32) -> bool {
+        match self.object(id) {
+            Object::Pipeline(program, state) => {
+                if program == 0 {
+                    false
+                } else {
+                    context.use_pipeline(program, state_of(state));
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `resources` has accepted the command.
+    #[partial]
+    #[unconfined]
+    pub fn execute(&mut self, command: Command<'_>, number: u32, stream: &mut UnixStream) {
+        if let Command::Open(window, width, height) = command {
+            self.open(window, width, height, stream);
+            return;
+        }
+        let context = match self.context {
+            Some(context) => context,
+            None => return,
+        };
+        match command {
+            Command::Open(_, _, _) => {}
+            Command::Resize(width, height) => self.resize(context, width, height),
+            // The command's swap interval has no meaning: nothing here follows a screen's refresh.
+            Command::Present(_) => {
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.read(context);
+                }
+                let code = context.error();
+                if code != 0 {
+                    eprintln!("rb_gpu_host: OpenGL error {}", code);
+                    send::error(stream, reply::ERROR_GL, PRESENT, number, b"an OpenGL error in this frame");
+                }
+                // The client starts on the next frame while this process puts the last one in the window.
+                self.finish_frame(context, stream);
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.show(context, true);
+                }
+            }
+            Command::Capture => {
+                let (width, height) = (self.width, self.height);
+                let mut pixels = vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
+                let screen = match &self.presenter {
+                    Some(presenter) => presenter.target,
+                    None => 0,
+                };
+                if context.read_pixels(screen, width, height, pixels.as_mut_slice()) {
+                    send::pixels(stream, width, height, pixels.as_slice());
+                } else {
+                    send::pixels(stream, 0, 0, &[]);
+                }
+            }
+            Command::Mesh(id, format, vertices, indices) => {
+                let mesh = context.mesh(format == SKINNED_VERTEX, vertices, indices);
+                self.keep(id, Object::Mesh(mesh));
+            }
+            Command::Texture(t) => {
+                let image = Image { format: t.format, width: t.width, height: t.height, kind: 0, layers: 1, samples: 1 };
+                let how = Sampling {
+                    mips: t.flags & TEXTURE_MIPS != 0,
+                    clamp: t.flags & TEXTURE_CLAMP != 0,
+                    nearest: t.flags & TEXTURE_NEAREST != 0,
+                    aniso: t.flags & TEXTURE_ANISO != 0,
+                    compare: false,
+                };
+                let name = context.texture(image, how);
+                if name == 0 || !context.texture_pixels(name, t.format, 0, 0, t.width, t.height, t.pixels) {
+                    send::error(stream, reply::ERROR_RESOURCE, CREATE_TEXTURE, number, b"texture failed");
+                } else if how.mips {
+                    context.mipmaps(name);
+                }
+                self.keep(t.id, Object::Texture(name, t.format));
+            }
+            Command::UpdateTexture(u) => {
+                if let Object::Texture(name, format) = self.object(u.id) {
+                    let _fits = context.texture_pixels(name, format, u.x, u.y, u.width, u.height, u.pixels);
+                }
+            }
+            Command::Target(t) => {
+                let (w, h) = extent(t, self.width, self.height);
+                let name = make_target(context, t, w, h);
+                if name == 0 {
+                    send::error(stream, reply::ERROR_RESOURCE, CREATE_TARGET, number, b"target failed");
+                }
+                self.keep(t.id, Object::Target(name, t, w, h));
+            }
+            Command::Buffer(id, size) => self.keep(id, Object::Buffer(context.buffer(size))),
+            Command::WriteBuffer(id, offset, data) => {
+                if let Object::Buffer(name) = self.object(id) {
+                    context.write_buffer(name, offset, data);
+                }
+            }
+            Command::Pipeline(id, state, vertex, fragment) => {
+                let mut log = Log { text: [0; 2048], length: 0 };
+                let program = context.program(vertex, fragment, &mut log);
+                if program == 0 {
+                    let text = match log.text.as_slice().get(..log.length) {
+                        Some(text) => text,
+                        None => b"no log",
+                    };
+                    match core::str::from_utf8(text) {
+                        Ok(shown) => eprintln!("rb_gpu_host: shader {}: {}", id, shown),
+                        Err(_) => eprintln!("rb_gpu_host: shader {} failed", id),
+                    }
+                    send::error(stream, reply::ERROR_SHADER, CREATE_PIPELINE, number, text);
+                }
+                self.keep(id, Object::Pipeline(program, state));
+            }
+            Command::BeginPass(p) => {
+                let screen = p.flags & PASS_SCREEN != 0;
+                let framebuffer = if screen {
+                    match &self.presenter {
+                        Some(presenter) => presenter.target,
+                        None => 0,
+                    }
+                } else {
+                    self.framebuffer(context, [p.color, p.color_layer, p.depth, p.depth_layer])
+                };
+                if !screen && framebuffer == 0 {
+                    send::error(stream, reply::ERROR_RESOURCE, BEGIN_PASS, number, b"framebuffer incomplete");
+                    return;
+                }
+                let of = if p.color != 0 { p.color } else { p.depth };
+                let (width, height) = match self.object(of) {
+                    Object::Target(_, _, w, h) => (w, h),
+                    _ => (self.width, self.height),
+                };
+                let color = if p.flags & PASS_CLEAR_COLOR != 0 {
+                    Some([
+                        f32::from_bits(p.clear[0]),
+                        f32::from_bits(p.clear[1]),
+                        f32::from_bits(p.clear[2]),
+                        f32::from_bits(p.clear[3]),
+                    ])
+                } else {
+                    None
+                };
+                context.begin_pass(framebuffer, width, height, color, p.flags & PASS_CLEAR_DEPTH != 0);
+            }
+            Command::BindTexture(unit, id) => match self.object(id) {
+                Object::Texture(name, _) => context.bind_texture(unit, name),
+                Object::Target(name, _, _, _) => context.bind_texture(unit, name),
+                _ => {}
+            },
+            Command::BindBuffer(b) => {
+                if let Object::Buffer(name) = self.object(b.id) {
+                    context.bind_buffer(b.kind == STORAGE, b.point, name, b.offset, b.size);
+                }
+            }
+            Command::Draw(d) => {
+                if let Object::Mesh(mesh) = self.object(d.mesh) {
+                    if self.pipeline(context, d.pipeline) {
+                        context.bind_mesh(mesh.array);
+                        context.draw(d.first, d.count, d.instances, d.base_instance);
+                    }
+                }
+            }
+            Command::DrawList(pipeline, mesh, records) => {
+                if let Object::Mesh(mesh) = self.object(mesh) {
+                    if self.pipeline(context, pipeline) {
+                        context.bind_mesh(mesh.array);
+                        context.draw_list(records);
+                    }
+                }
+            }
+            Command::DrawArrays(pipeline, count, instances) => {
+                if self.pipeline(context, pipeline) {
+                    context.draw_arrays(self.empty, count, instances);
+                }
+            }
+            Command::Scissor(x, y, width, height) => context.scissor(x, y, width, height),
+            Command::TimerBegin(slot) => self.timestamp(context, slot, false),
+            Command::TimerEnd(slot) => self.timestamp(context, slot, true),
+            Command::Destroy(id) => {
+                match self.object(id) {
+                    Object::Mesh(mesh) => context.delete_mesh(mesh),
+                    Object::Texture(name, _) => context.delete_texture(name),
+                    Object::Target(name, _, _, _) => {
+                        self.flush_framebuffers(context);
+                        context.delete_texture(name);
+                    }
+                    Object::Buffer(name) => context.delete_buffer(name),
+                    Object::Pipeline(program, _) => context.delete_program(program),
+                    Object::None => {}
+                }
+                self.keep(id, Object::None);
+            }
+            Command::Resolve(source, target) => {
+                if let (Object::Target(_, _, w, h), Object::Target(_, _, tw, th)) = (self.object(source), self.object(target)) {
+                    if w == tw && h == th {
+                        let from = self.framebuffer(context, [source, 0, 0, 0]);
+                        let to = self.framebuffer(context, [target, 0, 0, 0]);
+                        if from != 0 && to != 0 {
+                            context.resolve(from, to, w, h);
+                        }
+                    }
+                }
+            }
+            Command::Copy(c) => {
+                if let (Object::Target(from, t, w, h), Object::Target(to, _, tw, th)) =
+                    (self.object(c.source), self.object(c.target))
+                {
+                    if w == tw && h == th {
+                        context.copy_layers(from, t.kind, c.source_layer, to, c.target_layer, w, h, c.count);
+                    }
+                }
+            }
+        }
+    }
+}

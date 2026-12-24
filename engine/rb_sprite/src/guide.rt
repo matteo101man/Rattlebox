@@ -1,0 +1,79 @@
+//! The drawing code of docs/guide/sprites.md, compiled and run.
+
+use crate as rb_sprite;
+
+use rb_render::UiList;
+use rb_sprite::{Align, Animation, Atlas, Camera2d, Canvas, GlyphSheet, Label, Mode, Slicing, TileMap, disc, label, line};
+use rb_text::{Face, Text};
+
+// [frame]
+/// One frame: fill the canvas, then turn it into the renderer's quads.
+pub fn frame(canvas: &mut Canvas, list: &mut UiList, hero: [f32; 2], time_ms: u64)
+    panics_only_if { ⊤ }
+{
+    let camera = Camera2d { center: hero, zoom: 3.0, viewport: [1280, 720], pixel_perfect: true };
+    let atlas = Atlas { texture: 2, width: 128, height: 64, columns: 8, rows: 4 };
+    let walk = Animation { first: 8, count: 4, frame_ms: 120, mode: Mode::Loop };
+
+    canvas.clear();
+    let mut sprite = atlas.sprite(walk.at(time_ms), hero, [16.0, 16.0]);
+    sprite.anchor = [0.5, 0.0]; // its feet are at `hero`
+    sprite.flip_x = true;
+    sprite.z = 5;
+    canvas.push(sprite);
+    disc(canvas, hero, 6.0, [0, 0, 0, 90], 4);
+    line(canvas, [0.0, 0.0], hero, 1.0, [255, 255, 255, 80], 1);
+
+    list.clear();
+    let _ = canvas.draw(&camera, list);
+}
+// [end]
+
+// [tiles]
+/// A map of 200 by 100 tiles, 16 units each; only what the camera sees is drawn.
+pub fn ground(atlas: Atlas) -> TileMap {
+    let mut map = TileMap::new(200, 100, atlas, 16.0);
+    map.z = -10;
+    for column in 0..200u32 {
+        map.set(column, 0, 1);
+    }
+    map
+}
+// [end]
+
+// [panel]
+/// A box whose border keeps its width at any size.
+pub fn panel(canvas: &mut Canvas, atlas: &Atlas, size: [f32; 2]) {
+    let mut sprite = atlas.sprite(0, [0.0, 0.0], size);
+    sprite.z = 10;
+    canvas.sliced(sprite, Slicing { margins: [4.0, 4.0, 4.0, 4.0], region: [16.0, 16.0], scale: 1.0 });
+}
+// [end]
+
+// [words]
+pub fn name_tag(canvas: &mut Canvas, text: &mut Text, camera: &Camera2d, above: [f32; 2]) {
+    let style = Label { face: Face::Bold, size: 8.0, align: Align::Center, color: [255, 255, 255, 255], z: 20 };
+    label(canvas, text, GlyphSheet { texture: 1 }, camera, style, above, "Ren");
+}
+// [end]
+
+#[test]
+fn the_guide_runs()
+    panics_only_if { ⊤ }
+{
+    let mut canvas = Canvas::new();
+    let mut list = UiList::new();
+    frame(&mut canvas, &mut list, [40.0, 8.0], 250);
+    assert!(list.len() == 3);
+    let atlas = Atlas { texture: 2, width: 128, height: 64, columns: 8, rows: 4 };
+    let map = ground(atlas);
+    canvas.clear();
+    let camera = Camera2d::new(320, 200);
+    map.draw(&camera, &mut canvas);
+    assert!(canvas.len() == 11);
+    panel(&mut canvas, &atlas, [64.0, 32.0]);
+    assert!(canvas.len() == 20);
+    let mut text = Text::new(256, 256);
+    name_tag(&mut canvas, &mut text, &camera, [0.0, 20.0]);
+    assert!(canvas.len() == 23);
+}

@@ -1,0 +1,36 @@
+Mutation: the body of rb_gpu::validate::draw_fits was changed from
+    if count <= indices { greatest < vertices } else { false }
+to
+    count <= indices
+with its contract unchanged. Command: bazel build //pilot_gpu //rb_gpu_host   (exit 1). Then restored.
+
+ERROR: ~/rb/engine/rb_gpu/BUILD.bazel:3:15: Checking the theorem of //rb_gpu:rb_gpu.tests failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //rb_gpu:rb_gpu.tests) bazel-out/k8-fastbuild/bin/external/rattle+/rattle theorem --crate-name rb_gpu --tests --output bazel-out/k8-fastbuild/bin/rb_gpu/rb_gpu.tests.theorem --threads 12 --logic-hashes ... (remaining 113 arguments skipped)
+error: `validate-draw_fits` has goals that its tactic doesn't prove
+  --> rb_gpu/src/validate.rt:41:1
+41 | pub fn draw_fits(count: u32, indices: u32, greatest: u32, vertices: u32) -> bool
+    goal returns, line 44 : ⟦result ≡ true → (count ≤ indices) × (greatest < vertices)⟧ where count = args.count, indices = args.indices, greatest = args.greatest, vertices = args.vertices, result = leb args.count args.indices
+      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Prim.Native.Nat.◌<◌ known.args.greatest known.args.vertices`, at `known.args.greatest` = `0`, `known.args.vertices` = `0`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from Rattle.rb_gpu.crate.needs use validate-draw_fits-returns-goal
+      pub validate-draw_fits-returns {𝓁} : validate-draw_fits-returns-goal {𝓁}
+      validate-draw_fits-returns known = grind_qf
+ERROR: ~/rb/engine/rb_gpu/BUILD.bazel:3:15: Checking the theorem of //rb_gpu:rb_gpu failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //rb_gpu:rb_gpu) bazel-out/k8-fastbuild/bin/external/rattle+/rattle theorem --crate-name rb_gpu --output bazel-out/k8-fastbuild/bin/rb_gpu/rb_gpu.theorem --threads 12 --logic-hashes ... (remaining 111 arguments skipped)
+error: `validate-draw_fits` has goals that its tactic doesn't prove
+  --> rb_gpu/src/validate.rt:41:1
+41 | pub fn draw_fits(count: u32, indices: u32, greatest: u32, vertices: u32) -> bool
+    goal returns, line 44 : ⟦result ≡ true → (count ≤ indices) × (greatest < vertices)⟧ where count = args.count, indices = args.indices, greatest = args.greatest, vertices = args.vertices, result = leb args.count args.indices
+      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Prim.Native.Nat.◌<◌ known.args.greatest known.args.vertices`, at `known.args.greatest` = `0`, `known.args.vertices` = `0`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from Rattle.rb_gpu.crate.needs use validate-draw_fits-returns-goal
+      pub validate-draw_fits-returns {𝓁} : validate-draw_fits-returns-goal {𝓁}
+      validate-draw_fits-returns known = grind_qf
+ERROR: Build did NOT complete successfully
+exit 1 (full log: /tmp/tmp.GjjCjMRk64)
+
+Second mutation: in Resources::accept, 'Command::Draw(d) => self.check_draw(d)' became 'Command::Draw(_) => Ok(())' (exit 1). Then restored.
+ERROR: ~/rb/engine/rb_gpu/BUILD.bazel:3:15: Checking the theorem of //rb_gpu:rb_gpu.tests failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //rb_gpu:rb_gpu.tests) bazel-out/k8-fastbuild/bin/external/rattle+/rattle theorem --crate-name rb_gpu --tests --output bazel-out/k8-fastbuild/bin/rb_gpu/rb_gpu.tests.theorem --threads 12 --logic-hashes ... (remaining 113 arguments skipped)
+error: `validate-impl-Resources-accept` has goals that its tactic doesn't prove

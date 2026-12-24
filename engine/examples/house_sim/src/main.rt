@@ -1,0 +1,343 @@
+//! The duel in the real house, without a window: the animation checks on the real files, then the
+//! computer against itself for many rounds.
+//!
+//!     house_sim ASSETS_DIR [rounds]
+
+#![targets("x86_64-linux")]
+
+mod assets;
+
+use rb_asset::characters::Characters;
+use rb_asset::house::House;
+use rb_asset::{load_characters, load_house, load_model};
+use rb_combat::Level;
+use rb_data::Model as Glb;
+use rb_duel::{HouseData, Phase, Rig, Scene, SceneKind};
+use rb_math::{Quat, Vec3};
+use rb_physics::{Debris, World};
+use rb_math::scalar::{abs, add, sub};
+use std::time::Instant;
+
+const SEED: u32 = 1897;
+/// A round that lasts this long is given up and counted.
+const LIMIT: u32 = 60 * 180;
+
+#[derive(Drop)]
+pub struct Files {
+    pub player: Glb,
+    pub rival: Glb,
+    pub animations: Glb,
+    pub characters: Characters,
+    pub doors: Glb,
+    pub props: Glb,
+    pub house: House,
+}
+
+#[unconfined]
+#[partial]
+fn model(dir: &str, name: &str) -> Glb {
+    match load_model(&format!("{dir}/{name}")) {
+        Ok(m) => m,
+        Err(_) => panic!("cannot load {name}"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn files(dir: &str) -> Files {
+    Files {
+        player: model(dir, "characters/player.glb"),
+        rival: model(dir, "characters/rival.glb"),
+        animations: model(dir, "characters/anims.glb"),
+        characters: load_characters(&format!("{dir}/characters/characters.json")).ok().expect("characters.json"),
+        doors: model(dir, "house/doors.glb"),
+        props: model(dir, "house/props.glb"),
+        house: load_house(&format!("{dir}/house/house.json")).ok().expect("house.json"),
+    }
+}
+
+#[derive(Default, Drop)]
+struct Totals {
+    rounds: u32,
+    stalled: u32,
+    wins1: u32,
+    wins2: u32,
+    fight_ticks: u64,
+    longest: u32,
+    shortest: u32,
+    hits: u32,
+    blocks: u32,
+    parries: u32,
+    breaks: u32,
+    locks: u32,
+    tells: u32,
+    cuts: u32,
+    broke: u32,
+    crashed: u32,
+    walls_struck: u32,
+    deaths: u32,
+    /// Rounds by the number of doors and props broken in them.
+    none: u32,
+    one: u32,
+    few: u32,
+    many: u32,
+    in_round: u32,
+    stuck: u32,
+    limp: u32,
+    unsettled: u32,
+    outside: u32,
+    lowest: f32,
+    settled_high: f32,
+    furthest: f32,
+    worst_update_us: u64,
+    worst_restart_us: u64,
+    update_us: u64,
+    updates: u64,
+    hash: u64,
+}
+
+#[unconfined]
+#[partial]
+fn inside(scene: &Scene, x: f32, z: f32) -> bool {
+    for f in scene.data.floors.iter() {
+        if abs(sub(x, f.center.x())) <= add(f.half.x(), 0.05) && abs(sub(z, f.center.z())) <= add(f.half.z(), 0.05) {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn play(files: &Files, one: Level, two: Level, rounds: u32) -> Totals {
+    let mut t = Totals::default();
+    t.shortest = u32::MAX;
+    let mut seed = SEED;
+    while t.rounds < rounds {
+        let data = HouseData::new(&files.house, &files.doors, &files.props);
+        let rig_one = Rig::new(&files.player, &files.animations, &files.characters);
+        let rig_two = Rig::new(&files.rival, &files.animations, &files.characters);
+        let mut scene = Scene::new(data, Some(rig_one), Some(rig_two), one, two, seed);
+        seed = seed.wrapping_add(1);
+        let mut fight: u32 = 0;
+        let mut mark = Vec3::zero();
+        let mut other = Vec3::zero();
+        let mut far: u32 = 0;
+        t.in_round = 0;
+        loop {
+            let start = Instant::now();
+            scene.update(None, None);
+            let us = match u64::try_from(start.elapsed().as_micros()) {
+                Ok(us) => us,
+                Err(_) => u64::MAX,
+            };
+            t.update_us = t.update_us.saturating_add(us);
+            t.updates = t.updates.saturating_add(1);
+            if scene.events.iter().any(|e| e.kind == SceneKind::RoundStart) {
+                t.worst_restart_us = t.worst_restart_us.max(us);
+            } else {
+                t.worst_update_us = t.worst_update_us.max(us);
+            }
+            if scene.phase == Phase::Fight {
+                fight = fight.saturating_add(1);
+            }
+            for body in [scene.duel.one.body, scene.duel.two.body] {
+                let p = body.position;
+                if !inside(&scene, p.x(), p.z()) {
+                    t.outside = t.outside.saturating_add(1);
+                }
+                t.lowest = t.lowest.min(p.y());
+                t.furthest = t.furthest.max(abs(p.x()).max(abs(p.z())));
+            }
+            for e in scene.events.iter() {
+                match e.kind {
+                    SceneKind::Hit => t.hits = t.hits.saturating_add(1),
+                    SceneKind::Block => t.blocks = t.blocks.saturating_add(1),
+                    SceneKind::Parry => t.parries = t.parries.saturating_add(1),
+                    SceneKind::GuardBreak => t.breaks = t.breaks.saturating_add(1),
+                    SceneKind::Lock => t.locks = t.locks.saturating_add(1),
+                    SceneKind::Tell => t.tells = t.tells.saturating_add(1),
+                    SceneKind::Cut => t.cuts = t.cuts.saturating_add(1),
+                    SceneKind::Break => {
+                        t.broke = t.broke.saturating_add(1);
+                        t.in_round = t.in_round.saturating_add(1);
+                    }
+                    SceneKind::Crash => t.crashed = t.crashed.saturating_add(1),
+                    SceneKind::WallStrike => t.walls_struck = t.walls_struck.saturating_add(1),
+                    SceneKind::Death => t.deaths = t.deaths.saturating_add(1),
+                    SceneKind::BodyFall => t.limp = t.limp.saturating_add(1),
+                    SceneKind::RoundEnd => {
+                        if e.who >= 1 && e.who <= 2 {
+                            if e.who == 1 {
+                                t.wins1 = t.wins1.saturating_add(1);
+                            } else {
+                                t.wins2 = t.wins2.saturating_add(1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Stuck: far apart for four seconds, and neither has got anywhere.
+            if scene.phase == Phase::Fight {
+                if fight % 240 == 1 {
+                    mark = scene.duel.one.body.position;
+                    other = scene.duel.two.body.position;
+                    far = 0;
+                }
+                let gap = scene.duel.two.body.position - scene.duel.one.body.position;
+                if gap.length() > 3.0 {
+                    far = far.saturating_add(1);
+                }
+                if fight % 240 == 0 && far >= 239 {
+                    if (scene.duel.one.body.position - mark).length() < 0.3 && (scene.duel.two.body.position - other).length() < 0.3 {
+                        t.stuck = t.stuck.saturating_add(1);
+                    }
+                }
+            }
+            // Near the end of the round, the loser has had three seconds to fall.
+            if scene.phase == Phase::RoundOver && scene.phase_ticks == 175 {
+                for actor in [&scene.one, &scene.two] {
+                    if actor.limp {
+                        t.settled_high = t.settled_high.max(actor.top());
+                        if actor.top() > 1.3 {
+                            t.unsettled = t.unsettled.saturating_add(1);
+                        }
+                    }
+                }
+                t.hash = scene.hash(t.hash);
+                t.rounds = t.rounds.saturating_add(1);
+                if t.in_round == 0 {
+                    t.none = t.none.saturating_add(1);
+                } else if t.in_round == 1 {
+                    t.one = t.one.saturating_add(1);
+                } else if t.in_round <= 5 {
+                    t.few = t.few.saturating_add(1);
+                } else {
+                    t.many = t.many.saturating_add(1);
+                }
+                t.in_round = 0;
+                t.fight_ticks = t.fight_ticks.saturating_add(u64::from(fight));
+                t.longest = t.longest.max(fight);
+                t.shortest = t.shortest.min(fight);
+                fight = 0;
+                if t.rounds >= rounds {
+                    break;
+                }
+            }
+            if fight > LIMIT {
+                t.hash = scene.hash(t.hash);
+                t.rounds = t.rounds.saturating_add(1);
+                t.stalled = t.stalled.saturating_add(1);
+                break;
+            }
+            if scene.phase == Phase::MatchOver {
+                break;
+            }
+        }
+    }
+    t
+}
+
+/// `total / count` in hundredths, as whole and fraction.
+fn share(total: u64, count: u64) -> (u64, u64) {
+    let h = total.saturating_mul(100) / count.max(1);
+    (h / 100, h % 100)
+}
+
+#[unconfined]
+#[partial]
+fn each(label: &str, total: u32, rounds: u32) {
+    let (a, b) = share(u64::from(total), u64::from(rounds));
+    print!(" {label} {a}.{b:02},");
+}
+
+#[unconfined]
+#[partial]
+fn report(label: &str, t: &Totals) {
+    let (a, b) = share(t.fight_ticks, u64::from(t.rounds).saturating_mul(60));
+    let (c, d) = share(u64::from(t.shortest), 60);
+    let (e, f) = share(u64::from(t.longest), 60);
+    println!(
+        "{label}: {} duels, wins {}/{}, stalled {}, fight mean {a}.{b:02} s (shortest {c}.{d:02}, longest {e}.{f:02})",
+        t.rounds, t.wins1, t.wins2, t.stalled
+    );
+    print!("  breaks per duel:");
+    each("mean", t.broke, t.rounds);
+    println!(" duels with 0: {}, 1: {}, 2 to 5: {}, 6 or more: {}; stuck {}", t.none, t.one, t.few, t.many, t.stuck);
+    print!("  per duel:");
+    each("hits", t.hits, t.rounds);
+    each("blocks", t.blocks, t.rounds);
+    each("parries", t.parries, t.rounds);
+    each("guard breaks", t.breaks, t.rounds);
+    each("locks", t.locks, t.rounds);
+    each("tells", t.tells, t.rounds);
+    println!("");
+    println!(
+        "  room: cuts {}, broken {}, gone through {}, blade on wall {}; deaths {}, limp {}, not settled {} (highest joint of a fallen body {:.2} m)",
+        t.cuts, t.broke, t.crashed, t.walls_struck, t.deaths, t.limp, t.unsettled, t.settled_high
+    );
+    let mean = t.update_us / t.updates.max(1);
+    println!(
+        "  ticks outside the floors {}, lowest feet {:.2} m, furthest {:.2} m; update mean {mean} us, worst {} us (a tick that starts a round {} us); hash {:016x}",
+        t.outside, t.lowest, t.furthest, t.worst_update_us, t.worst_restart_us, t.hash
+    );
+}
+
+/// How many of the doors and screens are still standing after two light cuts across their middle.
+#[unconfined]
+#[partial]
+fn stubborn(data: &HouseData) -> u32 {
+    let mut left: u32 = 0;
+    for info in data.items.iter() {
+        if info.prop && info.half.y() < 0.5 {
+            continue;
+        }
+        let mut world = World::new();
+        let mut debris = Debris::new(100);
+        let mut thing = info.build();
+        thing.place(&mut world);
+        let turned = Quat::from_yaw(info.yaw);
+        let out = turned.rotate(Vec3::new(0.0, 0.0, 1.0));
+        let along = turned.rotate(Vec3::new(1.0, 0.0, 0.0));
+        let middle = info.position + Vec3::new(0.0, 1.0, 0.0);
+        let from = middle + along.scale(-0.3);
+        let to = middle + along.scale(0.3);
+        for swing in 1..3u32 {
+            let _ = thing.slash(from + out.scale(0.5), from - out.scale(0.3), to + out.scale(0.5), to - out.scale(0.3), 22, swing, &mut debris, &mut world);
+        }
+        if thing.durability.health > 0 {
+            left = left.saturating_add(1);
+        }
+    }
+    left
+}
+
+#[unconfined]
+#[partial]
+fn main() {
+    let mut arguments = std::env::args().skip(1);
+    let dir = arguments.next().expect("usage: house_sim ASSETS_DIR [rounds]");
+    let rounds: u32 = arguments.next().and_then(|a| a.parse().ok()).unwrap_or(500);
+    let files = files(&dir);
+    let mut failures = assets::check("player", &files.player, &files.animations, &files.characters);
+    failures = failures.saturating_add(assets::check("rival", &files.rival, &files.animations, &files.characters));
+    let data = HouseData::new(&files.house, &files.doors, &files.props);
+    let mut pieces: usize = 0;
+    for item in data.items.iter() {
+        pieces = pieces.saturating_add(item.pieces.len());
+    }
+    println!("house: {} walls, {} floor slabs, {} breakables with {} pieces", data.walls.len(), data.floors.len(), data.items.len(), pieces);
+    println!("doors that two light cuts do not break: {}", stubborn(&data));
+    for (label, one, two) in [("master v master", Level::Master, Level::Master), ("master v novice", Level::Master, Level::Novice)] {
+        let count = if label == "master v master" { rounds } else { rounds / 5 };
+        let first = play(&files, one, two, count);
+        report(label, &first);
+        let second = play(&files, one, two, count);
+        println!("  second run hash {:016x}: {}", second.hash, if second.hash == first.hash { "same" } else { "DIFFERENT" });
+        if second.hash != first.hash {
+            failures = failures.saturating_add(1);
+        }
+    }
+    println!("failures: {failures}");
+}

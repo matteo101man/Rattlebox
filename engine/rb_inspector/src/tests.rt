@@ -1,0 +1,45 @@
+use crate as rb_inspector;
+use rb_ecs::world;
+use rb_inspector::{Inspect, Panel, inspect_world, set_field};
+use rb_reflect::{Scalar, reflect_struct};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Health {
+    pub now: u32,
+    pub poisoned: bool,
+}
+
+reflect_struct!(Health { now, poisoned });
+
+world! {
+    pub struct World {
+        components { health: Health, }
+        resources { }
+        messages { }
+        events { }
+        hashed { }
+    }
+}
+
+inspect_world!(World { health: Health });
+
+#[test]
+fn the_panel_shows_and_changes_values() panics_only_if { ⊤ } {
+    let mut world = World::new();
+    let first = world.spawn(Health { now: 10, poisoned: false });
+    let _ = world.spawn(Health { now: 20, poisoned: true });
+    assert!(world.entities().len() == 2);
+    let mut panel = Panel::new();
+    assert!(panel.nudge(&mut world, true));
+    assert!(matches!(world.health.get(first), Some(&Health { now: 11, poisoned: false })));
+    panel.next_field(&world, true);
+    assert!(panel.nudge(&mut world, true));
+    assert!(matches!(world.health.get(first), Some(&Health { now: 11, poisoned: true })));
+    let lines = panel.lines(&world);
+    assert!(lines.len() == 5);
+    let Some(line) = lines.get(3) else { panic!("line") };
+    assert!(line.selected && line.text.as_str() == "poisoned = true");
+    assert!(set_field(&mut world, first.index, "health", "now", Scalar::UInt(1)));
+    assert!(!set_field(&mut world, first.index, "health", "now", Scalar::Bool(true)));
+    assert!(!set_field(&mut world, 99, "health", "now", Scalar::UInt(1)));
+}

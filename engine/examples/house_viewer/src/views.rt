@@ -1,0 +1,45 @@
+//! Camera places. 0 to 12 are those of the Blender previews in `assets/house/preview`, by number.
+
+use rb_math::Vec3;
+use rb_pbr::Camera;
+
+pub const COUNT: u32 = 14;
+
+/// From Blender's coordinates, where Z is up.
+fn blender(p: [f32; 3]) -> Vec3 {
+    Vec3::new(p[0], p[2], rb_render::math::neg(p[1]))
+}
+
+/// The eye, the target and the horizontal field of view in degrees, in Blender's coordinates.
+fn table(view: u32) -> ([f32; 3], [f32; 3], f32) {
+    match view {
+        0 => ([-6.1, -2.4, 2.05], [0.5, 0.6, 1.05], 75.0),
+        1 => ([0.6, -4.5, 2.1], [-0.2, 1.0, 1.15], 78.0),
+        2 => ([1.2, 1.2, 1.6], [3.9, 5.5, 1.15], 70.0),
+        3 => ([-1.4, 1.6, 1.6], [0.8, -6.0, 1.05], 78.0),
+        4 => ([0.5, -1.0, 1.6], [-7.0, 0.6, 1.35], 80.0),
+        5 => ([-6.4, -5.9, 1.6], [4.0, -6.9, 0.9], 75.0),
+        6 => ([2.0, -11.0, 1.7], [10.5, -7.0, 0.7], 75.0),
+        7 => ([6.2, -11.4, 2.3], [2.0, -3.0, 1.5], 80.0),
+        8 => ([-7.45, 0.5, 1.7], [-10.6, 3.6, 0.8], 85.0),
+        9 => ([-7.5, -0.5, 1.7], [-10.5, -3.6, 0.9], 85.0),
+        10 => ([-0.9, 5.4, 1.75], [-4.8, 7.9, 0.7], 85.0),
+        11 => ([-2.2, -2.6, 1.7], [7.0, 1.6, 1.3], 78.0),
+        12 => ([6.5, -4.5, 3.0], [-2.0, 1.5, 0.6], 85.0),
+        // The duel, close.
+        _ => ([-2.3, -2.3, 1.55], [0.2, 0.1, 1.05], 62.0),
+    }
+}
+
+/// The vertical field of view, radians, of a 16:9 picture with this horizontal one.
+fn vertical(degrees: f32) -> f32 {
+    let half = rb_render::math::mul(degrees, 0.00872664626);
+    let (s, c) = rb_math::sin_cos(half);
+    let t = rb_render::math::mul(rb_render::math::div(s, c), 0.5625);
+    rb_render::math::mul(t.atan(), 2.0)
+}
+
+pub fn camera(view: u32) -> Camera {
+    let (eye, target, fov) = table(view);
+    Camera { eye: blender(eye), target: blender(target), fov_y: vertical(fov), near: 0.08, far: 120.0 }
+}

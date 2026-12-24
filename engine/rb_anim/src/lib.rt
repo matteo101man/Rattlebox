@@ -1,0 +1,25 @@
+//! Skeletal animation over `rb_data`'s clips: sampling, blending, masked and additive layers, a
+//! cross-fading state machine with blend spaces, clip events, root motion, two-bone IK, spring bones,
+//! joint matrices and clip lookup by logical name. No IO.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod animator;
+pub mod bind;
+pub mod drive;
+pub mod ik;
+pub mod manifest;
+pub mod pose;
+pub mod sample;
+pub mod spring;
+
+#[cfg(test)]
+mod tests;
+
+pub use animator::{Animator, Layer, Motion};
+pub use bind::rebind;
+pub use ik::two_bone;
+pub use manifest::Manifest;
+pub use pose::{Model, Skeleton, Transform, palette};
+pub use spring::{Spring, SpringCapsule};

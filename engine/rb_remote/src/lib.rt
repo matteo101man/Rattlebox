@@ -1,0 +1,179 @@
+//! A local protocol to look into a running program: list entities, read and change components.
+//!
+//! - Unix socket only. There is no TCP and no network access.
+//! - Off by default: nothing listens until the game calls [`Server::listen`].
+//! - The socket file gets mode 0600, so only its owner can connect.
+//! - There is no authentication beyond that. Do not turn it on in a released game.
+//!
+//! One request and one reply are each one line of JSON:
+//!
+//! ```text
+//! {"op":"list"}                                   {"ok":true,"entities":[0,1]}
+//! {"op":"get","entity":0}                         {"ok":true,"components":{"health":"now=10"}}
+//! {"op":"set","entity":0,"component":"health",
+//!  "path":"now","value":"5"}                      {"ok":true}
+//! ```
+//! Component fields and values use the text form of `rb_reflect::text`. A request that fails gives
+//! `{"ok":false,"error":"..."}`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod server;
+
+use rb_codec::json::{self, Value};
+use rb_inspector::{Inspect, set_field};
+use rb_reflect::{Scalar, text};
+
+pub use server::{Client, Server};
+
+/// The longest request line, in bytes.
+pub const MAX_REQUEST: usize = 65536;
+
+/// How many more bytes a line buffer with `used` bytes may take.
+pub fn room(used: usize) -> usize
+    ensures bounded { used ≤ 65536 → used + result ≤ 65536 }
+{
+    if used < MAX_REQUEST { MAX_REQUEST - used } else { 0 }
+}
+
+fn error(why: &str) -> String {
+    let mut out = String::from("{\"ok\":false,\"error\":\"");
+    out.push_str(why);
+    out.push_str("\"}");
+    out
+}
+
+/// Appends `text` as a JSON string.
+pub fn json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+            out.push(c);
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c < ' ' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
+fn string_of<'a>(request: &'a Value, key: &str) -> Option<&'a str> {
+    match request.get(key) {
+        Some(value) => match value.as_bytes() {
+            Some(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn entity_of(request: &Value) -> Option<u32> {
+    match request.get("entity") {
+        Some(value) => value.as_u32(),
+        None => None,
+    }
+}
+
+/// The one value of a text such as `5`, `"name"` or `#Ball`.
+fn scalar_of(source: &str) -> Option<Scalar> {
+    let Ok(fields) = text::load(source) else { return None };
+    if fields.len() != 1 {
+        return None;
+    }
+    match fields.get("") {
+        Some(value) => Some(value.copy()),
+        None => None,
+    }
+}
+
+/// The reply to one request line. It takes any bytes.
+pub fn handle<W: Inspect>(world: &mut W, request: &[u8]) -> String {
+    if request.len() > MAX_REQUEST {
+        return error("request too long");
+    }
+    let Ok(request) = json::parse(request) else { return error("not JSON") };
+    let Some(op) = string_of(&request, "op") else { return error("no op") };
+    if op == "list" {
+        let mut out = String::from("{\"ok\":true,\"entities\":[");
+        let mut first = true;
+        for id in world.entities() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(id.to_string().as_str());
+        }
+        out.push_str("]}");
+        return out;
+    }
+    let Some(entity) = entity_of(&request) else { return error("no entity") };
+    if op == "get" {
+        let mut out = String::from("{\"ok\":true,\"components\":{");
+        let mut first = true;
+        for part in world.parts(entity) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            json_string(&mut out, part.kind.as_str());
+            out.push(':');
+            json_string(&mut out, text::save(&part.fields).as_str());
+        }
+        out.push_str("}}");
+        return out;
+    }
+    if op == "set" {
+        let (Some(kind), Some(path), Some(source)) =
+            (string_of(&request, "component"), string_of(&request, "path"), string_of(&request, "value"))
+        else {
+            return error("set needs component, path and value");
+        };
+        let Some(value) = scalar_of(source) else { return error("bad value") };
+        if set_field(world, entity, kind, path, value) {
+            return String::from("{\"ok\":true}");
+        }
+        return error("no such field, or the value does not fit");
+    }
+    error("unknown op")
+}
+
+/// The request line for a command of a few words: `list`, `get ENTITY`, or
+/// `set ENTITY COMPONENT PATH VALUE`.
+pub fn request_of(words: &[&str]) -> Option<String> {
+    let op = *words.get(0)?;
+    let mut out = String::from("{\"op\":");
+    json_string(&mut out, op);
+    if op == "get" || op == "set" {
+        let entity = *words.get(1)?;
+        let Ok(entity) = entity.parse::<u32>() else { return None };
+        out.push_str(",\"entity\":");
+        out.push_str(entity.to_string().as_str());
+    }
+    if op == "set" {
+        out.push_str(",\"component\":");
+        json_string(&mut out, *words.get(2)?);
+        out.push_str(",\"path\":");
+        json_string(&mut out, *words.get(3)?);
+        out.push_str(",\"value\":");
+        json_string(&mut out, *words.get(4)?);
+    } else if op != "get" && op != "list" {
+        return None;
+    }
+    out.push('}');
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests;

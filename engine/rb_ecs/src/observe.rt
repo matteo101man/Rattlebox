@@ -1,0 +1,116 @@
+//! Observers on single entities, with propagation up the `ChildOf` chain.
+
+use crate::entity::Entity;
+use std::marker::Unconditional;
+
+/// The observers of the event type `E`, kept as a resource of the world `W`.
+/// `on_any` ones run for every target; `on` ones only for their entity.
+#[derive(Drop)]
+pub struct Observers<W, E> {
+    on_any: Vec<fn(&mut W, Entity, &mut E)>,
+    on: Vec<(Entity, fn(&mut W, Entity, &mut E))>,
+}
+
+impl<W, E> Observers<W, E>
+where
+    fn(&mut W, Entity, &mut E): Unconditional,
+{
+    pub fn new() -> Observers<W, E> {
+        Observers { on_any: Vec::new(), on: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.on.len()
+    }
+
+    pub fn add_any(&mut self, observer: fn(&mut W, Entity, &mut E)) {
+        self.on_any.push(observer);
+    }
+
+    pub fn add(&mut self, entity: Entity, observer: fn(&mut W, Entity, &mut E)) {
+        self.on.push((entity, observer));
+    }
+
+    /// Drops the observers of one entity.
+    pub fn remove(&mut self, entity: Entity) {
+        let mut kept = Vec::new();
+        for &(owner, observer) in self.on.as_slice() {
+            if !owner.same(entity) {
+                kept.push((owner, observer));
+            }
+        }
+        self.on = kept;
+    }
+
+    /// What has to run for this target: the general observers first, then its own, each in the order added.
+    pub fn for_target(&self, target: Entity) -> Vec<fn(&mut W, Entity, &mut E)> {
+        let mut found = Vec::new();
+        for &observer in self.on_any.as_slice() {
+            found.push(observer);
+        }
+        for &(owner, observer) in self.on.as_slice() {
+            if owner.same(target) {
+                found.push(observer);
+            }
+        }
+        found
+    }
+}
+
+/// An event aimed at an entity.
+pub trait EntityEvent<W>: Drop {
+    fn observers(world: &mut W) -> &mut Observers<W, Self>;
+    /// Asked after each target's observers: `true` sends the event on to the parent. An observer stops it
+    /// by changing the event.
+    fn propagates(&self) -> bool;
+}
+
+/// What propagation needs of a world.
+pub trait Tree {
+    fn alive(&self, entity: Entity) -> bool;
+    fn parent_of(&self, entity: Entity) -> Option<Entity>;
+    /// No chain of parents is longer than this.
+    fn chain_limit(&self) -> usize;
+}
+
+/// Runs the observers of `target`, then, while the event propagates, those of each ancestor.
+pub fn trigger_at<W: Tree, E: EntityEvent<W>>(world: &mut W, target: Entity, event: E)
+where
+    fn(&mut W, Entity, &mut E): Unconditional,
+    panics_only_if { ⊤ }
+{
+    let mut event = event;
+    let mut at = target;
+    let mut steps: usize = 0;
+    let limit = world.chain_limit();
+    'climb: while steps <= limit && world.alive(at) {
+        let observers = E::observers(world).for_target(at);
+        for &observer in observers.as_slice() {
+            observer(world, at, &mut event);
+        }
+        if !event.propagates() {
+            return;
+        }
+        match world.parent_of(at) {
+            Some(parent) => at = parent,
+            None => return,
+        }
+        steps = steps.saturating_add(1);
+    }
+}
+
+/// Ties an event type to the world resource that holds its observers.
+#[macro_export]
+macro_rules! entity_event {
+    ($World:ty, $Event:ty, $field:ident, |$event:ident| $propagates:expr) => {
+        impl $crate::EntityEvent<$World> for $Event {
+            fn observers(world: &mut $World) -> &mut $crate::Observers<$World, $Event> {
+                &mut world.$field
+            }
+            fn propagates(&self) -> bool {
+                let $event = self;
+                $propagates
+            }
+        }
+    };
+}

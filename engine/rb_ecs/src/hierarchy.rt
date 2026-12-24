@@ -1,0 +1,81 @@
+//! Parent links. `ChildOf` is the source of truth; `Children` is kept from it by the world.
+
+use crate::entity::Entity;
+use crate::sparse::SparseSet;
+
+/// This entity is a child of the one inside.
+#[derive(Clone, Copy, Drop)]
+pub struct ChildOf(pub Entity);
+
+/// The children of an entity, in the order they were attached. Written only by the world.
+#[derive(Drop)]
+pub struct Children {
+    pub list: Vec<Entity>,
+}
+
+/// `entity` is `ancestor`, or below it. A chain longer than the column counts as a yes.
+pub fn descends_from(child_of: &SparseSet<ChildOf>, entity: Entity, ancestor: Entity) -> bool {
+    let limit = child_of.len();
+    let mut at = entity;
+    let mut steps: usize = 0;
+    while steps <= limit {
+        if at.same(ancestor) {
+            return true;
+        }
+        match child_of.get(at) {
+            Some(link) => at = link.0,
+            None => return false,
+        }
+        steps = steps.saturating_add(1);
+    }
+    true
+}
+
+/// Records `child` in `parent`'s list.
+pub fn attach(children: &mut SparseSet<Children>, parent: Entity, child: Entity) {
+    if let Some(entry) = children.get_mut(parent) {
+        entry.list.push(child);
+        return;
+    }
+    let mut list = Vec::new();
+    list.push(child);
+    let _ = children.insert(parent, Children { list });
+}
+
+/// Takes `child` out of `parent`'s list, and drops the list when it gets empty.
+pub fn detach(children: &mut SparseSet<Children>, parent: Entity, child: Entity) {
+    let mut empty = false;
+    if let Some(entry) = children.get_mut(parent) {
+        let mut kept = Vec::new();
+        for &other in entry.list.as_slice() {
+            if !other.same(child) {
+                kept.push(other);
+            }
+        }
+        empty = kept.len() == 0;
+        entry.list = kept;
+    }
+    if empty {
+        let _ = children.remove(parent);
+    }
+}
+
+/// `root` and everything below it, each parent before its children.
+pub fn subtree(children: &SparseSet<Children>, root: Entity) -> Vec<Entity> {
+    let mut found = Vec::new();
+    found.push(root);
+    let mut at: usize = 0;
+    let limit = children.len();
+    let mut expanded: usize = 0;
+    while at < found.len() && expanded <= limit {
+        let entity = found.as_slice()[at];
+        if let Some(entry) = children.get(entity) {
+            expanded = expanded.saturating_add(1);
+            for &child in entry.list.as_slice() {
+                found.push(child);
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    found
+}

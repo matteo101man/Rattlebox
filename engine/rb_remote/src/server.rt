@@ -1,0 +1,140 @@
+//! The socket. Nothing here blocks: call [`Server::poll`] once a frame.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
+
+use rb_inspector::Inspect;
+
+use crate::{MAX_REQUEST, handle, room};
+
+/// Connections served at once.
+const CLIENTS: usize = 4;
+
+#[derive(Drop)]
+struct Peer {
+    stream: UnixStream,
+    line: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Server {
+    listener: UnixListener,
+    peers: Vec<Peer>,
+}
+
+impl Server {
+    /// Starts to listen at `path`, which must not exist. The file gets mode 0600.
+    #[partial]
+    #[unconfined]
+    pub fn listen(path: &str) -> io::Result<Server> {
+        let listener = UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        std::fs::set_permissions(path, owner_only())?;
+        Ok(Server { listener, peers: Vec::new() })
+    }
+
+    /// Takes new connections and answers the complete lines that have arrived. The number of replies.
+    #[partial]
+    #[unconfined]
+    pub fn poll<W: Inspect>(&mut self, world: &mut W) -> u32 {
+        while self.peers.len() < CLIENTS {
+            let Ok((stream, _)) = self.listener.accept() else { break };
+            if stream.set_nonblocking(true).is_ok() {
+                self.peers.push(Peer { stream, line: Vec::new() });
+            }
+        }
+        let mut replies: u32 = 0;
+        let mut kept: Vec<Peer> = Vec::new();
+        while let Some(mut peer) = self.peers.pop() {
+            if serve(world, &mut peer, &mut replies) {
+                kept.push(peer);
+            }
+        }
+        self.peers = kept;
+        replies
+    }
+}
+
+fn owner_only() -> std::fs::Permissions {
+    <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)
+}
+
+/// Reads what is there. `false` when the connection is to be closed.
+#[partial]
+#[unconfined]
+fn serve<W: Inspect>(world: &mut W, peer: &mut Peer, replies: &mut u32) -> bool {
+    let mut chunk = [0u8; 4096];
+    // A bounded number of reads for each frame, so that a busy client cannot hold the game.
+    for _ in 0..16 {
+        let count = match peer.stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(count) => count,
+            Err(e) => return e.kind() == io::ErrorKind::WouldBlock,
+        };
+        for i in 0..count {
+            let Some(&byte) = chunk.as_slice().get(i) else { break };
+            if byte == b'\n' {
+                let mut reply = handle(world, peer.line.as_slice());
+                reply.push('\n');
+                peer.line = Vec::new();
+                if peer.stream.write_all(reply.as_str().as_bytes()).is_err() {
+                    return false;
+                }
+                *replies = replies.saturating_add(1);
+            } else if room(peer.line.len()) > 0 {
+                peer.line.push(byte);
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The other side: sends lines and waits for the replies.
+#[derive(Drop)]
+pub struct Client {
+    stream: UnixStream,
+}
+
+impl Client {
+    #[partial]
+    #[unconfined]
+    pub fn connect(path: &str) -> io::Result<Client> {
+        let stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Client { stream })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn send(&mut self, request: &str) -> io::Result<()> {
+        self.stream.write_all(request.as_bytes())?;
+        self.stream.write_all(b"\n")
+    }
+
+    /// The next reply line. `None` after 5 seconds without one, or when the line is too long.
+    #[partial]
+    #[unconfined]
+    pub fn receive(&mut self) -> Option<String> {
+        let mut line: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        // A reply can be longer than a request: a world has many entities.
+        while line.len() < MAX_REQUEST * 16 {
+            match self.stream.read(&mut byte) {
+                Ok(1) => {}
+                _ => return None,
+            }
+            let [b] = byte;
+            if b == b'\n' {
+                return match core::str::from_utf8(line.as_slice()) {
+                    Ok(text) => Some(String::from(text)),
+                    Err(_) => None,
+                };
+            }
+            line.push(b);
+        }
+        None
+    }
+}

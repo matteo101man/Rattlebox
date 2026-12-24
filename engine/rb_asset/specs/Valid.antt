@@ -1,0 +1,70 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌*◌
+from native.List use get_elem?, length
+from std.List use List
+from std.Option use Option, some
+from std.Path use ◌≡◌
+from Rattle.rb_data.types use Vertex, SkinVertex, Part, Mesh, Image, Material, Node, Skin, Track, Clip, Model
+
+-- Every item of a list of indices is below a bound.
+abbrev pub Below : (items : List ℕ) → (bound : ℕ) → Type 0
+Below items bound = (k x : ℕ) → k < length items → get_elem? items k ≡ some x → x < bound
+
+abbrev pub Fits : (index : Option ℕ) → (bound : ℕ) → Type 0
+Fits index bound = (x : ℕ) → index ≡ some x → x < bound
+
+-- Each part names a material that exists.
+abbrev pub PartsOk : (parts : List Part) → (materials : ℕ) → Type 0
+PartsOk parts materials = (k : ℕ) → (p : Part) → k < length parts → get_elem? parts k ≡ some p → p.material < materials
+
+-- Indices are below the number of vertices, materials exist, and skin data is absent or one for each vertex.
+abbrev pub MeshOk : (mesh : Mesh) → (materials : ℕ) → Type 0
+MeshOk mesh materials =
+    Below mesh.indices (length mesh.vertices)
+    × PartsOk mesh.parts materials
+    × ((0 < length mesh.skin) → length mesh.skin ≡ length mesh.vertices)
+
+abbrev pub MeshesOk : (meshes : List Mesh) → (materials : ℕ) → Type 0
+MeshesOk meshes materials =
+    (k : ℕ) → (m : Mesh) → k < length meshes → get_elem? meshes k ≡ some m → MeshOk m materials
+
+-- A parent comes before its child, and the mesh and skin exist.
+abbrev pub NodesOk : (nodes : List Node) → (meshes skins : ℕ) → Type 0
+NodesOk nodes meshes skins =
+    (k : ℕ) → (n : Node) → k < length nodes → get_elem? nodes k ≡ some n
+        → Fits n.parent k × Fits n.mesh meshes × Fits n.skin skins
+
+abbrev pub SkinsOk : (skins : List Skin) → (nodes : ℕ) → Type 0
+SkinsOk skins nodes =
+    (k : ℕ) → (s : Skin) → k < length skins → get_elem? skins k ≡ some s
+        → Below s.joints nodes × (length s.inverse_bind ≡ length s.joints)
+
+abbrev pub MaterialOk : (material : Material) → (images : ℕ) → Type 0
+MaterialOk m images =
+    Fits m.base_color_image images × Fits m.normal_image images × Fits m.metal_rough_image images
+    × Fits m.occlusion_image images × Fits m.emissive_image images
+
+abbrev pub MaterialsOk : (materials : List Material) → (images : ℕ) → Type 0
+MaterialsOk materials images =
+    (k : ℕ) → (m : Material) → k < length materials → get_elem? materials k ≡ some m → MaterialOk m images
+
+abbrev pub TracksOk : (tracks : List Track) → (nodes : ℕ) → Type 0
+TracksOk tracks nodes = (k : ℕ) → (t : Track) → k < length tracks → get_elem? tracks k ≡ some t → t.node < nodes
+
+abbrev pub ClipsOk : (clips : List Clip) → (nodes : ℕ) → Type 0
+ClipsOk clips nodes =
+    (k : ℕ) → (c : Clip) → k < length clips → get_elem? clips k ≡ some c → TracksOk c.tracks nodes
+
+abbrev pub ImagesOk : (images : List Image) → Type 0
+ImagesOk images =
+    (k : ℕ) → (i : Image) → k < length images → get_elem? images k ≡ some i
+        → length i.pixels ≡ i.width * i.height * 4
+
+-- What later crates may rely on.
+abbrev pub ValidModel : (model : Model) → Type 0
+ValidModel m =
+    MeshesOk m.meshes (length m.materials)
+    × NodesOk m.nodes (length m.meshes) (length m.skins)
+    × SkinsOk m.skins (length m.nodes)
+    × MaterialsOk m.materials (length m.images)
+    × ClipsOk m.clips (length m.nodes)
+    × ImagesOk m.images
