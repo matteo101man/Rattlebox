@@ -2,10 +2,12 @@
 
 ## Rendering (`rb_gpu`, `rb_gl`, `rb_gpu_host`, `rb_color`, `rb_render`, `rb_pbr`, `rb_post`), 2026-12-23
 
-- **COPY MODE.** Sometimes WSLg starts without its shared memory (`/mnt/wslg/weston.log`: `rdp_allocate_shared_memory`
-  fails with "Input/output error"). The window title then shows "COPY MODE" and Windows shows only 11 to 29 new
-  frames a second. `wsl --shutdown` and a new start corrected it here: 55 to 60 new frames a second. Why the call
-  failed the first time is not known.
+- **COPY MODE.** WSLg starts without its shared memory if a distribution starts again while the WSL virtual machine
+  still runs empty (about a minute after the last distribution stopped). `/mnt/wslg/weston.log` then shows
+  `rdp_allocate_shared_memory` with "Input/output error", the window title shows "COPY MODE", and Windows shows
+  only 11 to 29 new frames a second. Test on WSL 2.1.5: 2 of 2 such starts failed; 7 of 7 starts after
+  `wsl --shutdown` and 2 of 2 after the machine stopped by itself were good. `rattlebox.bat` corrects it with
+  `tools/wslg_check.ps1`, but not if another distribution runs. The first failure had perhaps a different cause.
 - **Torn reads on the Windows side**: 2 to 4 in 597, although the X window itself is never torn.
 - **One frame of extra delay** from showing a frame while the next is made (`--at-once` removes it). Input
   delay end to end was not measured.

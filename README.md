@@ -86,7 +86,8 @@ We measured the duel scene at High quality on one computer (RTX 3090, i9-10900KF
 
 A few single frames take 40 to 100 ms. We did not find the cause.
 If the window title shows "COPY MODE", WSLg did not get its shared memory. Then Windows showed only 11 to 29 frames each second.
-To correct this, close your WSL programs, run `wsl --shutdown`, and start the game again.
+`rattlebox.bat` finds this and restarts WSL, but only if no other distribution runs.
+To correct it yourself, close your WSL programs, run `wsl --shutdown`, and start the game again.
 [docs/guide/rendering.md](docs/guide/rendering.md) gives the method and the other numbers.
 <!-- end performance -->
 
