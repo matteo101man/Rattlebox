@@ -7,3 +7,8 @@
 .bazelversion text eol=lf
 *.rt text eol=lf
 *.antt text eol=lf
+# GitHub does not know Rattle, so it does not count .rt files. Without these lines its language bar shows only
+# the helper scripts. We do not give .rt the name of a different language.
+tools/** linguist-vendored
+*.bat linguist-vendored
+*.sh linguist-vendored

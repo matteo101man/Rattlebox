@@ -29,6 +29,16 @@ The compiler is a prebuilt binary, made by the public workflow of another reposi
 Its attestation is in [docs/evidence/compiler_attestation.txt](docs/evidence/compiler_attestation.txt).
 We did not build a second copy to compare. `tools/setup.sh --bootstrap` builds the compiler from source. We did not test this option.
 
+**The language bar of GitHub does not show Rattle**, because GitHub does not know this language yet. These are the counts:
+
+| Language | Lines | Use |
+|---|---|---|
+| Rattle (`.rt`) | 59,826 | the engine, the games and the tests |
+| Python | 8,107 | tools: Blender scripts that make the models, and text checks. The game does not use Python |
+| AnTT (`.antt`) | 1,048 | proofs |
+| GLSL | 763 | shaders |
+| Shell | 659 | build and test scripts |
+
 ## Some of the proved rules
 
 | Rule | Where |
