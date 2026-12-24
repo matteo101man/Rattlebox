@@ -12,3 +12,4 @@
 tools/** linguist-vendored
 *.bat linguist-vendored
 *.sh linguist-vendored
+*.py linguist-vendored
