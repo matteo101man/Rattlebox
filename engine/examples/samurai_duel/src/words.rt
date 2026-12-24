@@ -1,0 +1,148 @@
+//! The words of the fight as solid letters that stand in the room: over the blades that met, over the one
+//! who fell, or between the two. They are part of the scene, so what is before them hides them.
+
+use crate::num::{add, clamp, div, mul, neg, of_u32, real_of, sub};
+use rb_duel_ui::model::{Callout, Hud, callout_alpha};
+use rb_duel_ui::screens::call_word;
+use rb_math::{Vec3, sin_cos, yaw_of};
+use rb_pbr::{Patch, Scene};
+use rb_text::{Face, Placed, Text};
+use std::vec::Vec;
+
+/// The letters are made once at this size, in pixels, and scaled in the world.
+const PIXELS: u32 = 128;
+/// How many copies make the thickness of a letter, and the space between them as a share of its size.
+const LAYERS: u32 = 9;
+const STEP: f32 = 0.028;
+/// The letters are turned this much from the camera, in radians, so that their side shows.
+const TURN: f32 = 0.2;
+
+const FRONT: [f32; 3] = [0.95, 0.82, 0.6];
+const SIDE: [f32; 3] = [0.2, 0.02, 0.012];
+const RED: [f32; 3] = [0.5, 0.035, 0.018];
+const INK: [f32; 3] = [0.012, 0.009, 0.008];
+
+/// An upright plane in the world: a point of it, its right and the way it faces.
+#[derive(Clone, Copy)]
+struct Sheet {
+    at: Vec3,
+    right: Vec3,
+    front: Vec3,
+}
+
+impl Sheet {
+    /// At `at`, turned to `eye`.
+    fn facing(at: Vec3, eye: Vec3) -> Sheet {
+        let way = eye - at;
+        let yaw = add(yaw_of(way.x(), way.z()), TURN);
+        let (s, c) = sin_cos(yaw);
+        Sheet { at, right: Vec3::new(c, 0.0, neg(s)), front: Vec3::new(s, 0.0, c) }
+    }
+
+    /// The point `x` to the right, `y` up and `z` to the front.
+    fn point(self, x: f32, y: f32, z: f32) -> Vec3 {
+        self.at + self.right.scale(x) + Vec3::new(0.0, y, 0.0) + self.front.scale(z)
+    }
+}
+
+fn tint(color: [f32; 3], alpha: f32) -> [f32; 4] {
+    [color[0], color[1], color[2], alpha]
+}
+
+/// A plain rectangle: its left, its top and its size, in metres.
+fn area(scene: &mut Scene, sheet: Sheet, x: f32, y: f32, z: f32, width: f32, height: f32, color: [f32; 4]) {
+    scene.patches.push(Patch {
+        corner: sheet.point(x, y, z),
+        right: sheet.right.scale(width),
+        down: Vec3::new(0.0, neg(height), 0.0),
+        uv: None,
+        color,
+    });
+}
+
+/// A line of solid letters, centred, with its baseline `y` above the sheet's point. `size` is the em in metres.
+fn letters(scene: &mut Scene, text: &mut Text, sheet: Sheet, face: Face, size: f32, y: f32, front: [f32; 3], alpha: f32, line: &str) {
+    let spacing: u32 = 6;
+    let mut placed: Vec<Placed> = Vec::new();
+    text.place(face, of_u32(PIXELS), spacing, 0, 0, line, &mut placed);
+    let wide = text.width(face, of_u32(PIXELS), spacing, line);
+    let unit = div(size, of_u32(PIXELS));
+    let half = mul(mul(of_u32(wide), unit), 0.5);
+    let across = of_u32(text.atlas.width.max(1));
+    let down = of_u32(text.atlas.height.max(1));
+    for layer in 0..LAYERS {
+        let last = layer.saturating_add(1) == LAYERS;
+        let depth = mul(mul(of_u32(layer), STEP), size);
+        let color = tint(if last { front } else { SIDE }, alpha);
+        for &p in placed.as_slice() {
+            let g = p.glyph;
+            scene.patches.push(Patch {
+                corner: sheet.point(sub(mul(real_of(p.x), unit), half), sub(y, mul(real_of(p.y), unit)), depth),
+                right: sheet.right.scale(mul(of_u32(g.width), unit)),
+                down: Vec3::new(0.0, neg(mul(of_u32(g.height), unit)), 0.0),
+                uv: Some([
+                    div(of_u32(g.x), across),
+                    div(of_u32(g.y), down),
+                    div(of_u32(g.x.saturating_add(g.width)), across),
+                    div(of_u32(g.y.saturating_add(g.height)), down),
+                ]),
+                color,
+            });
+        }
+    }
+}
+
+/// The highest that a word of this size may stand at `at` and still be under the bars at the top of the
+/// picture, for a camera at `eye` that looks at `aim`.
+fn ceiling(at: Vec3, size: f32, eye: Vec3, aim: Vec3) -> f32 {
+    let look = aim - eye;
+    let way = at - eye;
+    let level = Vec3::new(look.x(), 0.0, look.z()).length().max(0.01);
+    let slope = clamp(div(look.y(), level), -1.5, 1.5);
+    let rise: f32 = 0.35;
+    let top = div(add(slope, rise), sub(1.0, mul(slope, rise)));
+    let far = Vec3::new(way.x(), 0.0, way.z()).length();
+    sub(add(eye.y(), mul(far, top)), mul(size, 0.75))
+}
+
+/// `at`, lowered if it is above the ceiling.
+fn under(at: Vec3, size: f32, eye: Vec3, aim: Vec3) -> Vec3 {
+    Vec3::new(at.x(), at.y().min(ceiling(at, size, eye, aim)), at.z())
+}
+
+/// How large a word is: it lands from half as large again in the first 130 ms.
+fn landing(age: u32) -> f32 {
+    let left = sub(1.0, clamp(div(of_u32(age), 130.0), 0.0, 1.0));
+    add(1.0, mul(mul(left, left), 0.5))
+}
+
+/// Puts the words of this moment into the scene. `at` is the place of the last word, `blades` the middle of
+/// the two fighters on the floor.
+pub fn draw(scene: &mut Scene, text: &mut Text, hud: Hud, at: Vec3, blades: Vec3, eye: Vec3, aim: Vec3) {
+    if hud.locked {
+        let sheet = Sheet::facing(under(blades + Vec3::new(0.0, 1.95, 0.0), 0.35, eye, aim), eye);
+        letters(scene, text, sheet, Face::Brush, 0.2, 0.1, FRONT, 1.0, "BLADES LOCKED");
+        let share = clamp(mul(of_u32(hud.lock_share), 0.001), 0.0, 1.0);
+        let wide: f32 = 1.1;
+        area(scene, sheet, -0.565, 0.045, 0.0, 1.13, 0.085, tint(INK, 0.9));
+        area(scene, sheet, -0.55, 0.03, 0.012, mul(wide, share), 0.055, tint(FRONT, 1.0));
+        area(scene, sheet, add(-0.55, mul(wide, share)), 0.03, 0.012, mul(wide, sub(1.0, share)), 0.055, tint(RED, 1.0));
+        letters(scene, text, sheet, Face::Bold, 0.09, -0.13, FRONT, 1.0, "Press cut, again and again");
+        return;
+    }
+    if hud.callout == Callout::Nothing {
+        return;
+    }
+    let alpha = mul(of_u32(callout_alpha(hud.callout_age)), 0.001);
+    if alpha < 0.004 {
+        return;
+    }
+    let seconds = mul(of_u32(hud.callout_age), 0.001);
+    let size: f32 = match hud.callout {
+        Callout::Fight => 0.42,
+        Callout::Round | Callout::FinalBlow => 0.3,
+        _ => 0.27,
+    };
+    let sheet = Sheet::facing(under(at + Vec3::new(0.0, mul(seconds, 0.08), 0.0), size, eye, aim), eye);
+    letters(scene, text, sheet, Face::Brush, mul(size, landing(hud.callout_age)), 0.0, FRONT, alpha, call_word(hud.callout, hud.round));
+}

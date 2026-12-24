@@ -197,6 +197,7 @@ pub(crate) struct Pipelines {
     blur: u32,
     sprites: u32,
     trails: u32,
+    patches: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +230,7 @@ pub struct Renderer {
     lights: u32,
     sprites: u32,
     trail_buffer: u32,
+    patch_buffer: u32,
     white: u32,
     width: u32,
     height: u32,
@@ -288,7 +290,8 @@ fn pipelines(gpu: &mut Gpu) -> Pipelines {
     let glow: [&[u8]; 1] = [FX_FRAGMENT.as_bytes()];
     let sprites = program(gpu, DEPTH_TEST | BLEND_PREMULTIPLIED, b"", &fx, &glow);
     let trails = program(gpu, DEPTH_TEST | BLEND_PREMULTIPLIED, b"#define TRAIL\n", &fx, &glow);
-    Pipelines { main, depth, shadow, cube, ssao, blur, sprites, trails }
+    let patches = program(gpu, DEPTH_TEST | BLEND_PREMULTIPLIED, b"#define PATCH\n", &fx, &glow);
+    Pipelines { main, depth, shadow, cube, ssao, blur, sprites, trails, patches }
 }
 
 fn screen_target(gpu: &mut Gpu, format: u32, width: u32, height: u32, samples: u32) -> u32 {
@@ -374,6 +377,7 @@ impl Renderer {
             lights: buffer(gpu, MAX_LIGHTS * 64),
             sprites: buffer(gpu, MAX_SPRITES * 48),
             trail_buffer: buffer(gpu, MAX_SPRITES * 48),
+            patch_buffer: buffer(gpu, MAX_SPRITES * 48),
             white,
             width,
             height,

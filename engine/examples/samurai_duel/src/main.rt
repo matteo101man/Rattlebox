@@ -20,6 +20,7 @@ mod ppm;
 mod screens;
 mod sound;
 mod store;
+mod words;
 
 use rb_color::Grade;
 use rb_pbr::{Renderer, ShadowSizes};

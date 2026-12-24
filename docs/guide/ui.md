@@ -71,7 +71,8 @@ settings changed and so on) and has already applied them to the `Model`; `front.
 width, height, backdrop)` fills the UI list, laid out at 1920 by 1080 and scaled to the window. With `backdrop: None`
 the menus sit over whatever is behind them (the title darkens the left side for that); `backdrop::gate_at_night()`
 is the painted alternative. The game writes health, posture, rounds and callouts into `model.hud` and applies
-`model.settings` itself.
+`model.settings` itself. The HUD does not show the callouts or the blade lock: the game draws them as solid letters in
+the world (`examples/samurai_duel/src/words.rt`), where they happen.
 
 On the GPU, `examples/ui_gallery/src/gpu.rt` shows the whole of it: upload the atlas rows that `text.atlas.take_dirty()`
 names, then `rb_post::UiPass::draw`. `bash examples/ui_gallery/run.sh window|tour|compare` from the workspace root.

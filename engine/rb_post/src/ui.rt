@@ -85,6 +85,14 @@ impl UiPass {
         self.make(gpu, handle, width, height, rgba, TEXTURE_CLAMP);
     }
 
+    /// The texture of a handle, or 0 if it has none: for drawing UI glyphs in the scene.
+    pub fn texture_of(&self, handle: u32) -> u32 {
+        match self.textures.get(handle.wrapping_sub(1) as usize) {
+            Some(&id) => id,
+            None => 0,
+        }
+    }
+
     /// The same, sampled without smoothing: for pixel art.
     #[partial]
     #[unconfined]

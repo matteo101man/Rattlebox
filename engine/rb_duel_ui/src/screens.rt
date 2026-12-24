@@ -37,10 +37,6 @@ pub struct Ids {
     pub posture: u32,
     pub rival_posture: u32,
     pub pips: Vec<u32>,
-    pub call: u32,
-    pub call_text: u32,
-    pub lock: u32,
-    pub lock_bar: u32,
     pub hints: u32,
 }
 
@@ -73,10 +69,6 @@ impl Ids {
             posture: 0,
             rival_posture: 0,
             pips: Vec::new(),
-            call: 0,
-            call_text: 0,
-            lock: 0,
-            lock_bar: 0,
             hints: 0,
         }
     }
@@ -159,7 +151,6 @@ fn title(ui: &mut Ui, ids: &mut Ids) {
     let column = ui.panel(0, Style::column().at(0, 0, 128, 112));
     let top = ui.panel(column, Style::row().flow(Justify::Start, Align::Center, 30));
     let _seal = seal(ui, top, 92, "\u{4f8d}");
-    let _sub = label(ui, top, Face::Regular, 28, GOLD, 8, "A DUEL IN THE HOUSE OF STILL WATER");
     spacer(ui, column, 6);
     let _name = label(ui, column, Face::Brush, 176, [245, 236, 214, 255], 3, "RATTLEBOX");
     line(ui, column, 820, 34, VERMILION);
@@ -308,14 +299,6 @@ fn hud(ui: &mut Ui, ids: &mut Ids, model: &Model) {
     let _p = ui.label(0, name, "POSTURE");
     // Rounds: the player's wins to the left of the middle, the rival's to the right.
     pips(ui, ids, 0, model, Some(52));
-    ids.call = ui.panel(0, Style::column().flow(Justify::Start, Align::Center, 2).at(1, 2, 0, -186));
-    let word = words(Face::Brush, 92, [248, 238, 214, 255], 8);
-    ids.call_text = ui.label(ids.call, word, call_word(h.callout, h.round));
-    line(ui, ids.call, 340, 18, VERMILION);
-    ids.lock = ui.panel(0, Style::column().flow(Justify::Start, Align::Center, 12).at(1, 0, 0, 196));
-    let _l = label(ui, ids.lock, Face::Brush, 58, PAPER, 5, "BLADES LOCKED");
-    ids.lock_bar = ui.bar(ids.lock, BarKind::Health, Style::column().sized(Size::Px(520), Size::Px(26)), h.lock_share);
-    let _p = label(ui, ids.lock, Face::Regular, 26, GOLD, 2, "Press cut, again and again");
     let hints = ui.panel(
         0,
         Style::row().flow(Justify::Center, Align::Center, 26).at(2, 2, -70, -62).fill([10, 8, 8, 170])
@@ -333,6 +316,7 @@ fn hud(ui: &mut Ui, ids: &mut Ids, model: &Model) {
     }
 }
 
+/// The word of a callout. The game draws it in the world, where it happened: the HUD does not show it.
 pub fn call_word(callout: Callout, round: u32) -> &'static str {
     match callout {
         Callout::Nothing => "",
@@ -479,12 +463,6 @@ pub fn refresh(ui: &mut Ui, ids: &Ids, model: &Model) {
             ui.set_value(ids.rival_health, h.rival_health.min(100).saturating_mul(10));
             ui.set_value(ids.posture, h.posture.min(100).saturating_mul(10));
             ui.set_value(ids.rival_posture, h.rival_posture.min(100).saturating_mul(10));
-            let alpha = if h.callout == Callout::Nothing { 0 } else { callout_alpha(h.callout_age) };
-            ui.set_text(ids.call_text, call_word(h.callout, h.round));
-            ui.set_visible(ids.call, alpha > 0);
-            ui.set_opacity(ids.call, alpha);
-            ui.set_visible(ids.lock, h.locked);
-            ui.set_value(ids.lock_bar, h.lock_share);
             let hints = hint_alpha(h.age);
             ui.set_visible(ids.hints, hints > 0);
             ui.set_opacity(ids.hints, hints);

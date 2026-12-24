@@ -5,7 +5,7 @@ use crate::game::World;
 use crate::ppm;
 use rb_combat::Action;
 use rb_duel::{Phase, SceneKind};
-use rb_duel_ui::{Command, Screen};
+use rb_duel_ui::{Callout, Command, Screen};
 use rb_ecs::Cursor;
 use std::vec::Vec;
 
@@ -65,10 +65,11 @@ impl Auto {
     }
 }
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 21] = [
     "01-title", "02-settings", "03-intro", "04-draw", "05-stance", "06-clash", "07-parry", "08-break",
     "09-debris", "10-final-blow", "11-pause", "12-victory", "13-defeat", "14-hit",
     "15-moves", "16-fall", "17-training", "18-training-pause",
+    "19-fight", "20-lock", "21-guard-broken",
 ];
 
 /// The pictures that must be there before the run may end.
@@ -261,6 +262,16 @@ pub fn direct(world: &mut World) {
             }
             if drawing {
                 take(&mut world.auto, 3);
+            }
+            let (called, age) = (world.menu.model.hud.callout, world.menu.model.hud.callout_age);
+            if called == Callout::Fight && age > 250 {
+                take(&mut world.auto, 18);
+            }
+            if called == Callout::GuardBroken && age > 200 {
+                take(&mut world.auto, 20);
+            }
+            if world.menu.model.hud.locked && world.menu.model.hud.lock_share != 500 {
+                take(&mut world.auto, 19);
             }
             if ready && here > 100 {
                 take(&mut world.auto, 4);

@@ -23,7 +23,8 @@ Stage 0 alone took 17 minutes on the first machine.
 | [../AGENTS.md](../AGENTS.md) | rules, layout, commands, how to add things, traps |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | binding rules and design |
 | [PLATFORMS.md](PLATFORMS.md) | what runs where, and what was not tested |
-| [STATUS.md](STATUS.md) | comparison with Bevy |
+| [BEVY_COMPARISON.md](BEVY_COMPARISON.md) | Rattlebox against Bevy, and the purpose of a Rattle engine |
+| [STATUS.md](STATUS.md) | comparison with Bevy, crate by crate |
 | [PROOFS.md](PROOFS.md) | what is proved, and the trusted base |
 | [BEVY_TO_RATTLEBOX.md](BEVY_TO_RATTLEBOX.md) | Bevy code and the Rattlebox equivalent |
 | [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md) | the process as a recipe |

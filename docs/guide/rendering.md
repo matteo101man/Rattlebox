@@ -28,7 +28,7 @@ let mut ui = UiList::new();
 gpu.flush();
 
 // Each frame.
-scene.begin();                                                     // objects, joints, sprites, trails
+scene.begin();                                                     // objects, joints, sprites, trails, patches
 house.still.all(&mut scene, Affine::identity(), 0);
 house.doors.node(&mut scene, node, 0);                             // an intact door, screen or prop
 house.props.piece(&mut scene, node, body.position, body.rotation, DYNAMIC | NO_SHADOW);
@@ -65,6 +65,9 @@ gpu.present();                                                     // waits for 
   object at that opacity by leaving out pixels in a 4x4 pattern, for a door between the camera and the
   fighters. 1 is solid, 0 gone, steps of 1/16. Its shadow stays whole.
 - **Pixel art**: `renderer.ui_texture_nearest(gpu, handle, w, h, pixels)` in place of `ui_texture`.
+- **Patches**: `Patch { corner, right, down, uv, color }`, a flat rectangle in the world with no light or shadow.
+  With a `uv` its shape is the alpha of UI texture `scene.patch_texture` (1 is the glyph atlas), so it draws text in 3D.
+  Push the ones behind first. For solid letters see `examples/samurai_duel/src/words.rt`. At most 1365.
 - **Sprites**: `Sprite { position, size, color, motion, kind }`, kinds `SPARK` (adds light; colour above 1
   blooms), `SPLINTER`, `DUST`, `BLOOD` (only with `renderer.settings.blood`), `DECAL` (`motion` is the surface
   normal). Given anew each frame.

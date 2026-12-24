@@ -243,6 +243,39 @@ impl Renderer {
         (sprites, vertices)
     }
 
+    /// Two triangles for each patch. Gives the count of vertices.
+    fn write_patches(&self, gpu: &mut Gpu, scene: &Scene) -> u32 {
+        let mut data = Vec::new();
+        let mut vertices: u32 = 0;
+        for &p in scene.patches.as_slice() {
+            if vertices >= MAX_SPRITES - 6 {
+                break;
+            }
+            let (uv, kind) = match p.uv {
+                Some(uv) => (uv, 6.0f32),
+                None => ([0.0, 0.0, 0.0, 0.0], 7.0f32),
+            };
+            let top = p.corner + p.right;
+            let low = p.corner + p.down;
+            let far = top + p.down;
+            let corners: [(Vec3, f32, f32); 6] = [
+                (p.corner, uv[0], uv[1]), (low, uv[0], uv[3]), (far, uv[2], uv[3]),
+                (p.corner, uv[0], uv[1]), (far, uv[2], uv[3]), (top, uv[2], uv[1]),
+            ];
+            for c in 0..6usize {
+                let (place, u, v) = corners[c];
+                put_lanes(&mut data, place, 0.0);
+                put4(&mut data, p.color);
+                put4(&mut data, [u, v, 0.0, kind]);
+            }
+            vertices = vertices.wrapping_add(6);
+        }
+        if vertices > 0 {
+            encode::write_buffer(&mut gpu.out, self.patch_buffer, 0, data.as_slice());
+        }
+        vertices
+    }
+
     /// The view block of a pass, at place `slot` of the views buffer.
     fn write_view(&self, gpu: &mut Gpu, slot: u32, view_projection: Mat4, eye: Vec3) {
         let mut data = Vec::new();
@@ -486,6 +519,7 @@ impl Renderer {
         let lights = self.write_lights(gpu, scene);
         self.write_instances(gpu, scene);
         let (sprites, trail_vertices) = self.write_fx(gpu, scene);
+        let patch_vertices = self.write_patches(gpu, scene);
 
         let e = scene.environment;
         let mut data = Vec::new();
@@ -597,6 +631,12 @@ impl Renderer {
         if trail_vertices > 0 {
             whole(gpu, STORAGE, 3, self.trail_buffer, MAX_SPRITES * 48);
             encode::draw_arrays(&mut gpu.out, self.pipelines.trails, trail_vertices, 1);
+        }
+        let letters = self.ui.texture_of(scene.patch_texture);
+        if patch_vertices > 0 {
+            encode::bind_texture(&mut gpu.out, 0, if letters != 0 { letters } else { self.white });
+            whole(gpu, STORAGE, 3, self.patch_buffer, MAX_SPRITES * 48);
+            encode::draw_arrays(&mut gpu.out, self.pipelines.patches, patch_vertices, 1);
         }
         encode::timer_end(&mut gpu.out, TIMER_LIT);
 

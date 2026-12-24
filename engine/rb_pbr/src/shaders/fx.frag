@@ -5,12 +5,22 @@ in Fx {
     flat int kind;
 } f;
 
+#ifdef PATCH
+layout(binding = 0) uniform sampler2D letters;
+#endif
+
 layout(location = 0) out vec4 out_color;
 
 // Splinters, dust, blood and stains don't glow: their colour is what they reflect of the room's dim light.
 const float ROOM = 0.35;
 
 void main() {
+#ifdef PATCH
+    // Text and plain areas in the world: 6 takes its shape from the letters, 7 is whole.
+    float shape = f.color.a * (f.kind == 6 ? texture(letters, f.uv).a : 1.0);
+    out_color = vec4(f.color.rgb * shape, shape);
+    return;
+#endif
     float r = length(f.uv);
     if (f.kind == 0) {
         // Spark: adds light.

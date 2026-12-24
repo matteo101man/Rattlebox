@@ -8,6 +8,7 @@ use crate::game::World;
 use crate::play::SLOW;
 use crate::num::{add, div, mix, mix_affine, mix_matrix, mul, of_u32, spread};
 use rb_duel::{Phase, Scene as Bout};
+use rb_duel_ui::Screen;
 use rb_ecs::query;
 use rb_math::{Affine, Quat, Vec3, sin_cos};
 use rb_pbr::{Camera, DYNAMIC, Light, Object, Scene};
@@ -18,11 +19,13 @@ pub struct Stage {
     pub broken: u32,
     pub frame: u32,
     seed: u32,
+    /// Where the last word of the fight stands.
+    pub word_at: Vec3,
 }
 
 impl Stage {
     pub fn new() -> Stage {
-        Stage { picture: Scene::new(), broken: 0, frame: 0, seed: 99 }
+        Stage { picture: Scene::new(), broken: 0, frame: 0, seed: 99, word_at: Vec3::zero() }
     }
 }
 
@@ -121,6 +124,7 @@ pub fn compose(world: &mut World) -> Camera {
     picture.joints.clear();
     picture.sprites.clear();
     picture.trails.clear();
+    picture.patches.clear();
     let mut shake: f32 = 0.0;
     let view = blend(world.rig.before, world.rig.now, part);
     let sight = match &world.bout.scene {
@@ -196,6 +200,11 @@ pub fn compose(world: &mut World) -> Camera {
             picture.objects.push(sheath);
         });
         world.fx.draw(&mut world.stage.picture);
+        let screen = world.menu.model.screen;
+        if let (Some(bout), true) = (&world.bout.scene, screen == Screen::Duel || screen == Screen::Paused) {
+            let blades = (bout.duel.one.body.position + bout.duel.two.body.position).scale(0.5);
+            crate::words::draw(&mut world.stage.picture, &mut world.menu.text, world.menu.model.hud, world.stage.word_at, blades, view.eye, view.target);
+        }
     }
     let trembling = mul(shake, 0.045);
     let jolt = Vec3::new(spread(&mut world.stage.seed), spread(&mut world.stage.seed), spread(&mut world.stage.seed)).scale(trembling);

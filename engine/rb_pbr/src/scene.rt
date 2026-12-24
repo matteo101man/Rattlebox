@@ -166,6 +166,21 @@ pub struct Sprite {
     pub kind: u32,
 }
 
+/// A flat rectangle in the world: a glyph of text, or a plain area. It is hidden by what is before it, casts
+/// no shadow and takes no light. Patches are blended in their order, so put the ones behind first.
+#[derive(Clone, Copy)]
+pub struct Patch {
+    /// The corner that is at the left top when the front is seen.
+    pub corner: Vec3,
+    /// The whole width and the whole height, as directions.
+    pub right: Vec3,
+    pub down: Vec3,
+    /// u0, v0, u1, v1 in `Scene::patch_texture`; `None` is plain.
+    pub uv: Option<[f32; 4]>,
+    /// Linear, and opacity.
+    pub color: [f32; 4],
+}
+
 /// One age of a blade's path: its two ends then, and how much is left of it (1 newest, 0 gone).
 #[derive(Clone, Copy)]
 pub struct TrailPoint {
@@ -201,6 +216,9 @@ pub struct Scene {
     pub environment: Environment,
     pub sprites: Vec<Sprite>,
     pub trails: Vec<Trail>,
+    pub patches: Vec<Patch>,
+    /// The UI texture handle whose alpha is the shape of the patches with a `uv`.
+    pub patch_texture: u32,
     /// Change it when a still object moves, appears or goes: the cached shadows are then drawn again.
     pub still_version: u32,
 }
@@ -215,6 +233,8 @@ impl Scene {
             environment: Environment::dusk(),
             sprites: Vec::new(),
             trails: Vec::new(),
+            patches: Vec::new(),
+            patch_texture: 1,
             still_version: 0,
         }
     }

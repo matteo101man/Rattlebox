@@ -507,6 +507,7 @@ pub fn frame_round(world: &mut World) {
 #[unconfined]
 pub fn report(world: &mut World) {
     let mut call: Option<Callout> = None;
+    let mut touched: Option<Vec3> = None;
     let mut began = false;
     let mut read = world.hud_read;
     while let Some(&e) = world.happened.next(&mut read) {
@@ -515,8 +516,10 @@ pub fn report(world: &mut World) {
                 call = Some(Callout::Round);
                 began = true;
             }
-            SceneKind::Parry => call = Some(Callout::Parry),
-            SceneKind::GuardBreak => call = Some(Callout::GuardBroken),
+            SceneKind::Parry | SceneKind::GuardBreak => {
+                call = Some(if e.kind == SceneKind::Parry { Callout::Parry } else { Callout::GuardBroken });
+                touched = Some(e.point);
+            }
             SceneKind::FinalBlow => call = Some(Callout::FinalBlow),
             _ => {}
         }
@@ -532,6 +535,15 @@ pub fn report(world: &mut World) {
     let fight_began = scene.phase == Phase::Fight && scene.phase_ticks <= 2;
     let over = scene.phase == Phase::MatchOver && scene.phase_ticks > 120;
     let won = scene.wins_one > scene.wins_two;
+    // A word stands where its cause is: a parry over the blades, the last blow over the one who fell, the
+    // rest at the opponent, a little to the near side.
+    let one = scene.duel.one.body.position;
+    let two = scene.duel.two.body.position;
+    let spot = match (call, touched) {
+        (Some(Callout::FinalBlow), _) => (if scene.duel.one.vitals.alive() { two } else { one }) + Vec3::new(0.0, 1.55, 0.0),
+        (Some(_), Some(point)) => Vec3::new(point.x(), add(crate::num::clamp(point.y(), 1.2, 1.5), 0.45), point.z()),
+        _ => one.scale(0.15) + two.scale(0.85) + Vec3::new(0.0, 1.95, 0.0),
+    };
     let hud = &mut world.menu.model.hud;
     hud.health = scene.duel.one.vitals.health;
     hud.rival_health = scene.duel.two.vitals.health;
@@ -548,9 +560,11 @@ pub fn report(world: &mut World) {
     hud.lock_share = crate::num::lock_share(scene.duel.one.push, scene.duel.two.push);
     if fight_began && call == None {
         hud.call(Callout::Fight);
+        world.stage.word_at = spot;
     }
     if let Some(c) = call {
         hud.call(c);
+        world.stage.word_at = spot;
     }
     if over && world.bout.live && world.menu.model.screen == Screen::Duel {
         world.menu.model.screen = if won { Screen::Victory } else { Screen::Defeat };

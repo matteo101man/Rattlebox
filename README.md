@@ -33,10 +33,10 @@ We did not build a second copy to compare. `tools/setup.sh --bootstrap` builds t
 
 | Language | Lines | Use |
 |---|---|---|
-| Rattle (`.rt`) | 59,826 | the engine, the games and the tests |
+| Rattle (`.rt`) | 60,060 | the engine, the games and the tests |
 | Python | 8,107 | tools: Blender scripts that make the models, and text checks. The game does not use Python |
 | AnTT (`.antt`) | 1,048 | proofs |
-| GLSL | 763 | shaders |
+| GLSL | 773 | shaders |
 | Shell | 659 | build and test scripts |
 
 ## Some of the proved rules
@@ -78,7 +78,8 @@ The default is 3 jobs, which takes longer. Set `RB_JOBS` to change it.
 | | |
 |---|---|
 | ![Title](docs/images/duel_01-title.png) | ![Sword drawn](docs/images/duel_05-stance.png) |
-| ![After the last blow](docs/images/duel_16-fall.png) | ![Lantern Blocks](docs/images/blocks.png) |
+| ![A broken guard, with the word in the 3D scene](docs/images/duel_21-guard-broken.png) | ![After the last blow](docs/images/duel_16-fall.png) |
+| ![Blades meet](docs/images/duel_06-clash.png) | ![Lantern Blocks](docs/images/blocks.png) |
 
 The last picture is Lantern Blocks, a small 2D sample.
 
@@ -145,6 +146,7 @@ A pure Rattle program cannot call a graphics driver. Thus the engine uses two pr
 
 - [AGENTS.md](AGENTS.md): the rules, the commands and the usual errors. Read it first.
 - [docs/HOW_IT_WAS_BUILT.md](docs/HOW_IT_WAS_BUILT.md): the process as a recipe, with prompts that you can use again.
+- [docs/BEVY_COMPARISON.md](docs/BEVY_COMPARISON.md): Rattlebox against Bevy, measured speed, and an opinion on the purpose.
 - [docs/BEVY_TO_RATTLEBOX.md](docs/BEVY_TO_RATTLEBOX.md): Bevy ideas and their Rattlebox equivalents.
 - [docs/README.md](docs/README.md): the index of all documents.
 

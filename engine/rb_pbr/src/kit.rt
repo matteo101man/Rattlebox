@@ -269,6 +269,7 @@ impl Scene {
         self.joints.clear();
         self.sprites.clear();
         self.trails.clear();
+        self.patches.clear();
     }
 
     /// Appends skinning matrices and gives the number of the first.

@@ -1,4 +1,4 @@
-// Sparks, splinters, dust, decals and blade trails, from storage buffers.
+// Sparks, splinters, dust, decals, blade trails and patches (world text), from storage buffers.
 struct Sprite {
     vec4 position_size;
     vec4 color;
@@ -16,11 +16,11 @@ out Fx {
 const vec2 CORNERS[6] = vec2[](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
 
 void main() {
-#ifdef TRAIL
+#if defined(TRAIL) || defined(PATCH)
     Sprite s = sprites[gl_VertexID];
     f.color = s.color;
     f.uv = s.motion_kind.xy;
-    f.kind = 4;
+    f.kind = int(s.motion_kind.w + 0.5);
     gl_Position = view_proj * vec4(s.position_size.xyz, 1.0);
 #else
     Sprite s = sprites[gl_VertexID / 6];
